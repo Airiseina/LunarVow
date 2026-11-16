@@ -1,0 +1,229 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+
+	"lunarvow/internal/app"
+	"lunarvow/internal/config"
+	"lunarvow/internal/diagnostics"
+	"lunarvow/internal/fault"
+	"lunarvow/internal/model"
+	"lunarvow/internal/onebot"
+	"lunarvow/internal/qq"
+	"lunarvow/internal/qqruntime"
+	"lunarvow/internal/store"
+	"lunarvow/internal/transport"
+)
+
+func main() {
+	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:], log); err != nil {
+		code, detail := fault.Public(err)
+		log.Error("bot command failed", "code", code, "detail", detail)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string, log *slog.Logger) error {
+	flags := flag.NewFlagSet("bot", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	path := flags.String("config", os.Getenv("LUNARVOW_CONFIG"), "path to configuration JSON")
+	if err := flags.Parse(args); err != nil {
+		return usage()
+	}
+	commands := flags.Args()
+	if len(commands) == 0 {
+		commands = []string{"serve"}
+	}
+	switch {
+	case len(commands) == 1 && commands[0] == "healthcheck":
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:8080/healthz", nil)
+		if err != nil {
+			return fault.New(fault.HTTP, "cannot build local health probe")
+		}
+		res, err := diagnostics.NewClient().Do(req)
+		if err != nil {
+			return fault.New(fault.HTTP, "local health endpoint did not respond")
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			return fault.New(fault.HTTP, "local health endpoint returned an unhealthy status")
+		}
+		return nil
+	case len(commands) == 1 && (commands[0] == "serve" || commands[0] == "check-config" || commands[0] == "qq-inspect"):
+	case len(commands) == 2 && commands[0] == "migrate" && (commands[1] == "up" || commands[1] == "status"):
+	default:
+		return usage()
+	}
+
+	cfg, err := config.Load(*path)
+	if err != nil {
+		return err
+	}
+	var dbPassword string
+	if commands[0] != "qq-inspect" {
+		dbPassword, err = cfg.DatabasePassword()
+		if err != nil {
+			return err
+		}
+	}
+	if commands[0] == "migrate" {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		return store.Migrate(ctx, cfg.Database, dbPassword, commands[1], log)
+	}
+	secrets, err := cfg.ServeSecrets()
+	if err != nil {
+		return err
+	}
+	providers, defaults, err := modelSettings(cfg, secrets)
+	if err != nil {
+		return err
+	}
+	if commands[0] == "check-config" {
+		log.Info("configuration valid")
+		return nil
+	}
+	if commands[0] == "qq-inspect" {
+		if cfg.QQ.WebSocketURL == "" {
+			return fault.New(fault.Config, "qq-inspect requires qq.websocket_url and qq.account_id")
+		}
+		client := diagnostics.NewClient()
+		defer client.CloseIdleConnections()
+		qqClient := onebot.New(cfg.QQ.WebSocketURL, secrets.QQToken, cfg.QQ.AccountID, time.Duration(cfg.QQ.RequestTimeoutSeconds)*time.Second, client)
+		if err := qqruntime.Inspect(ctx, qqClient, qq.NewPolicy(cfg.QQ.AccountID, cfg.QQ.DisabledGroups), os.Stdout); err != nil {
+			return fault.New(fault.HTTP, "QQ inspection failed; check account, WebSocket settings and output destination")
+		}
+		return nil
+	}
+	pool, err := store.Open(ctx, cfg.Database, dbPassword)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	client := diagnostics.NewClient()
+	defer client.CloseIdleConnections()
+	available := map[string]bool{"mock": true}
+	names := []string{"mock"}
+	for name := range providers {
+		available[name] = true
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	modelStore := store.Models{Pool: pool}
+	gateway := model.New(modelStore, model.Eino{Providers: providers, Client: client}, defaults, available)
+	modelStatus := func(ctx context.Context) app.Check {
+		active, err := gateway.Active(ctx)
+		if err != nil {
+			return app.Check{State: "unavailable", Code: "model_ledger_unavailable"}
+		}
+		if active.Bindings["chat"].Provider == "disabled" {
+			return app.Check{State: "disabled"}
+		}
+		if !gateway.Validate(active.Bindings) {
+			return app.Check{State: "unavailable", Code: "provider_unavailable"}
+		}
+		if active.Bindings["chat"].Provider == "mock" {
+			return app.Check{State: "mock"}
+		}
+		return app.Check{State: "configured"}
+	}
+	status := app.StatusService{
+		Database: store.Readiness(pool),
+		QQ:       diagnostics.QQ(client, cfg.QQ.StatusURL, secrets.QQToken),
+		Model:    modelStatus,
+	}
+	options := transport.Options{Models: &transport.ModelAdmin{Store: modelStore, Gateway: gateway, Providers: names}}
+	srv := &http.Server{
+		ReadHeaderTimeout: 3 * time.Second,
+		WriteTimeout:      20 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelError),
+	}
+	listener, err := net.Listen("tcp", cfg.HTTP.Listen)
+	if err != nil {
+		return fault.New(fault.HTTP, "cannot bind http.listen; check address and port availability")
+	}
+	if cfg.QQ.WebSocketURL != "" {
+		qqClient := onebot.New(cfg.QQ.WebSocketURL, secrets.QQToken, cfg.QQ.AccountID, time.Duration(cfg.QQ.RequestTimeoutSeconds)*time.Second, client)
+		status.QQ = qqClient.Probe
+		options.QQSummary = func(ctx context.Context) (qq.Summary, error) { return store.QQSummary(ctx, pool, cfg.QQ.AccountID) }
+		qqCtx, stopQQ := context.WithCancel(ctx)
+		qqDone := make(chan struct{})
+		go func() {
+			defer close(qqDone)
+			qqruntime.Runtime{Client: qqClient, Pool: pool, Policy: qq.NewPolicy(cfg.QQ.AccountID, cfg.QQ.DisabledGroups), Log: log, Chat: gateway}.Run(qqCtx)
+		}()
+		defer func() { stopQQ(); <-qqDone }()
+	}
+	srv.Handler = transport.NewHTTP(status, cfg.Admin.Username, secrets.AdminPassword, log, options)
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(listener) }()
+	log.Info("bot started", "component", "http")
+	select {
+	case err := <-served:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return fault.New(fault.HTTP, "HTTP server stopped unexpectedly")
+		}
+	case <-ctx.Done():
+		log.Info("bot stopping")
+		shutdown, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdown); err != nil {
+			_ = srv.Close()
+			return fault.New(fault.HTTP, "HTTP shutdown timed out")
+		}
+		<-served
+	}
+	log.Info("bot stopped")
+	return nil
+}
+
+func modelSettings(cfg config.Config, secrets config.ServiceSecrets) (map[string]model.Provider, model.Bindings, error) {
+	providers := make(map[string]model.Provider)
+	target := model.Target{Provider: cfg.Model.Mode, Model: cfg.Model.Mode}
+	if cfg.Model.Mode == "openai_compatible" {
+		providers["default"] = model.Provider{BaseURL: cfg.Model.GatewayURL(), Key: secrets.ModelAPIKey}
+		target = model.Target{Provider: "default", Model: cfg.Model.ID}
+	}
+	const prefix = "LUNARVOW_MODEL_PROVIDER_"
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if !strings.HasPrefix(key, prefix) || !strings.HasSuffix(key, "_BASE_URL") {
+			continue
+		}
+		name := strings.TrimSuffix(strings.TrimPrefix(key, prefix), "_BASE_URL")
+		id := strings.ToLower(name)
+		if !model.ValidProviderName(id) || id == "default" || id == "mock" || id == "disabled" {
+			return nil, nil, fault.New(fault.Config, "invalid or reserved named model provider")
+		}
+		p := model.Provider{BaseURL: os.Getenv(key), Key: os.Getenv(prefix + name + "_API_KEY")}
+		if !model.ValidProvider(p) {
+			return nil, nil, fault.New(fault.Config, "named model providers require an HTTPS base URL and API Key")
+		}
+		providers[id] = p
+	}
+	return providers, model.Uniform(target), nil
+}
+
+func usage() error {
+	return fault.New(fault.Config, "usage: bot [-config path] [serve | check-config | migrate up | migrate status | healthcheck | qq-inspect]")
+}

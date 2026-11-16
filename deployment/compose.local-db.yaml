@@ -1,0 +1,9 @@
+# Use with compose.yaml and explicitly select the postgres service.
+services:
+  postgres:
+    networks: [database, local_dev]
+    ports:
+      - "127.0.0.1:15432:5432"
+
+networks:
+  local_dev: {}

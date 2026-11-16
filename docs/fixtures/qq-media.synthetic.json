@@ -1,0 +1,17 @@
+{
+  "evidence": "synthetic_only_not_captured_from_QQ",
+  "post_type": "message",
+  "self_id": 10001,
+  "user_id": 20001,
+  "message_id": -123,
+  "time": 1794144000,
+  "message_type": "private",
+  "sub_type": "friend",
+  "message": [
+    {"type": "reply", "data": {"id": "-122"}},
+    {"type": "text", "data": {"text": "合成测试样例"}},
+    {"type": "image", "data": {"file": "synthetic.gif", "url": "https://example.invalid/synthetic.gif", "sub_type": "1"}},
+    {"type": "face", "data": {"id": "14"}},
+    {"type": "mface", "data": {"emoji_id": "synthetic", "emoji_package_id": "synthetic", "key": "synthetic-not-a-secret"}}
+  ]
+}

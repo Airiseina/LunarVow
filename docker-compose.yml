@@ -1,0 +1,83 @@
+name: lunarvow
+
+x-log: &log
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  bot:
+    image: ${LUNARVOW_BOT_IMAGE:-lunarvow/bot:a2-env}
+    build: .
+    pull_policy: missing
+    env_file: .env
+    environment:
+      LUNARVOW_HTTP_LISTEN: 0.0.0.0:8080
+      LUNARVOW_DB_HOST: postgres
+      # 这两个值只给对应的服务使用。
+      LUNARVOW_POSTGRES_ADMIN_PASSWORD: ""
+      LUNARVOW_NAPCAT_WEBUI_TOKEN: ""
+    ports:
+      - "127.0.0.1:${LUNARVOW_HTTP_PORT:-18080}:8080"
+    networks: [database, qq]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 12s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "/bot", "healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    logging: *log
+
+  postgres:
+    image: postgres:17.11-bookworm
+    environment:
+      POSTGRES_DB: lunarvow
+      POSTGRES_PASSWORD: "${LUNARVOW_POSTGRES_ADMIN_PASSWORD:?Set it in .env}"
+      LUNARVOW_DB_PASSWORD: "${LUNARVOW_DB_PASSWORD:?Set it in .env}"
+    command: ["postgres", "-c", "shared_buffers=128MB", "-c", "work_mem=4MB", "-c", "max_connections=24"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lunarvow"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./deployment/postgres-init.sql:/docker-entrypoint-initdb.d/01-lunarvow.sql:ro
+    networks: [database]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    logging: *log
+
+  napcat:
+    image: mlikiowa/napcat-docker:v4.18.42
+    environment:
+      WEBUI_TOKEN: "${LUNARVOW_NAPCAT_WEBUI_TOKEN:?Set it in .env}"
+    volumes:
+      - napcat_qq:/app/.config/QQ
+      - napcat_config:/app/napcat/config
+      - napcat_plugins:/app/napcat/plugins
+    ports:
+      - "127.0.0.1:${LUNARVOW_NAPCAT_WEBUI_PORT:-16099}:6099"
+    networks: [qq]
+    restart: unless-stopped
+    logging: *log
+
+networks:
+  database:
+    internal: true
+  qq:
+
+volumes:
+  postgres_data:
+  napcat_qq:
+  napcat_config:
+  napcat_plugins:
+

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LunarVow 状态</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { max-width: 48rem; margin: 4rem auto; padding: 0 1.25rem; }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    th, td { padding: .75rem; border-bottom: 1px solid GrayText; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <h1>LunarVow 状态</h1>
+  <p>这是一次即时检查。<a href="/">刷新</a></p>
+  <table>
+    <thead><tr><th scope="col">组件</th><th scope="col">状态</th><th scope="col">诊断</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">PostgreSQL</th><td>{{.Database.State}}</td><td>{{.Database.Code}}</td></tr>
+      <tr><th scope="row">QQ / OneBot</th><td>{{.QQ.State}}</td><td>{{.QQ.Code}}</td></tr>
+      <tr><th scope="row">文本模型</th><td>{{.Model.State}}</td><td>{{.Model.Code}}</td></tr>
+    </tbody>
+  </table>
+  <p>QQ 在线状态来自 OneBot。模型配置、探测及用量见 <a href="/models">模型配置</a>。</p>
+</body>
+</html>

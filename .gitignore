@@ -1,0 +1,7 @@
+/.env
+/.secrets/
+/.cache/
+/bin/
+/reports/
+/config.local.json
+/vendor/

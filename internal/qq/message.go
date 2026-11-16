@@ -1,0 +1,217 @@
+// Package qq owns normalized QQ messages and the minimal A2 admission policy.
+package qq
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ID preserves int64 IDs without conversion through float64.
+type ID string
+
+func (id *ID) UnmarshalJSON(b []byte) error {
+	if bytes.Equal(bytes.TrimSpace(b), []byte("null")) {
+		*id = ""
+		return nil
+	}
+	var s string
+	if len(b) > 0 && b[0] == '"' {
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+	} else {
+		s = string(b)
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return err
+	}
+	*id = ID(strconv.FormatInt(n, 10))
+	return nil
+}
+func (id ID) Positive() bool { n, e := strconv.ParseInt(string(id), 10, 64); return e == nil && n > 0 }
+func (id ID) ValidMessage() bool {
+	n, e := strconv.ParseInt(string(id), 10, 64)
+	return e == nil && n != 0
+}
+
+type Segment struct {
+	Type string            `json:"type"`
+	Data map[string]string `json:"data"`
+}
+type Message struct {
+	Account, ThreadKey, Kind, Actor, Group, MessageID, ReplyID, Text, DedupKey string
+	OccurredAt                                                                 time.Time
+	Segments                                                                   []Segment
+	Mentioned, Anonymous                                                       bool
+}
+type Policy struct {
+	Account        string
+	DisabledGroups map[string]bool
+}
+
+func NewPolicy(account string, disabled []string) Policy {
+	p := Policy{account, make(map[string]bool, len(disabled))}
+	for _, s := range disabled {
+		p.DisabledGroups[s] = true
+	}
+	return p
+}
+
+// Normalize deliberately never parses CQ codes embedded inside text.
+// Only an array's actual at segment can grant group admission.
+func (p Policy) Normalize(raw []byte) (m Message, reason string) {
+	if len(raw) > 64<<10 {
+		return m, "oversize"
+	}
+	var e struct {
+		PostType    string          `json:"post_type"`
+		MessageType string          `json:"message_type"`
+		SubType     string          `json:"sub_type"`
+		SelfID      ID              `json:"self_id"`
+		UserID      ID              `json:"user_id"`
+		GroupID     ID              `json:"group_id"`
+		MessageID   ID              `json:"message_id"`
+		Time        int64           `json:"time"`
+		Message     json.RawMessage `json:"message"`
+		Anonymous   json.RawMessage `json:"anonymous"`
+	}
+	if json.Unmarshal(raw, &e) != nil {
+		return m, "malformed"
+	}
+	if e.PostType != "message" && e.PostType != "message_sent" {
+		return m, "non_message"
+	}
+	if string(e.SelfID) != p.Account {
+		return m, "wrong_account"
+	}
+	if e.PostType == "message_sent" || e.UserID == e.SelfID {
+		return m, "self_message"
+	}
+	if !e.UserID.Positive() || !e.MessageID.ValidMessage() || e.Time <= 0 {
+		return m, "malformed"
+	}
+	m.Account = p.Account
+	m.Actor = string(e.UserID)
+	m.Group = string(e.GroupID)
+	m.MessageID = string(e.MessageID)
+	m.OccurredAt = time.Unix(e.Time, 0).UTC()
+	switch e.MessageType {
+	case "group":
+		if !e.GroupID.Positive() {
+			return Message{}, "malformed"
+		}
+		m.Kind = "group"
+		m.ThreadKey = "qq:" + p.Account + ":group:" + m.Group
+		if p.DisabledGroups[m.Group] {
+			return Message{}, "disabled_group"
+		}
+	case "private":
+		if e.SubType == "friend" {
+			m.Kind = "dm"
+			m.Group = ""
+			m.ThreadKey = "qq:" + p.Account + ":dm:" + m.Actor
+		} else {
+			m.Kind = "temp"
+			origin := "unknown"
+			if e.GroupID.Positive() {
+				origin = m.Group
+			} else {
+				m.Group = ""
+			}
+			m.ThreadKey = "qq:" + p.Account + ":temp:" + origin + ":" + m.Actor
+			if m.Group != "" && p.DisabledGroups[m.Group] {
+				return Message{}, "disabled_group"
+			}
+		}
+	default:
+		return Message{}, "unsupported_message"
+	}
+	var parts []struct {
+		Type string                     `json:"type"`
+		Data map[string]json.RawMessage `json:"data"`
+	}
+	if json.Unmarshal(e.Message, &parts) != nil {
+		var text string
+		if json.Unmarshal(e.Message, &text) != nil {
+			return Message{}, "malformed"
+		}
+		parts = append(parts, struct {
+			Type string                     `json:"type"`
+			Data map[string]json.RawMessage `json:"data"`
+		}{"text", map[string]json.RawMessage{"text": e.Message}})
+	}
+	if len(parts) == 0 || len(parts) > 128 {
+		return Message{}, "malformed"
+	}
+	var text strings.Builder
+	for _, part := range parts {
+		s := Segment{Type: part.Type, Data: map[string]string{}}
+		// Keep only protocol fields needed for context and future media inspection.
+		keys := map[string][]string{"text": {"text"}, "at": {"qq"}, "reply": {"id"}, "image": {"file", "url", "sub_type", "type"}, "face": {"id"}, "mface": {"emoji_id", "emoji_package_id", "key"}}
+		for _, k := range keys[part.Type] {
+			raw, ok := part.Data[k]
+			if !ok {
+				continue
+			}
+			var value string
+			if json.Unmarshal(raw, &value) != nil {
+				var n json.Number
+				if json.Unmarshal(raw, &n) != nil {
+					continue
+				}
+				value = n.String()
+			}
+			s.Data[k] = value
+		}
+		if part.Type == "text" {
+			text.WriteString(s.Data["text"])
+		}
+		if part.Type == "at" && s.Data["qq"] == p.Account {
+			m.Mentioned = true
+		}
+		if part.Type == "reply" && m.ReplyID == "" {
+			var id ID
+			if id.UnmarshalJSON([]byte(strconv.Quote(s.Data["id"]))) == nil && id.ValidMessage() {
+				m.ReplyID = string(id)
+			}
+		}
+		m.Segments = append(m.Segments, s)
+	}
+	if m.Kind == "group" && !m.Mentioned {
+		return Message{}, "unmentioned_group"
+	}
+	m.Anonymous = e.SubType == "anonymous" || (len(e.Anonymous) > 0 && !bytes.Equal(bytes.TrimSpace(e.Anonymous), []byte("null")))
+	if m.Anonymous {
+		m.Actor = "anonymous"
+	}
+	m.Text = text.String()
+	sum := sha256.Sum256([]byte(m.ThreadKey + ":message:" + m.MessageID))
+	m.DedupKey = hex.EncodeToString(sum[:])
+	return m, ""
+}
+
+const FixedReply = "收到！我已经收到你的消息，聊天功能还在准备中。"
+
+// Temporary sessions are normalized and isolated, but cannot be safely routed
+// with the portable OneBot 11 private-send API. They remain receive-only in A2.
+func (p Policy) CanSend(kind, group string) bool {
+	return kind == "dm" || kind == "group" && !p.DisabledGroups[group]
+}
+
+func Reply(m Message) (string, map[string]any) {
+	return TextReply(m, FixedReply)
+}
+
+func TextReply(m Message, text string) (string, map[string]any) {
+	segments := []Segment{{Type: "text", Data: map[string]string{"text": text}}}
+	if m.Kind == "group" {
+		return "send_group_msg", map[string]any{"group_id": json.Number(m.Group), "message": segments}
+	}
+	return "send_private_msg", map[string]any{"user_id": json.Number(m.Actor), "message": segments}
+}

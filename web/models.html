@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LunarVow 模型配置</title>
+<style>
+body{font:16px system-ui,sans-serif;margin:2rem auto;padding:0 1rem;max-width:68rem;color:#182230}h1,h2{line-height:1.15}
+input,select,button{font:inherit;padding:.35rem}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.55rem;border-bottom:1px solid #d8dfe6}form{margin:.5rem 0}.actions{display:flex;gap:.5rem;flex-wrap:wrap}small{color:#485567}
+</style>
+<nav><a href="/">返回状态页</a></nav>
+<h1>模型配置</h1>
+{{if .Notice}}<p role="status">{{.Notice}}</p>{{end}}
+<p>当前版本：{{if .Active.ID}}#{{.Active.ID}}{{else}}.env 默认配置{{end}}。供应商 URL 和 Key 在根目录 .env 中设置。</p>
+<ul>{{range $role,$target := .Active.Bindings}}<li>{{$role}}：{{$target.Provider}} / {{$target.Model}}</li>{{end}}</ul>
+<h2>新建草稿</h2>
+<form method="post" action="/models">
+<input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="op" value="draft">
+{{range .Roles}}{{$role := .}}{{$target := index $.Active.Bindings $role}}
+<p><label>{{$role}} 供应商 <select name="{{$role}}_provider">{{range $.Providers}}<option {{if eq . $target.Provider}}selected{{end}}>{{.}}</option>{{end}}</select></label>
+<label>模型 <input required name="{{$role}}_model" maxlength="128" value="{{$target.Model}}"></label></p>
+{{end}}<button>保存草稿</button>
+</form>
+<h2>配置版本</h2>
+<p><small>探测会发出少量模型请求；探测完成后可发布。恢复旧版本会影响之后受理生成的请求。</small></p>
+<form method="post" action="/models"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="id" value="0"><button name="op" value="rollback">恢复 .env 默认配置</button></form>
+{{range .Revisions}}
+<div><strong>#{{.ID}}</strong> {{if .Probed}}探测通过{{else}}未探测{{end}}
+<ul>{{range $role,$target := .Bindings}}<li>{{$role}}：{{$target.Provider}} / {{$target.Model}}</li>{{end}}</ul>
+<form class="actions" method="post" action="/models">
+<input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
+<button name="op" value="probe">探测</button>{{if .Probed}}<button name="op" value="publish">启用此版本</button>{{end}}
+</form></div>
+{{else}}<p>暂无数据库配置版本。</p>{{end}}
+<h2>最近模型调用</h2>
+<table><thead><tr><th>用途</th><th>模型</th><th>版本</th><th>状态</th><th>用量（入 / 出 / 总）</th></tr></thead>
+<tbody>{{range .Calls}}<tr><td>{{.Purpose}} / {{.Role}}（{{.Attempt}}）</td><td>{{.Target.Provider}} / {{.Target.Model}}</td><td>{{.Revision}}</td><td>{{.State}} {{.Code}}</td><td>{{with .Usage}}{{.Input}} / {{.Output}} / {{.Total}}{{else}}未知{{end}}</td></tr>{{else}}<tr><td colspan="5">暂无调用。</td></tr>{{end}}</tbody></table>
+</html>

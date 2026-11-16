@@ -1,0 +1,366 @@
+package store
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"lunarvow/internal/qq"
+)
+
+type QQStore struct {
+	Pool              *pgxpool.Pool
+	SourceID, Account string
+}
+
+func OpenQQ(ctx context.Context, pool *pgxpool.Pool, account string) (*QQStore, error) {
+	s := &QQStore{Pool: pool, Account: account}
+	err := pool.QueryRow(ctx, `INSERT INTO sources(kind,account_id) VALUES('qq_onebot11',$1)
+ ON CONFLICT(kind,account_id) DO UPDATE SET account_id=EXCLUDED.account_id RETURNING id::text`, account).Scan(&s.SourceID)
+	return s, err
+}
+func (s *QQStore) Filter(ctx context.Context, reason string) error {
+	_, err := s.Pool.Exec(ctx, `INSERT INTO qq_filter_counts(source_id,reason) VALUES($1,$2)
+ ON CONFLICT(source_id,day,reason) DO UPDATE SET count=qq_filter_counts.count+1`, s.SourceID, reason)
+	return err
+}
+
+// Accept commits the event, thread sequence and proposed fixed reply together.
+// The thread row serializes concurrent deliveries; duplicates never consume seq.
+func (s *QQStore) Accept(ctx context.Context, m qq.Message, p qq.Policy, chat ...bool) (bool, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	var enabled bool
+	if err = tx.QueryRow(ctx, `SELECT enabled FROM sources WHERE id=$1 FOR SHARE`, s.SourceID).Scan(&enabled); err != nil {
+		return false, err
+	}
+	if !enabled {
+		return false, nil
+	}
+	var thread string
+	err = tx.QueryRow(ctx, `INSERT INTO threads(logical_key,kind,owner_id,group_id) VALUES($1,$2,NULLIF($3,''),NULLIF($4,''))
+ ON CONFLICT(logical_key) DO UPDATE SET logical_key=EXCLUDED.logical_key RETURNING id::text`, m.ThreadKey, m.Kind, owner(m), m.Group).Scan(&thread)
+	if err != nil {
+		return false, err
+	}
+	var exists bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM events WHERE source_id=$1 AND dedup_key=$2)`, s.SourceID, m.DedupKey).Scan(&exists); err != nil {
+		return false, err
+	}
+	if exists {
+		return false, tx.Commit(ctx)
+	}
+	var seq int64
+	if err = tx.QueryRow(ctx, `UPDATE threads SET next_seq=next_seq+1 WHERE id=$1 RETURNING next_seq-1`, thread).Scan(&seq); err != nil {
+		return false, err
+	}
+	var event string
+	err = tx.QueryRow(ctx, `INSERT INTO events(source_id,dedup_key,thread_id,seq,kind,actor_id,occurred_at) VALUES($1,$2,$3,$4,'qq_message',$5,$6) RETURNING id::text`, s.SourceID, m.DedupKey, thread, seq, m.Actor, m.OccurredAt).Scan(&event)
+	if err != nil {
+		return false, err
+	}
+	segments, err := json.Marshal(m.Segments)
+	if err != nil {
+		return false, err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO qq_messages(event_id,platform_message_id,text_body,segments,reply_to_message_id,anonymous) VALUES($1,$2,$3,$4,NULLIF($5,''),$6)`, event, m.MessageID, m.Text, segments, m.ReplyID, m.Anonymous); err != nil {
+		return false, err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE events SET content_ref=$2 WHERE id=$1`, event, "qq_message:"+event); err != nil {
+		return false, err
+	}
+	// This records field names only. It neither downloads nor collects media.
+	for _, segment := range m.Segments {
+		switch segment.Type {
+		case "image", "face", "mface":
+		default:
+			continue
+		}
+		keys := make([]string, 0, len(segment.Data))
+		for k := range segment.Data {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		fields, _ := json.Marshal(keys)
+		_, err = tx.Exec(ctx, `INSERT INTO qq_media_observations(source_id,segment_type,field_names) VALUES($1,$2,$3)
+  ON CONFLICT(source_id,segment_type) DO UPDATE SET field_names=EXCLUDED.field_names,count=qq_media_observations.count+1,last_seen_at=now()`, s.SourceID, segment.Type, fields)
+		if err != nil {
+			return false, err
+		}
+	}
+	if p.CanSend(m.Kind, m.Group) {
+		if len(chat) > 0 && chat[0] {
+			err = s.acceptChat(ctx, tx, m, event, thread)
+		} else {
+			err = s.enqueue(ctx, tx, m, event, thread, "", qq.FixedReply, nil)
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+	return true, tx.Commit(ctx)
+}
+
+func (s *QQStore) enqueue(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread, turn, text string, deadline *time.Time) error {
+	operation, params := qq.TextReply(m, text)
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return err
+	}
+	payload, err := canonicalJSON(raw)
+	if err != nil {
+		return err
+	}
+	hash := sha256.Sum256(payload)
+	key := "qq:event:" + event
+	if turn != "" {
+		key = "qq:turn:" + turn
+	}
+	var action string
+	err = tx.QueryRow(ctx, `INSERT INTO actions(source_id,event_id,thread_id,actor_account,operation,destination,payload_hash,idempotency_key,policy_revision,status,turn_id)
+	  VALUES($1,$2,$3,$4,$5,$6,$7,$8,0,'authorized',NULLIF($9,'')::uuid) RETURNING id::text`, s.SourceID, event, thread, s.Account, operation, m.ThreadKey, hex.EncodeToString(hash[:]), key, turn).Scan(&action)
+	if err != nil {
+		return err
+	}
+	lifetime := 600
+	if m.Kind == "group" {
+		lifetime = 60
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO outbox(action_id,payload_ref,payload,expires_at,status)
+	  VALUES($1,$2,$3,LEAST(now()+$4*interval '1 second',$5::timestamptz),'pending')`, action, "inline:qq:"+action, payload, lifetime, deadline)
+	return err
+}
+func owner(m qq.Message) string {
+	if m.Kind == "group" || m.Anonymous {
+		return ""
+	}
+	return m.Actor
+}
+
+func canonicalJSON(raw []byte) ([]byte, error) {
+	var value any
+	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder.UseNumber()
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	return json.Marshal(value)
+}
+
+type QQDelivery struct {
+	ActionID, ThreadID, Kind, Group, Operation string
+	Payload                                    []byte
+	Fence                                      int64
+	ExpiresAt                                  *time.Time
+}
+
+func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDelivery, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	d := &QQDelivery{}
+	var hash string
+	var expired bool
+	err = tx.QueryRow(ctx, `SELECT o.action_id::text,a.thread_id::text,t.kind,COALESCE(t.group_id,''),a.operation,o.payload,o.fence,a.payload_hash,o.expires_at,COALESCE(o.expires_at<=clock_timestamp(),true)
+ FROM outbox o JOIN actions a ON a.id=o.action_id JOIN threads t ON t.id=a.thread_id JOIN sources s ON s.id=a.source_id
+ WHERE a.source_id=$1 AND o.status='pending' AND a.status='authorized' AND o.next_attempt_at<=now() AND s.enabled
+	ORDER BY o.created_at,o.action_id LIMIT 1 FOR UPDATE OF o SKIP LOCKED`, s.SourceID).Scan(&d.ActionID, &d.ThreadID, &d.Kind, &d.Group, &d.Operation, &d.Payload, &d.Fence, &hash, &d.ExpiresAt, &expired)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	// jsonb reorders keys, so hash the same canonical JSON representation as Accept.
+	encoded, parseErr := canonicalJSON(d.Payload)
+	digest := sha256.Sum256(encoded)
+	code := ""
+	if !p.CanSend(d.Kind, d.Group) {
+		code = "policy_revoked"
+	} else if expired {
+		code = "delivery_expired"
+	} else if parseErr != nil || hash != hex.EncodeToString(digest[:]) {
+		code = "payload_changed"
+	}
+	if code != "" {
+		if _, err = tx.Exec(ctx, `UPDATE outbox SET status='cancelled',outcome_code=$2 WHERE action_id=$1`, d.ActionID, code); err != nil {
+			return nil, err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE actions SET status='rejected' WHERE id=$1`, d.ActionID); err != nil {
+			return nil, err
+		}
+		return nil, tx.Commit(ctx)
+	}
+	d.Fence++
+	if _, err = tx.Exec(ctx, `UPDATE outbox SET status='sending',fence=$2,lease_owner=$3,lease_until=now()+interval '45 seconds' WHERE action_id=$1`, d.ActionID, d.Fence, worker); err != nil {
+		return nil, err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE actions SET status='sending' WHERE id=$1`, d.ActionID); err != nil {
+		return nil, err
+	}
+	return d, tx.Commit(ctx)
+}
+
+// Finish is monotonic: a timeout cannot overwrite a confirmed late receipt.
+// A platform receipt may resolve unknown/needs_attention, but never enqueue again.
+func (s *QQStore) Finish(ctx context.Context, action string, fence int64, state, code, messageID string) error {
+	switch state {
+	case "confirmed", "unknown", "not_sent":
+	default:
+		return errors.New("invalid delivery outcome")
+	}
+	if state == "confirmed" && !qq.ID(messageID).ValidMessage() {
+		return errors.New("confirmation requires a platform message ID")
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var current, thread string
+	var actualFence int64
+	err = tx.QueryRow(ctx, `SELECT o.status,a.thread_id::text,o.fence FROM outbox o JOIN actions a ON a.id=o.action_id
+ WHERE o.action_id=$1 AND a.source_id=$2 FOR UPDATE OF o`, action, s.SourceID).Scan(&current, &thread, &actualFence)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if fence != 0 && actualFence != fence {
+		return nil
+	}
+	if current != "sending" && current != "unknown" && current != "needs_attention" {
+		return nil
+	}
+	if current != "sending" && state == "unknown" {
+		return nil
+	}
+	if _, err = tx.Exec(ctx, `UPDATE outbox SET status=$2,outcome_code=$3,platform_message_id=NULLIF($4,''),lease_owner=NULL,lease_until=NULL WHERE action_id=$1`, action, state, code, messageID); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE actions SET status=$2,platform_receipt=NULLIF($3,'') WHERE id=$1`, action, state, messageID); err != nil {
+		return err
+	}
+	if state == "confirmed" {
+		if _, err = tx.Exec(ctx, `INSERT INTO message_anchors(source_id,thread_id,platform_message_id,turn_id,reply_kind)
+			SELECT $1,$2,$3,turn_id,CASE WHEN turn_id IS NULL THEN 'a2_fixed' ELSE 'chat_turn' END
+			FROM actions WHERE id=$4 ON CONFLICT DO NOTHING`, s.SourceID, thread, messageID, action); err != nil {
+			return err
+		}
+	}
+	if current != state {
+		if _, err = tx.Exec(ctx, `INSERT INTO audit_log(actor_id,operation,object_kind,object_key,reason) VALUES('system:qq',$1,'action',$2,$3)`, "delivery_"+state, action, code); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+func (s *QQStore) Recover(ctx context.Context) error {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, `WITH stale AS (
+ UPDATE outbox o SET status='unknown',outcome_code='expired_send_lease',lease_owner=NULL,lease_until=NULL FROM actions a
+ WHERE a.id=o.action_id AND a.source_id=$1 AND o.status='sending' AND o.lease_until<now() RETURNING o.action_id),
+ changed AS (UPDATE actions SET status='unknown' WHERE id IN(SELECT action_id FROM stale) RETURNING id)
+	INSERT INTO audit_log(actor_id,operation,object_kind,object_key,reason) SELECT 'system:qq','delivery_unknown','action',id::text,'expired_send_lease' FROM changed`, s.SourceID)
+	if err != nil {
+		return err
+	}
+	// No receipt ID means get_msg cannot identify the send. Text/history matching
+	// is not proof (A2 replies have identical text), so preserve and flag it.
+	_, err = tx.Exec(ctx, `WITH unresolved AS (
+ UPDATE outbox o SET status='needs_attention',outcome_code='no_receipt_id_no_safe_lookup' FROM actions a
+ WHERE a.id=o.action_id AND a.source_id=$1 AND o.status='unknown' AND o.platform_message_id IS NULL RETURNING o.action_id),
+ changed AS (UPDATE actions SET status='needs_attention' WHERE id IN(SELECT action_id FROM unresolved) RETURNING id)
+	INSERT INTO audit_log(actor_id,operation,object_kind,object_key,reason) SELECT 'system:qq','delivery_needs_attention','action',id::text,'no_receipt_id_no_safe_lookup' FROM changed`, s.SourceID)
+	if err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+func (s *QQStore) Link(ctx context.Context, online bool) error {
+	if online {
+		_, err := s.Pool.Exec(ctx, `UPDATE qq_connection_gaps SET ended_at=now() WHERE source_id=$1 AND ended_at IS NULL`, s.SourceID)
+		return err
+	}
+	_, err := s.Pool.Exec(ctx, `INSERT INTO qq_connection_gaps(source_id,reason) VALUES($1,'websocket_or_process_gap') ON CONFLICT DO NOTHING`, s.SourceID)
+	return err
+}
+
+func QQSummary(ctx context.Context, pool *pgxpool.Pool, account string) (qq.Summary, error) {
+	result := qq.Summary{States: map[string]int64{}, Recent: []qq.DeliveryStatus{}, Media: []qq.MediaObservation{}}
+	rows, err := pool.Query(ctx, `SELECT o.status,count(*) FROM outbox o JOIN actions a ON a.id=o.action_id JOIN sources s ON s.id=a.source_id
+	WHERE s.kind='qq_onebot11' AND s.account_id=$1 GROUP BY o.status`, account)
+	if err != nil {
+		return result, err
+	}
+	for rows.Next() {
+		var state string
+		var count int64
+		if err = rows.Scan(&state, &count); err != nil {
+			rows.Close()
+			return result, err
+		}
+		result.States[state] = count
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return result, err
+	}
+	rows, err = pool.Query(ctx, `SELECT o.action_id::text,o.status,COALESCE(o.outcome_code,''),COALESCE(o.platform_message_id,''),o.created_at FROM outbox o JOIN actions a ON a.id=o.action_id JOIN sources s ON s.id=a.source_id
+	WHERE s.kind='qq_onebot11' AND s.account_id=$1 ORDER BY o.created_at DESC LIMIT 20`, account)
+	if err != nil {
+		return result, err
+	}
+	for rows.Next() {
+		var d qq.DeliveryStatus
+		if err = rows.Scan(&d.ActionID, &d.State, &d.Code, &d.ReceiptID, &d.CreatedAt); err != nil {
+			rows.Close()
+			return result, err
+		}
+		result.Recent = append(result.Recent, d)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return result, err
+	}
+	err = pool.QueryRow(ctx, `SELECT count(*) FILTER(WHERE ended_at IS NULL),count(*) FILTER(WHERE history_state='not_backfilled') FROM qq_connection_gaps g JOIN sources s ON s.id=g.source_id WHERE s.kind='qq_onebot11' AND s.account_id=$1`, account).Scan(&result.OpenGaps, &result.UnfilledGaps)
+	if err != nil {
+		return result, err
+	}
+	rows, err = pool.Query(ctx, `SELECT segment_type,field_names,count FROM qq_media_observations o JOIN sources s ON s.id=o.source_id WHERE s.kind='qq_onebot11' AND s.account_id=$1 ORDER BY segment_type`, account)
+	if err != nil {
+		return result, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var m qq.MediaObservation
+		var fields []byte
+		if err = rows.Scan(&m.Type, &fields, &m.Count); err != nil {
+			return result, err
+		}
+		if err = json.Unmarshal(fields, &m.Fields); err != nil {
+			return result, err
+		}
+		result.Media = append(result.Media, m)
+	}
+	return result, rows.Err()
+}

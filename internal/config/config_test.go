@@ -1,0 +1,123 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestLoadPrecedenceAndSecretFiles(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, data string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	path := write("config.json", `{"database":{"host":"file-host","password_file":"db-secret"},"admin":{"password_file":"admin-secret"},"model":{"mode":"mock"}}`)
+	write("db-secret", "local-db-password\r\n")
+	write("admin-secret", "local-console-password\n")
+	t.Setenv("LUNARVOW_DB_HOST", "env-host")
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Database.Host != "env-host" || cfg.Database.Port != 5432 || cfg.Model.Mode != "mock" {
+		t.Fatal("defaults, JSON and environment were not applied in order")
+	}
+	if s, err := cfg.DatabasePassword(); err != nil || s != "local-db-password" {
+		t.Fatalf("database secret could not be resolved relative to config: %v", err)
+	}
+	if _, err := cfg.ServeSecrets(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LUNARVOW_DB_PASSWORD_FILE", "")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg.DatabasePassword(); err == nil || !strings.Contains(err.Error(), "database.password_file") {
+		t.Fatalf("missing database secret reference should name its setting: %v", err)
+	}
+}
+
+func TestConfigDoesNotAcceptInlineSecrets(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"model":{"api_key":"must-never-appear-in-errors"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil || strings.Contains(err.Error(), "must-never-appear-in-errors") {
+		t.Fatalf("expected safe config error, got %v", err)
+	}
+}
+
+func TestEnvCredentialsAndDisabledGroups(t *testing.T) {
+	t.Setenv("LUNARVOW_DB_PASSWORD", "db-$literal")
+	t.Setenv("LUNARVOW_ADMIN_PASSWORD", "local-admin-password")
+	t.Setenv("LUNARVOW_QQ_STATUS_URL", "")
+	t.Setenv("LUNARVOW_QQ_WEBSOCKET_URL", "ws://napcat:3001/")
+	t.Setenv("LUNARVOW_QQ_ACCOUNT_ID", "10001")
+	t.Setenv("LUNARVOW_QQ_TOKEN", "local-qq-token")
+	t.Setenv("LUNARVOW_QQ_DISABLED_GROUPS", "20001, 20002")
+	t.Setenv("LUNARVOW_MODEL_MODE", "openai_compatible")
+	t.Setenv("LUNARVOW_MODEL_MODELS_URL", "https://models.example.test/v1/models")
+	t.Setenv("LUNARVOW_MODEL_ID", "test-model")
+	t.Setenv("LUNARVOW_MODEL_API_KEY", "local-model-token")
+
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Database.PasswordFile = "unused-legacy-file"
+	if password, err := c.DatabasePassword(); err != nil || password != "db-$literal" {
+		t.Fatalf("direct DB password did not take precedence: %v", err)
+	}
+	s, err := c.ServeSecrets()
+	if err != nil || s.AdminPassword != "local-admin-password" || s.QQToken != "local-qq-token" || s.ModelAPIKey != "local-model-token" {
+		t.Fatalf("could not load direct service credentials: %v", err)
+	}
+	if strings.Join(c.QQ.DisabledGroups, ",") != "20001,20002" {
+		t.Fatal("comma-separated group IDs were not loaded")
+	}
+	t.Setenv("LUNARVOW_DB_PASSWORD", "")
+	if _, err := c.DatabasePassword(); err == nil || !strings.Contains(err.Error(), "LUNARVOW_DB_PASSWORD") {
+		t.Fatalf("an explicitly empty credential should fail validation: %v", err)
+	}
+}
+
+func TestQQConnectionValidation(t *testing.T) {
+	dir := t.TempDir()
+	admin := filepath.Join(dir, "admin")
+	token := filepath.Join(dir, "token")
+	if err := os.WriteFile(admin, []byte("local-admin-password"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(token, []byte("local-token\r\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Admin.PasswordFile = admin
+	c.QQ.TokenFile = token
+	c.QQ.AccountID = "10001"
+	for _, url := range []string{"ws://localhost:3001/api", "ws://localhost:3001/?access_token=secret", "ws://user:secret@localhost/", "https://localhost/"} {
+		c.QQ.WebSocketURL = url
+		if _, err := c.ServeSecrets(); err == nil || strings.Contains(err.Error(), "secret@") {
+			t.Fatal("unsafe WS config accepted or echoed")
+		}
+	}
+	c.QQ.WebSocketURL = "ws://localhost:3001/"
+	if secrets, err := c.ServeSecrets(); err != nil || secrets.QQToken != "local-token" {
+		t.Fatal("valid WS-only config failed", err)
+	}
+	c.QQ.AccountID = ""
+	if _, err := c.ServeSecrets(); err == nil {
+		t.Fatal("WS without account accepted")
+	}
+}
