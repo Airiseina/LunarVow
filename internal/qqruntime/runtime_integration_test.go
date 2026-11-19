@@ -623,11 +623,11 @@ func TestA3ChatAndModelConfiguration(t *testing.T) {
 	case <-time.After(6 * time.Second):
 		t.Fatal("model did not start")
 	}
-	push(7103, 30701, 20002, "/cancel")
+	push(7103, 30701, 20002, "停止回复")
 	replied("30701", "没有可取消的聊天请求。")
-	push(7104, 30701, 20001, "/status")
+	push(7104, 30701, 20001, "回复进度")
 	replied("30701", "正在排队或生成")
-	push(7105, 30701, 20001, "/cancel")
+	push(7105, 30701, 20001, "停止回复")
 	replied("30701", "已取消你的聊天请求。")
 	b := draft("model-b")
 	post("probe", b, "", 303)

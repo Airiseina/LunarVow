@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -35,6 +36,15 @@ func (s *QQStore) Filter(ctx context.Context, reason string) error {
 // Accept commits the event, thread sequence and proposed fixed reply together.
 // The thread row serializes concurrent deliveries; duplicates never consume seq.
 func (s *QQStore) Accept(ctx context.Context, m qq.Message, p qq.Policy, chat ...bool) (bool, error) {
+	if len(chat) > 0 && chat[0] {
+		return s.AcceptChat(ctx, m, p, ChatIngress{})
+	}
+	return s.accept(ctx, m, p, nil)
+}
+func (s *QQStore) AcceptChat(ctx context.Context, m qq.Message, p qq.Policy, in ChatIngress) (bool, error) {
+	return s.accept(ctx, m, p, &in)
+}
+func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *ChatIngress) (bool, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -99,8 +109,8 @@ func (s *QQStore) Accept(ctx context.Context, m qq.Message, p qq.Policy, chat ..
 		}
 	}
 	if p.CanSend(m.Kind, m.Group) {
-		if len(chat) > 0 && chat[0] {
-			err = s.acceptChat(ctx, tx, m, event, thread)
+		if in != nil {
+			err = s.dispatch(ctx, tx, m, event, thread, *in)
 		} else {
 			err = s.enqueue(ctx, tx, m, event, thread, "", qq.FixedReply, nil)
 		}
@@ -111,7 +121,7 @@ func (s *QQStore) Accept(ctx context.Context, m qq.Message, p qq.Policy, chat ..
 	return true, tx.Commit(ctx)
 }
 
-func (s *QQStore) enqueue(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread, turn, text string, deadline *time.Time) error {
+func (s *QQStore) enqueue(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread, turn, text string, deadline *time.Time, replies ...taskReply) error {
 	operation, params := qq.TextReply(m, text)
 	raw, err := json.Marshal(params)
 	if err != nil {
@@ -126,9 +136,21 @@ func (s *QQStore) enqueue(ctx context.Context, tx pgx.Tx, m qq.Message, event, t
 	if turn != "" {
 		key = "qq:turn:" + turn
 	}
+	var meta taskReply
+	if len(replies) > 0 {
+		meta = replies[0]
+		if meta.Kind == "" {
+			// A conversation reply may carry only the memory revision.
+		} else if meta.Kind == "command" {
+			key = fmt.Sprintf("task:command:%s:%d", event, meta.Part)
+		} else {
+			key = fmt.Sprintf("task:%d:%d:%s:%d", meta.Ticket, meta.Revision, meta.Kind, meta.Part)
+		}
+	}
 	var action string
-	err = tx.QueryRow(ctx, `INSERT INTO actions(source_id,event_id,thread_id,actor_account,operation,destination,payload_hash,idempotency_key,policy_revision,status,turn_id)
-	  VALUES($1,$2,$3,$4,$5,$6,$7,$8,0,'authorized',NULLIF($9,'')::uuid) RETURNING id::text`, s.SourceID, event, thread, s.Account, operation, m.ThreadKey, hex.EncodeToString(hash[:]), key, turn).Scan(&action)
+	err = tx.QueryRow(ctx, `INSERT INTO actions(source_id,event_id,thread_id,actor_account,operation,destination,payload_hash,idempotency_key,policy_revision,status,turn_id,ticket_id,input_revision,task_reply_kind,task_part)
+	  VALUES($1,$2,$3,$4,$5,$6,$7,$8,0,'authorized',NULLIF($9,'')::uuid,NULLIF($10::bigint,0),NULLIF($11::bigint,0),NULLIF($12,''),$13) RETURNING id::text`,
+		s.SourceID, event, thread, s.Account, operation, m.ThreadKey, hex.EncodeToString(hash[:]), key, turn, meta.Ticket, meta.Revision, meta.Kind, meta.Part).Scan(&action)
 	if err != nil {
 		return err
 	}
@@ -136,8 +158,8 @@ func (s *QQStore) enqueue(ctx context.Context, tx pgx.Tx, m qq.Message, event, t
 	if m.Kind == "group" {
 		lifetime = 60
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO outbox(action_id,payload_ref,payload,expires_at,status)
-	  VALUES($1,$2,$3,LEAST(now()+$4*interval '1 second',$5::timestamptz),'pending')`, action, "inline:qq:"+action, payload, lifetime, deadline)
+	_, err = tx.Exec(ctx, `INSERT INTO outbox(action_id,payload_ref,payload,expires_at,status,memory_epoch)
+	  VALUES($1,$2,$3,LEAST(now()+$4*interval '1 second',$5::timestamptz),'pending',NULLIF($6::bigint,0))`, action, "inline:qq:"+action, payload, lifetime, deadline, meta.MemoryEpoch)
 	return err
 }
 func owner(m qq.Message) string {
@@ -162,6 +184,9 @@ type QQDelivery struct {
 	Payload                                    []byte
 	Fence                                      int64
 	ExpiresAt                                  *time.Time
+	TaskID, TaskRevision                       int64
+	TaskKind                                   string
+	MemoryEpoch                                int64
 }
 
 func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDelivery, error) {
@@ -173,10 +198,16 @@ func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDel
 	d := &QQDelivery{}
 	var hash string
 	var expired bool
-	err = tx.QueryRow(ctx, `SELECT o.action_id::text,a.thread_id::text,t.kind,COALESCE(t.group_id,''),a.operation,o.payload,o.fence,a.payload_hash,o.expires_at,COALESCE(o.expires_at<=clock_timestamp(),true)
+	err = tx.QueryRow(ctx, `SELECT o.action_id::text,a.thread_id::text,t.kind,COALESCE(t.group_id,''),a.operation,o.payload,o.fence,a.payload_hash,o.expires_at,COALESCE(o.expires_at<=clock_timestamp(),true),
+	    COALESCE(a.ticket_id,0),COALESCE(a.input_revision,0),COALESCE(a.task_reply_kind,''),COALESCE(o.memory_epoch,0)
  FROM outbox o JOIN actions a ON a.id=o.action_id JOIN threads t ON t.id=a.thread_id JOIN sources s ON s.id=a.source_id
  WHERE a.source_id=$1 AND o.status='pending' AND a.status='authorized' AND o.next_attempt_at<=now() AND s.enabled
-	ORDER BY o.created_at,o.action_id LIMIT 1 FOR UPDATE OF o SKIP LOCKED`, s.SourceID).Scan(&d.ActionID, &d.ThreadID, &d.Kind, &d.Group, &d.Operation, &d.Payload, &d.Fence, &hash, &d.ExpiresAt, &expired)
+	AND (a.task_reply_kind IS DISTINCT FROM 'result' OR NOT EXISTS(
+	   SELECT 1 FROM actions prior JOIN outbox q ON q.action_id=prior.id
+	   WHERE prior.ticket_id=a.ticket_id AND prior.input_revision=a.input_revision AND prior.task_reply_kind='result'
+	     AND prior.task_part<a.task_part AND q.status IN ('pending','sending')))
+	ORDER BY o.created_at,a.task_part,o.action_id LIMIT 1 FOR UPDATE OF o SKIP LOCKED`, s.SourceID).
+		Scan(&d.ActionID, &d.ThreadID, &d.Kind, &d.Group, &d.Operation, &d.Payload, &d.Fence, &hash, &d.ExpiresAt, &expired, &d.TaskID, &d.TaskRevision, &d.TaskKind, &d.MemoryEpoch)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -193,6 +224,24 @@ func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDel
 		code = "delivery_expired"
 	} else if parseErr != nil || hash != hex.EncodeToString(digest[:]) {
 		code = "payload_changed"
+	}
+	if code == "" && d.TaskID != 0 && d.TaskRevision != 0 {
+		ok, err := taskDeliveryActive(ctx, tx, d)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			code = "task_revision_revoked"
+		}
+	}
+	if code == "" && d.MemoryEpoch != 0 {
+		epoch, err := currentMemory(ctx, tx, true)
+		if err != nil {
+			return nil, err
+		}
+		if epoch != d.MemoryEpoch {
+			code = "memory_scope_changed"
+		}
 	}
 	if code != "" {
 		if _, err = tx.Exec(ctx, `UPDATE outbox SET status='cancelled',outcome_code=$2 WHERE action_id=$1`, d.ActionID, code); err != nil {
@@ -211,6 +260,30 @@ func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDel
 		return nil, err
 	}
 	return d, tx.Commit(ctx)
+}
+
+type taskQuery interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func taskDeliveryActive(ctx context.Context, q taskQuery, d *QQDelivery) (bool, error) {
+	var ok bool
+	err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tickets WHERE id=$1 AND input_revision=$2 AND thread_id=$3
+	    AND workflow='chat.lookup.v1' AND deadline_at>clock_timestamp() AND state IN ('succeeded','failed') FOR SHARE)`,
+		d.TaskID, d.TaskRevision, d.ThreadID).Scan(&ok)
+	return ok, err
+}
+func (s *QQStore) TaskDeliveryActive(ctx context.Context, d *QQDelivery) (bool, error) {
+	if d.MemoryEpoch != 0 {
+		epoch, err := currentMemory(ctx, s.Pool, false)
+		if err != nil || epoch != d.MemoryEpoch {
+			return false, err
+		}
+	}
+	if d.TaskID == 0 || d.TaskRevision == 0 {
+		return true, nil
+	}
+	return taskDeliveryActive(ctx, s.Pool, d)
 }
 
 // Finish is monotonic: a timeout cannot overwrite a confirmed late receipt.
@@ -255,8 +328,8 @@ func (s *QQStore) Finish(ctx context.Context, action string, fence int64, state,
 		return err
 	}
 	if state == "confirmed" {
-		if _, err = tx.Exec(ctx, `INSERT INTO message_anchors(source_id,thread_id,platform_message_id,turn_id,reply_kind)
-			SELECT $1,$2,$3,turn_id,CASE WHEN turn_id IS NULL THEN 'a2_fixed' ELSE 'chat_turn' END
+		if _, err = tx.Exec(ctx, `INSERT INTO message_anchors(source_id,thread_id,platform_message_id,turn_id,reply_kind,ticket_id)
+			SELECT $1,$2,$3,turn_id,CASE WHEN ticket_id IS NOT NULL THEN 'task_'||task_reply_kind WHEN turn_id IS NULL THEN 'a2_fixed' ELSE 'chat_turn' END,ticket_id
 			FROM actions WHERE id=$4 ON CONFLICT DO NOTHING`, s.SourceID, thread, messageID, action); err != nil {
 			return err
 		}

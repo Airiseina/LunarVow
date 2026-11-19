@@ -41,6 +41,7 @@ type Database struct {
 	MaxConnections int    `json:"max_connections"`
 }
 type QQ struct {
+	AdminID               string   `json:"admin_id"`
 	StatusURL             string   `json:"status_url"`
 	TokenFile             string   `json:"token_file"`
 	WebSocketURL          string   `json:"websocket_url"`
@@ -99,7 +100,7 @@ func Load(path string) (Config, error) {
 		"DB_HOST": &c.Database.Host, "DB_NAME": &c.Database.Name, "DB_USER": &c.Database.User,
 		"DB_PASSWORD_FILE": &c.Database.PasswordFile, "DB_SSLMODE": &c.Database.SSLMode,
 		"QQ_STATUS_URL": &c.QQ.StatusURL, "QQ_TOKEN_FILE": &c.QQ.TokenFile,
-		"QQ_WEBSOCKET_URL": &c.QQ.WebSocketURL, "QQ_ACCOUNT_ID": &c.QQ.AccountID,
+		"QQ_WEBSOCKET_URL": &c.QQ.WebSocketURL, "QQ_ACCOUNT_ID": &c.QQ.AccountID, "QQ_ADMIN_ID": &c.QQ.AdminID,
 		"MODEL_MODE": &c.Model.Mode, "MODEL_MODELS_URL": &c.Model.ModelsURL, "MODEL_BASE_URL": &c.Model.BaseURL,
 		"MODEL_ID": &c.Model.ID, "MODEL_API_KEY_FILE": &c.Model.APIKeyFile,
 	} {
@@ -166,6 +167,9 @@ func (c Config) ServeSecrets() (s ServiceSecrets, err error) {
 	s.AdminPassword, err = c.secret("LUNARVOW_ADMIN_PASSWORD", c.Admin.PasswordFile, "admin.password_file (LUNARVOW_ADMIN_PASSWORD_FILE)")
 	if err != nil {
 		return s, err
+	}
+	if c.QQ.AdminID != "" && !qqID(c.QQ.AdminID) {
+		return s, invalid("LUNARVOW_QQ_ADMIN_ID must be a positive numeric QQ account")
 	}
 	if c.QQ.WebSocketURL != "" {
 		u, parseErr := url.Parse(c.QQ.WebSocketURL)

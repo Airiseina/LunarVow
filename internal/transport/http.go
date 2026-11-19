@@ -14,12 +14,15 @@ import (
 
 	"lunarvow/internal/app"
 	"lunarvow/internal/qq"
+	"lunarvow/internal/store"
 	"lunarvow/web"
 )
 
 type Options struct {
 	QQSummary func(context.Context) (qq.Summary, error)
 	Models    *ModelAdmin
+	Tasks     *store.Tasks
+	Library   *store.Library
 }
 
 func NewHTTP(status app.StatusService, username, password string, log *slog.Logger, options ...Options) http.Handler {
@@ -67,6 +70,12 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 	})
 	if len(options) > 0 && options[0].Models != nil {
 		registerModels(admin, options[0].Models, username)
+	}
+	if len(options) > 0 && options[0].Tasks != nil {
+		registerTasks(admin, options[0].Tasks, username)
+	}
+	if len(options) > 0 && options[0].Library != nil {
+		registerLibrary(admin, options[0].Library)
 	}
 	if len(options) > 0 && options[0].QQSummary != nil {
 		admin.GET("/api/admin/qq", func(c *gin.Context) {

@@ -93,8 +93,8 @@ func (s Models) Activate(ctx context.Context, id int64, actor string) error {
 }
 func (s Models) StartCall(ctx context.Context, c model.Call) (int64, error) {
 	var id int64
-	err := s.Pool.QueryRow(ctx, `INSERT INTO model_calls(revision_id,turn_id,role,provider,model,personality_version,purpose,attempt)
-        VALUES(NULLIF($1,0),NULLIF($2,'')::uuid,$3,$4,$5,NULLIF($6,''),$7,$8) RETURNING id`, c.Revision, c.TurnID, c.Role, c.Target.Provider, c.Target.Model, c.Personality, c.Purpose, c.Attempt).Scan(&id)
+	err := s.Pool.QueryRow(ctx, `INSERT INTO model_calls(revision_id,turn_id,role,provider,model,personality_version,purpose,attempt,event_id)
+		VALUES(NULLIF($1,0),NULLIF($2,'')::uuid,$3,$4,$5,NULLIF($6,''),$7,$8,NULLIF($9,'')::uuid) RETURNING id`, c.Revision, c.TurnID, c.Role, c.Target.Provider, c.Target.Model, c.Personality, c.Purpose, c.Attempt, c.EventID).Scan(&id)
 	return id, err
 }
 func (s Models) FinishCall(ctx context.Context, id int64, code string, u *model.Usage) error {

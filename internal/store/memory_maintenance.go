@@ -1,0 +1,118 @@
+package store
+
+import (
+	"context"
+	"time"
+
+	"lunarvow/internal/memory"
+)
+
+// MaintainMemory processes bounded batches. Per-event claims survive restarts and
+// don't skip a late-committing event behind the reported high-water mark.
+func (s *QQStore) MaintainMemory(ctx context.Context) error {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `INSERT INTO memory_maintenance(source_id) VALUES($1) ON CONFLICT DO NOTHING`, s.SourceID); err != nil {
+		return err
+	}
+	var next time.Time
+	if err = tx.QueryRow(ctx, `SELECT next_run_at FROM memory_maintenance WHERE source_id=$1 FOR UPDATE`, s.SourceID).Scan(&next); err != nil {
+		return err
+	}
+	epoch, err := currentMemory(ctx, tx, true)
+	if err != nil {
+		return err
+	}
+	rows, err := tx.Query(ctx, `SELECT e.id::text,e.thread_id::text,e.actor_id,t.kind,q.text_body,e.memory_order
+     FROM events e JOIN qq_messages q ON q.event_id=e.id JOIN threads t ON t.id=e.thread_id
+     WHERE e.source_id=$1 AND t.kind IN ('dm','group') AND NOT q.anonymous
+       AND NOT EXISTS(SELECT 1 FROM memory_processed p WHERE p.event_id=e.id)
+       AND NOT EXISTS(SELECT 1 FROM memory_hidden_events h WHERE h.event_id=e.id)
+       AND (EXISTS(SELECT 1 FROM turns x WHERE x.thread_id=e.thread_id AND x.status='completed'
+                  AND e.seq BETWEEN (SELECT seq FROM events WHERE id=x.input_event_id) AND x.input_watermark)
+         OR EXISTS(SELECT 1 FROM tickets k WHERE k.origin_event_id=e.id AND k.state='succeeded' AND k.workflow='chat.lookup.v1'))
+     ORDER BY e.memory_order LIMIT 20`, s.SourceID)
+	if err != nil {
+		return err
+	}
+	type candidate struct {
+		a           AccessScope
+		event, body string
+		order       int64
+	}
+	var all []candidate
+	for rows.Next() {
+		c := candidate{a: AccessScope{Source: s.SourceID}}
+		if err = rows.Scan(&c.event, &c.a.Thread, &c.a.Actor, &c.a.Kind, &c.body, &c.order); err != nil {
+			rows.Close()
+			return err
+		}
+		all = append(all, c)
+	}
+	rows.Close()
+	if rows.Err() != nil {
+		return rows.Err()
+	}
+	var latest int64
+	for _, c := range all {
+		latest = c.order
+		if key, value, ok := memory.Extract(c.body); ok {
+			visibility := "PRIVATE"
+			if c.a.Kind == "group" {
+				visibility = "GROUP_ONLY"
+			}
+			var blocked bool
+			err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM memory_suppressions WHERE source_id=$1 AND thread_id=$2 AND subject=$3 AND fact_key=$4)
+        OR (SELECT count(*) FROM memories WHERE source_id=$1 AND thread_id=$2 AND subject=$3 AND active)>=80`, s.SourceID, c.a.Thread, c.a.Actor, key).Scan(&blocked)
+			if err != nil {
+				return err
+			}
+			if !blocked {
+				if err = insertMemory(ctx, tx, c.a, visibility, key, value, c.event, epoch, false); err != nil {
+					return err
+				}
+			}
+		}
+		if _, err = tx.Exec(ctx, `INSERT INTO memory_processed(event_id) VALUES($1) ON CONFLICT DO NOTHING`, c.event); err != nil {
+			return err
+		}
+	}
+	if latest != 0 {
+		if _, err = tx.Exec(ctx, `UPDATE memory_maintenance SET event_cursor=GREATEST(event_cursor,$2) WHERE source_id=$1`, s.SourceID, latest); err != nil {
+			return err
+		}
+	}
+	if !time.Now().Before(next) {
+		// Expired artifacts are filtered on every read; this pass bounds disk use.
+		files, err := tx.Exec(ctx, `DELETE FROM memory_artifacts WHERE id IN (
+     SELECT d.id FROM memory_artifacts d JOIN memory_collections c ON c.id=d.collection_id
+     WHERE c.source_id=$1 AND d.expires_at<=now() ORDER BY d.id LIMIT 20)`, s.SourceID)
+		if err != nil {
+			return err
+		}
+		turns, err := tx.Exec(ctx, `UPDATE turns SET context_archived_at=now() WHERE id IN (
+     SELECT tr.id FROM turns tr JOIN events e ON e.id=tr.input_event_id
+     WHERE e.source_id=$1 AND tr.status NOT IN ('running','queued') AND tr.context_archived_at IS NULL
+       AND tr.created_at<now()-interval '3 days' ORDER BY tr.created_at LIMIT 20)`, s.SourceID)
+		if err != nil {
+			return err
+		}
+		summaries, err := tx.Exec(ctx, `DELETE FROM memory_summaries WHERE thread_id IN (
+		  SELECT ms.thread_id FROM memory_summaries ms WHERE ms.epoch<>$1 AND EXISTS
+		  (SELECT 1 FROM events e WHERE e.thread_id=ms.thread_id AND e.source_id=$2) LIMIT 20)`, epoch, s.SourceID)
+		if err != nil {
+			return err
+		}
+		if files.RowsAffected() < 20 && turns.RowsAffected() < 20 && summaries.RowsAffected() < 20 {
+			_, err = tx.Exec(ctx, `UPDATE memory_maintenance SET next_run_at=(date_trunc('day',now() AT TIME ZONE 'Asia/Shanghai')
+      +interval '1 day 3 hours') AT TIME ZONE 'Asia/Shanghai' WHERE source_id=$1`, s.SourceID)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}

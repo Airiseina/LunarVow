@@ -149,7 +149,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		QQ:       diagnostics.QQ(client, cfg.QQ.StatusURL, secrets.QQToken),
 		Model:    modelStatus,
 	}
-	options := transport.Options{Models: &transport.ModelAdmin{Store: modelStore, Gateway: gateway, Providers: names}}
+	options := transport.Options{Models: &transport.ModelAdmin{Store: modelStore, Gateway: gateway, Providers: names}, Tasks: &store.Tasks{Pool: pool}, Library: &store.Library{Pool: pool, Account: cfg.QQ.AccountID}}
 	srv := &http.Server{
 		ReadHeaderTimeout: 3 * time.Second,
 		WriteTimeout:      20 * time.Second,
@@ -170,7 +170,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		qqDone := make(chan struct{})
 		go func() {
 			defer close(qqDone)
-			qqruntime.Runtime{Client: qqClient, Pool: pool, Policy: qq.NewPolicy(cfg.QQ.AccountID, cfg.QQ.DisabledGroups), Log: log, Chat: gateway}.Run(qqCtx)
+			qqruntime.Runtime{Client: qqClient, Pool: pool, Policy: qq.NewPolicy(cfg.QQ.AccountID, cfg.QQ.DisabledGroups), Log: log, Chat: gateway, AdminID: cfg.QQ.AdminID}.Run(qqCtx)
 		}()
 		defer func() { stopQQ(); <-qqDone }()
 	}

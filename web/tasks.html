@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LunarVow · 任务</title>
+<style>
+body{font:16px system-ui;max-width:62rem;margin:2rem auto;padding:0 1rem;color:#182230}
+table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.65rem;border-bottom:1px solid #d8dfe6}button{font:inherit;padding:.4rem}
+article{overflow-wrap:anywhere}
+</style>
+<nav><a href="/">状态页</a> · <a href="/tasks">任务列表</a></nav>
+{{if .ID}}
+{{range .Rows}}
+<article><h1>任务 T{{.ID}}</h1>
+<p>{{.Goal}}</p>
+<p>工作状态：{{.State}} · 输入版本：{{.Revision}} · 检查点：{{.Checkpoint}} · 来源：{{.Kind}}</p>
+<p>投递：待发或发送中 {{.Pending}}，已确认 {{.Confirmed}}，待核实 {{.Uncertain}}</p>
+<p>截止时间：{{.Deadline.Format "2006-01-02 15:04:05 MST"}}</p>
+{{if .Results}}<ol>{{range .Results}}<li>{{.}}</li>{{end}}</ol>{{end}}
+{{if or (eq .State "queued") (eq .State "running") (eq .State "waiting_external") (eq .State "waiting_user")}}
+<form method="post" action="/tasks/{{.ID}}/cancel"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button>取消任务</button></form>
+{{end}}</article>
+{{end}}
+{{else}}
+<h1>任务</h1>
+<table><thead><tr><th>任务号</th><th>目标</th><th>状态</th><th>已确认结果段</th></tr></thead>
+<tbody>{{range .Rows}}<tr><td><a href="/tasks/{{.ID}}">T{{.ID}}</a></td><td>{{.Goal}}</td><td>{{.State}}</td><td>{{.Confirmed}}</td></tr>{{else}}<tr><td colspan="4">暂无任务。</td></tr>{{end}}</tbody></table>
+{{end}}
+</html>
