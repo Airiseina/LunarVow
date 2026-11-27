@@ -124,9 +124,6 @@ func (s *QQStore) changeScore(ctx context.Context, tx pgx.Tx, m qq.Message, thre
 		    last_score_at=CASE WHEN $4>0 THEN now() ELSE last_score_at END WHERE source_id=$1 AND actor_id=$2`,
 			s.SourceID, target, score+delta, delta)
 	}
-	if err == nil && kind == "friend" && score >= affinity.Familiar && score+delta < affinity.Familiar {
-		_, err = bumpMemory(ctx, tx)
-	}
 	if err == nil && kind == "group" && score >= affinity.Familiar && score+delta < affinity.Familiar {
 		err = clearGroupParticipation(ctx, tx, thread)
 	}

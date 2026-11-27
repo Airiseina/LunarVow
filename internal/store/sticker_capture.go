@@ -59,7 +59,7 @@ func (s *QQStore) CaptureSticker(ctx context.Context, download func(context.Cont
 	if err != nil {
 		return false, err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE qq_media_items SET blob_sha=$2,platform_ref=NULL,revision=revision+1 WHERE id=$1`, id, digest); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE qq_media_items SET blob_sha=$2,platform_ref=NULL,revision=revision+1,vision_state='queued' WHERE id=$1`, id, digest); err != nil {
 		return false, err
 	}
 	return true, tx.Commit(ctx)

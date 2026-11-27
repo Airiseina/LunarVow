@@ -186,7 +186,7 @@ func TestPhaseOneQueueAndAffinity(t *testing.T) {
 	x := f.turn(true, true)
 	history, err := f.s.PrepareContext(f.ctx, x)
 	if err != nil || !x.Proactive || x.Message.Actor != friend || len(history) < 2 ||
-		!strings.Contains(history[0].Text, "熟悉") || history[len(history)-1].Text != "新预告出了" || x.Deadline == nil || !x.Deadline.After(time.Now()) {
+		!strings.Contains(history[0].Text, "熟悉") || !strings.HasSuffix(history[len(history)-1].Text, "新预告出了") || x.Deadline == nil || !x.Deadline.After(time.Now()) {
 		t.Fatalf("wrong candidate, context or processing deadline: %+v %v", x, err)
 	}
 	f.finish(x, "刚看到，画风挺有意思。")
@@ -298,7 +298,7 @@ func TestPhaseOneRedlineAndMemoryGate(t *testing.T) {
 		t.Fatal("eligible memory missing", err)
 	}
 	f.set("friend", stranger, 59)
-	if f.s.MemoryCurrent(f.ctx, x.MemoryEpoch) {
+	if f.s.MemoryCurrent(f.ctx, x.Thread, x.Message.Actor, x.MemoryEpoch) {
 		t.Fatal("score drop did not revoke the prepared prompt")
 	}
 	f.finish(x, "新偏好")

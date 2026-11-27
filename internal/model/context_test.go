@@ -70,7 +70,7 @@ func TestNamedVisionAndNaturalExtraction(t *testing.T) {
 	if _, modified := legacy["vision"]; modified {
 		t.Fatal("fallback mutated a published revision")
 	}
-	_, keep, err = g.ExtractNote(ctx, "private", "只存本地："+statement, allowed)
+	_, keep, err = g.ExtractNote(ctx, "private", "仅本地记住："+statement, allowed)
 	if keep || err != nil || len(l.calls) != 2 {
 		t.Fatal("local-only content contacted a model")
 	}
@@ -82,7 +82,7 @@ func TestGroupSpeakerNamesReachProvider(t *testing.T) {
 			Messages []struct{ Role, Name, Content string }
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		if len(req.Messages) != 3 || req.Messages[0].Name != "" || req.Messages[1].Name != "member_a" || req.Messages[2].Name != "member_b" || req.Messages[2].Content != "我也喜欢这个游戏" {
+		if len(req.Messages) != 3 || req.Messages[0].Name != "" || req.Messages[1].Name != "" || req.Messages[1].Content != "[青禾]: 刚开始玩" || req.Messages[2].Content != "[阿川]: 我也喜欢这个游戏" {
 			t.Errorf("speaker metadata: %+v", req.Messages)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -90,7 +90,7 @@ func TestGroupSpeakerNamesReachProvider(t *testing.T) {
 	}))
 	defer server.Close()
 	a := TRPC{Client: server.Client(), Providers: map[string]Provider{"test": {server.URL, "local"}}}
-	_, err := a.Generate(context.Background(), Target{"test", "chat"}, []Message{{Role: "system", Text: "群聊"}, {Role: "user", Text: "刚开始玩", Speaker: "member_a"}, {Role: "user", Text: "我也喜欢这个游戏", Speaker: "member_b"}}, 32)
+	_, err := a.Generate(context.Background(), Target{"test", "chat"}, []Message{{Role: "system", Text: "群聊"}, {Role: "user", Text: "刚开始玩", Speaker: "青禾"}, {Role: "user", Text: "我也喜欢这个游戏", Speaker: "阿川"}}, 32)
 	if err != nil {
 		t.Fatal(err)
 	}

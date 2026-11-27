@@ -85,11 +85,8 @@ func ValidateDecision(raw string) (Decision, bool) {
 		return out, true
 	}
 	out.Query = strings.TrimSpace(out.Query)
-	// Queries are search terms, not URLs, endpoints or arbitrary payloads.
 	return out, out.Kind == "lookup" && out.Query != "" && len([]rune(out.Query)) <= 100 &&
-		strings.IndexFunc(out.Query, func(r rune) bool {
-			return !unicode.IsLetter(r) && !unicode.IsNumber(r) && r != ' ' && r != '-' && r != '.' && r != '+' && r != '#' && r != '_'
-		}) < 0 && !strings.Contains(out.Query, "@") && strings.IndexFunc(out.Query, unicode.IsLetter) >= 0
+		!strings.ContainsFunc(out.Query, unicode.IsControl)
 }
 func Text(s string) string {
 	s = strings.Map(func(r rune) rune {
@@ -113,7 +110,7 @@ func Evidence(hits []Hit) (string, []string) {
 			break
 		}
 		u, err := url.Parse(h.URL)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || len(u.String()) > 320 {
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || len(u.String()) > 320 {
 			continue
 		}
 		title := Text(h.Title)
@@ -126,8 +123,8 @@ func Evidence(hits []Hit) (string, []string) {
 			title = string(r[:60])
 		}
 		r = []rune(snippet)
-		if len(r) > 115 {
-			snippet = string(r[:115])
+		if len(r) > 280 {
+			snippet = string(r[:280])
 		}
 		item := title + "\n" + u.String()
 		if snippet != "" {

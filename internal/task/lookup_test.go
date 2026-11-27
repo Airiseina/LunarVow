@@ -1,6 +1,26 @@
 package task
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+func TestNaturalSearchTermsAndEvidence(t *testing.T) {
+	for _, raw := range []string{`{"kind":"lookup","query":"Go net/http: \"ServeMux\" (1.22), path/?"}`, `{"kind":"lookup","query":"2026/11/27"}`} {
+		if _, ok := ValidateDecision(raw); !ok {
+			t.Fatal("ordinary search punctuation rejected", raw)
+		}
+	}
+	for _, raw := range []string{`{"kind":"lookup","query":"a\u0000b"}`, `{"kind":"lookup","query":"a\nb"}`} {
+		if _, ok := ValidateDecision(raw); ok {
+			t.Fatal("control character accepted")
+		}
+	}
+	body, links := Evidence([]Hit{{Title: "公开结果", URL: "http://example.org/result", Snippet: strings.Repeat("摘要", 200)}})
+	if len(links) != 1 || !strings.Contains(body, strings.Repeat("摘要", 140)) || strings.Contains(body, strings.Repeat("摘要", 141)) {
+		t.Fatal("HTTP result or 280-character excerpt was lost")
+	}
+}
 
 func TestOnlyExternalQuestionsUseRouter(t *testing.T) {
 	for _, line := range []string{"周末要不要一起打游戏？", "你今年喜欢什么？", "我们什么时候再聊？", "有哪些事让你开心？", "什么是友谊？"} {

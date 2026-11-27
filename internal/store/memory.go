@@ -36,18 +36,17 @@ func (s *QQStore) memoryEligible(ctx context.Context, q taskQuery, event string)
 func (s *QQStore) scope(thread string, m qq.Message) AccessScope {
 	return AccessScope{s.SourceID, thread, m.Actor, m.Kind, m.Group}
 }
-func currentMemory(ctx context.Context, q taskQuery, lock bool) (int64, error) {
+func currentMemory(ctx context.Context, q taskQuery, a AccessScope, lock bool) (int64, error) {
 	var epoch int64
-	sql := "SELECT epoch FROM memory_clock"
+	args := []any{a.Source, a.Thread, a.Actor}
 	if lock {
-		sql += " FOR SHARE"
+		var acquired any
+		if err := q.QueryRow(ctx, "SELECT lock_memory_scope($1,NULLIF($2,'')::uuid,$3)", args...).Scan(&acquired); err != nil {
+			return 0, err
+		}
 	}
-	err := q.QueryRow(ctx, sql).Scan(&epoch)
-	return epoch, err
-}
-func bumpMemory(ctx context.Context, tx pgx.Tx) (int64, error) {
-	var epoch int64
-	err := tx.QueryRow(ctx, `UPDATE memory_clock SET epoch=epoch+1 RETURNING epoch`).Scan(&epoch)
+	// A fresh statement observes edits that committed while the scope lock waited.
+	err := q.QueryRow(ctx, "SELECT memory_epoch($1,NULLIF($2,'')::uuid,$3)", args...).Scan(&epoch)
 	return epoch, err
 }
 func (s *QQStore) memoryIntent(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread string, i memory.Intent) (string, error) {
@@ -148,11 +147,7 @@ func (s *QQStore) memoryIntent(ctx context.Context, tx pgx.Tx, m qq.Message, eve
 	if !keep {
 		return "这句话先留在这次聊天里。", nil
 	}
-	epoch, err := currentMemory(ctx, tx, false)
-	if err != nil {
-		return "", err
-	}
-	return "记下了。", saveExtractedNote(ctx, tx, a, note, event, epoch, i.Key)
+	return "记下了。", saveExtractedNote(ctx, tx, a, note, event, i.Key)
 }
 
 // A request for privacy can narrow the bot's decision. Withdrawing that request
@@ -217,7 +212,7 @@ func retireMemoryFact(ctx context.Context, tx pgx.Tx, a AccessScope, key string)
 	return err
 }
 
-func insertNote(ctx context.Context, tx pgx.Tx, a AccessScope, visibility string, n memory.Note, event string, epoch int64) error {
+func insertNote(ctx context.Context, tx pgx.Tx, a AccessScope, visibility string, n memory.Note, event string) error {
 	// Reserve a hot slot even when the embedding service or the night job is offline.
 	// Deferred originals remain authorized, searchable and eligible for later clustering.
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,605))`, a.Thread+":"+a.Actor); err != nil {
@@ -238,14 +233,14 @@ func insertNote(ctx context.Context, tx pgx.Tx, a AccessScope, visibility string
 	shareable := n.Public || visibility == "GROUP_ONLY"
 	_, err = tx.Exec(ctx, `WITH f AS (
   INSERT INTO user_memories(source_id,thread_id,subject,fact_key,body,visibility,external_allowed,revision,source_event_id,bot_shareable,visibility_level,note_format,memory_type,card,trajectory_state)
-  VALUES($1,$2,$3,$4,$5,$6,true,$7,$8,$9,CASE WHEN $9 AND NOT EXISTS(SELECT FROM memory_suppressions
+  VALUES($1,$2,$3,$4,$5,$6,true,nextval('memory_version_seq'),$7,$8,CASE WHEN $8 AND NOT EXISTS(SELECT FROM memory_suppressions
        WHERE source_id=$1 AND thread_id=$2 AND subject=$3 AND fact_key=$4 AND restriction='private')
-       THEN 'chat_shareable' ELSE 'private_only' END,$10,$11,$12,CASE WHEN $13 THEN 'candidate' END)
+       THEN 'chat_shareable' ELSE 'private_only' END,$9,$10,$11,CASE WHEN $12 THEN 'candidate' END)
   ON CONFLICT DO NOTHING RETURNING id
  ), evidence AS (
    SELECT id FROM f UNION ALL SELECT id FROM memory_fact_contents WHERE source_id=$1 AND thread_id=$2 AND subject=$3
    AND fact_key=$4 AND full_body=$5 AND visibility=$6 AND active
- ) INSERT INTO memory_evidence(memory_id,event_id) SELECT id,$8 FROM evidence ON CONFLICT DO NOTHING`, a.Source, a.Thread, a.Actor, n.Key, n.Body, visibility, epoch, event, shareable, n.Format, n.Kind, card, n.FromTrajectory)
+ ) INSERT INTO memory_evidence(memory_id,event_id) SELECT id,$7 FROM evidence ON CONFLICT DO NOTHING`, a.Source, a.Thread, a.Actor, n.Key, n.Body, visibility, event, shareable, n.Format, n.Kind, card, n.FromTrajectory)
 	if err != nil {
 		return err
 	}
@@ -264,11 +259,6 @@ func editArtifact(ctx context.Context, tx pgx.Tx, a AccessScope, event string, i
 	id, err := strconv.ParseInt(i.Key, 10, 64)
 	if err != nil || id < 1 {
 		return "请填写资料编号。", nil
-	}
-	if i.Kind == "delete" {
-		if _, err = bumpMemory(ctx, tx); err != nil {
-			return "", err
-		}
 	}
 	var body, name string
 	err = tx.QueryRow(ctx, `SELECT d.name,d.body FROM memory_artifacts d JOIN memory_collections c ON c.id=d.collection_id

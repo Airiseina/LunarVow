@@ -3,6 +3,7 @@ package memory
 import (
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -119,10 +120,8 @@ func publicHobby(value string) bool {
 	if strings.ContainsAny(value, "，,。；;、:：") {
 		return false
 	}
-	for _, request := range []string{"保密", "别在群里提", "不要在群里提", "别告诉别人"} {
-		if strings.Contains(value, request) {
-			return false
-		}
+	if Sensitive(value) {
+		return false
 	}
 	for _, p := range []string{"玩", "看动漫", "听音乐", "打篮球", "踢足球", "下棋"} {
 		if strings.HasPrefix(value, p) {
@@ -152,7 +151,7 @@ func Classified(raw, source, event string) (Note, bool, error) {
 		return Note{}, false, errors.New("invalid memory classification")
 	}
 	n := Describe(key, value, event)
-	n.Public = decision.Visibility == "chat_shareable"
+	n.Public = decision.Visibility == "chat_shareable" && !Sensitive(source) && !Sensitive(value)
 	return n, true, nil
 }
 
@@ -166,29 +165,28 @@ func NightWindow(now time.Time) (time.Time, bool) {
 	return time.Date(local.Year(), local.Month(), local.Day(), 5, 0, 0, 0, local.Location()), local.Hour() >= 3 && local.Hour() < 5
 }
 func LocalOnly(text string) bool {
-	if i, ok := Parse(text); ok && (i.Kind == "put" || i.Kind == "correct" || i.Kind == "extract") {
-		text = i.Value
-	}
-	request := func(clause string) bool {
-		clause = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(clause), "请"))
-		clause = strings.TrimPrefix(strings.TrimPrefix(clause, "这句话"), "这段话")
-		switch clause {
-		case "仅本地", "只存本地", "只在本地", "不要传给模型", "别传给模型", "不要发给模型", "不要上传":
+	text = strings.TrimSpace(text)
+	for _, prefix := range []string{"仅本地记住：", "仅本地记住:", "仅本地更正：", "仅本地更正:"} {
+		if strings.HasPrefix(text, prefix) {
 			return true
 		}
-		return false
 	}
-	text = strings.TrimRight(strings.TrimSpace(text), "。！!")
-	if end := strings.IndexAny(text, "：:，,。"); end < 0 {
-		return request(text)
-	} else if request(text[:end]) {
+	return false
+}
+
+var privateIdentifier = regexp.MustCompile(`(^|[^0-9])([1-9][0-9]{5}(18|19|20)[0-9]{2}(0[1-9]|1[0-2])([0-2][0-9]|3[01])[0-9]{3}[0-9Xx]|1[3-9][0-9]{9})([^0-9]|$)`)
+var secretValue = regexp.MustCompile(`(?i)(密码|口令|password|api[_ -]?key|token)\s*[:：=]\s*[^\s，。]+`)
+
+// Only concrete identifiers, labeled credentials and direct privacy requests
+// override the model's visibility decision.
+func Sensitive(text string) bool {
+	if privateIdentifier.MatchString(text) || secretValue.MatchString(text) {
 		return true
 	}
-	// A trailing request can refer back to what was just said.
-	end := strings.LastIndexAny(text, "，,。")
-	if end < 0 {
-		return false
+	for _, request := range []string{"替我保密", "帮我保密", "别在群里说", "不要在群里说", "别在群里提", "不要在群里提", "别告诉别人", "不要告诉别人"} {
+		if strings.Contains(text, request) {
+			return true
+		}
 	}
-	_, size := utf8.DecodeRuneInString(text[end:])
-	return request(text[end+size:])
+	return false
 }

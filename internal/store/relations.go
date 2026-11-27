@@ -124,11 +124,6 @@ func (r Relations) SetScore(ctx context.Context, kind, id string, score int, use
 	if err != nil {
 		return err
 	}
-	if kind == "friend" && previous >= 60 && score < 60 {
-		if _, err = bumpMemory(ctx, tx); err != nil {
-			return err
-		}
-	}
 	return tx.Commit(ctx)
 }
 

@@ -19,33 +19,32 @@ var stickersPage = template.Must(template.New("stickers").Parse(`<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>表情库</title>
 <nav><a href="/">状态页</a> · <a href="/library">资料库</a></nav>
 <h1>表情库</h1>
-<h2>会话授权</h2>
+<h2>会话设置</h2>
 <form method="post" action="/stickers/scope">
 <input type="hidden" name="csrf" value="{{.Token}}">
 <label>会话 <select name="kind"><option value="group">群聊</option><option value="dm">私聊</option></select></label>
 <label>群号或好友 QQ <input name="target" required inputmode="numeric"></label>
 <label><input type="checkbox" name="collect" value="yes">收录本会话的表情和图片候选</label>
-<label><input type="checkbox" name="send" value="yes">使用已批准的素材</label>
-<button>保存会话授权</button>
+<label><input type="checkbox" name="send" value="yes">发送应景表情</label>
+<button>保存会话设置</button>
 </form>
 <h2>上传素材</h2>
 <form method="post" action="/stickers/upload" enctype="multipart/form-data">
 <input type="hidden" name="csrf" value="{{.Token}}">
-<label>素材 <input type="file" name="file" accept="image/png,image/jpeg" required></label>
-<label>范围 <select name="kind"><option value="dm">好友私聊</option><option value="group">指定群</option><option value="public">已授权会话可用的公开素材</option></select></label>
+<label>素材 <input type="file" name="file" accept="image/png,image/jpeg,image/gif" required></label>
+<label>来源 <select name="kind"><option value="dm">好友私聊</option><option value="group">群聊</option><option value="public">通用素材</option></select></label>
 <label>群号或好友 QQ（公开留空） <input name="target" inputmode="numeric"></label>
 <label>标签 <select name="tag"><option>庆祝</option><option>安慰</option><option>无语</option></select></label>
-<label><input type="checkbox" name="licensed" value="yes" required>我有权按此范围保存和使用</label>
-<label><input type="checkbox" name="vision" value="yes">允许把此图片交给已配置的视觉提供商建议标签</label>
 <button>上传</button>
 </form>
 <h2>素材记录</h2>
 <ul>{{range .Rows}}<li>{{.ID}} · {{.Scope}} · {{.Kind}} · {{.Tag}} · {{.State}}
+{{if .HasImage}}<img src="/stickers/{{.ID}}/image" alt="{{.Tag}}" loading="lazy" width="128" style="max-height:128px;object-fit:contain">{{end}}
 {{if .VisionState}} · 视觉 {{.VisionState}}{{if .Suggestion}} · 建议 {{.Suggestion}}{{end}}{{end}}
 {{if ne .State "revoked"}}<form method="post" action="/stickers/update">
 <input type="hidden" name="csrf" value="{{$.Token}}"><input type="hidden" name="id" value="{{.ID}}">
-<label>确认标签 <select name="tag"><option>庆祝</option><option>安慰</option><option>无语</option></select></label>
-<button name="command" value="tag">批准标签</button><button name="command" value="revoke">撤回素材</button>
+<label>标签 <select name="tag"><option>庆祝</option><option>安慰</option><option>无语</option></select></label>
+<button name="command" value="tag">更新标签</button><button name="command" value="revoke">撤回素材</button>
 </form>{{end}}</li>{{else}}<li>暂无素材</li>{{end}}</ul></html>`))
 
 func registerStickers(admin *gin.RouterGroup, library *store.Library) {
@@ -59,10 +58,26 @@ func registerStickers(admin *gin.RouterGroup, library *store.Library) {
 			return
 		}
 		c.Header("Content-Type", "text/html; charset=utf-8")
+		c.Header("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 		_ = stickersPage.Execute(c.Writer, struct {
 			Token string
 			Rows  []store.Sticker
 		}{token, rows})
+	})
+	admin.GET("/stickers/:id/image", func(c *gin.Context) {
+		id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+		if err != nil || id < 1 {
+			c.Status(http.StatusBadRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+		defer cancel()
+		raw, err := library.StickerPreview(ctx, id)
+		if err != nil {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		c.Data(http.StatusOK, http.DetectContentType(raw), raw)
 	})
 	uploadSlot := make(chan struct{}, 1)
 	admin.POST("/stickers/:operation", func(c *gin.Context) {
@@ -110,16 +125,14 @@ func registerStickers(admin *gin.RouterGroup, library *store.Library) {
 			file, _, fileErr := c.Request.FormFile("file")
 			if fileErr == nil {
 				defer file.Close()
-				if form.Get("licensed") == "yes" {
-					raw, readErr := io.ReadAll(io.LimitReader(file, store.MaxStickerBytes+1))
-					if readErr == nil {
-						err = library.ImportSticker(ctx, form.Get("kind"), target, form.Get("tag"), raw, form.Get("vision") == "yes")
-					}
+				raw, readErr := io.ReadAll(io.LimitReader(file, store.MaxStickerBytes+1))
+				if readErr == nil {
+					err = library.ImportSticker(ctx, form.Get("kind"), target, form.Get("tag"), raw, true)
 				}
 			}
 		}
 		if err != nil {
-			c.String(http.StatusBadRequest, "保存失败，请检查会话范围、授权、标签和文件大小。")
+			c.String(http.StatusBadRequest, "保存失败，请检查会话、标签和文件大小。")
 			return
 		}
 		c.Redirect(http.StatusSeeOther, "/stickers")

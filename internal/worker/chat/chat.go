@@ -15,10 +15,11 @@ import (
 )
 
 type Worker struct {
-	Gateway *model.Gateway
-	Policy  qq.Policy
-	Friends func(context.Context) ([]string, error)
-	Log     *slog.Logger
+	Gateway  *model.Gateway
+	Policy   qq.Policy
+	Friends  func(context.Context) ([]string, error)
+	Download func(context.Context, qq.Segment) ([]byte, error)
+	Log      *slog.Logger
 }
 
 func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
@@ -50,7 +51,7 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 	active := func(ctx context.Context) bool {
 		db, cancel := context.WithTimeout(ctx, time.Second)
 		defer cancel()
-		if !ledger.TurnRunning(db, t) || (t.MemoryEpoch != 0 && !ledger.MemoryCurrent(db, t.MemoryEpoch)) {
+		if !ledger.TurnRunning(db, t) || (t.MemoryEpoch != 0 && !ledger.MemoryCurrent(db, t.Thread, t.Message.Actor, t.MemoryEpoch)) {
 			return false
 		}
 		if allowed, err := ledger.ReplyAllowed(db, t.Message.Kind, t.Message.Actor, t.Message.Group, w.Policy.AdminID, redline.Clear); err != nil || !allowed {
@@ -88,15 +89,11 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 	case len(input) == 0:
 		code = "empty_input"
 	default:
+		if !t.Proactive {
+			input = w.withImages(run, ledger, t, input, active)
+		}
 		text, err = w.Gateway.Chat(run, t.ID, input, active)
 		code = model.Code(err)
-		if err == nil && len(t.Lookup.Links) > 0 {
-			for _, link := range t.Lookup.Links {
-				if !strings.Contains(text, link) {
-					text += "\n" + link
-				}
-			}
-		}
 	}
 	if t.Proactive && (code != "" || text == qq.FixedReply || strings.Contains(text, "保持沉默")) {
 		text = ""
@@ -117,4 +114,47 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 	if err = ledger.FinishTurn(db, t, text, code, w.Policy); err != nil {
 		w.Log.Warn("chat completion failed", "code", "database_unavailable")
 	}
+}
+
+func (w Worker) withImages(ctx context.Context, ledger *store.QQStore, t *store.Turn, input []model.Message, active func(context.Context) bool) []model.Message {
+	images, err := ledger.ChatImages(ctx, t)
+	if err != nil || len(images) == 0 {
+		return input
+	}
+	byEvent := make(map[string][]string)
+	for _, image := range images {
+		if w.Download == nil || !active(ctx) {
+			break
+		}
+		call, cancel := context.WithTimeout(ctx, 8*time.Second)
+		raw, err := w.Download(call, image.Reference)
+		cancel()
+		if err != nil {
+			continue
+		}
+		data, err := store.ChatImageData(raw)
+		if err == nil {
+			byEvent[image.Event] = append(byEvent[image.Event], data)
+		}
+	}
+	var out []model.Message
+	for _, m := range input {
+		data := byEvent[m.EventID]
+		if m.Role != "user" || len(data) == 0 {
+			out = append(out, m)
+			continue
+		}
+		for i, image := range data {
+			copy := m
+			if i > 0 {
+				copy.Text = "同一条消息的附图"
+			}
+			copy.ImageData = image
+			out = append(out, copy)
+		}
+	}
+	if len(byEvent) == 0 {
+		out = append([]model.Message{{Role: "system", Text: "当前消息带有图片，但这次未能读取图片内容。请如实说明，并请对方补充描述。"}}, out...)
+	}
+	return out
 }

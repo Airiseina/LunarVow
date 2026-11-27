@@ -295,7 +295,7 @@ func (s *QQStore) scheduleGroup(ctx context.Context, tx pgx.Tx, group string) er
       AND (q.text_body ~ $5 OR NOT EXISTS(SELECT FROM qq_messages asked WHERE asked.event_id=m.quoted_event_id AND asked.text_body ~ $5))
       AND NOT EXISTS(SELECT 1 FROM qq_group_queue dup JOIN qq_messages prior ON prior.event_id=dup.event_id
         WHERE dup.thread_id=e.thread_id AND dup.seq<e.seq AND prior.text_body=q.text_body)
-      AND q.text_body !~ '(^[[:space:]]*[/／]|密码|住址|身份证|救命|去世|隐私|病情)'
+      AND q.text_body !~ '(^[[:space:]]*[/／]|身份证)'
       AND NOT EXISTS(SELECT 1 FROM memory_hidden_events h WHERE h.event_id=e.id)
       AND (q.text_body !~ $5 OR NOT `+groupQuestionAnswered+`)
       AND NOT EXISTS(SELECT 1 FROM events pending WHERE pending.thread_id=e.thread_id AND pending.chat_pending)
@@ -304,7 +304,7 @@ func (s *QQStore) scheduleGroup(ctx context.Context, tx pgx.Tx, group string) er
         LEFT JOIN qq_topic_members used ON used.event_id=a.event_id
         WHERE a.thread_id=e.thread_id AND a.qq_proactive='group'
         AND o.status IN ('pending','sending','confirmed','unknown','needs_attention')
-        AND (used.topic_id=m.topic_id OR a.created_at>now()-interval '5 minutes'))
+        AND ((used.topic_id=m.topic_id AND a.created_at>now()-interval '30 minutes') OR a.created_at>now()-interval '5 minutes'))
       AND (SELECT count(*) FROM actions a JOIN outbox o ON o.action_id=a.id
         WHERE a.thread_id=e.thread_id AND a.qq_proactive='group' AND a.created_at>now()-interval '1 hour'
         AND o.status IN ('pending','sending','confirmed','unknown','needs_attention'))<3

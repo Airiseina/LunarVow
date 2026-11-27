@@ -518,6 +518,11 @@ func TestA3ChatAndModelConfiguration(t *testing.T) {
 			return
 		}
 		current := in.Messages[len(in.Messages)-1].Content
+		if strings.HasPrefix(current, "[") {
+			if _, body, ok := strings.Cut(current, "]: "); ok {
+				current = body
+			}
+		}
 		switch current {
 		case "hold":
 			started <- struct{}{}

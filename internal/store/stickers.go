@@ -5,15 +5,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"image"
-	_ "image/gif"
+	"image/gif"
 	"image/jpeg"
 	"image/png"
 	"net/http"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"lunarvow/internal/qq"
@@ -28,6 +28,7 @@ type Sticker struct {
 	ID                      int64
 	Scope, Kind, Tag, State string
 	VisionState, Suggestion string
+	HasImage                bool
 }
 
 func validStickerTag(tag string) bool {
@@ -74,7 +75,7 @@ func (l Library) ImportSticker(ctx context.Context, kind, target, tag string, ra
 		return ErrSticker
 	}
 	clean, err := stickerPixels(raw)
-	if err != nil || (vision && len(clean) > 1<<20) {
+	if err != nil {
 		return ErrSticker
 	}
 	tx, err := l.Pool.Begin(ctx)
@@ -104,7 +105,7 @@ func (l Library) ImportSticker(ctx context.Context, kind, target, tag string, ra
 
 func (l Library) Stickers(ctx context.Context) ([]Sticker, error) {
 	rows, err := l.Pool.Query(ctx, `SELECT m.id,COALESCE(t.kind||':'||COALESCE(t.group_id,t.owner_id),'public'),
-      CASE WHEN m.face_id IS NOT NULL THEN 'face' ELSE coalesce(m.platform_ref->>'type','image') END,m.tag,CASE WHEN m.platform_ref->>'type'='image' AND m.state<>'revoked' THEN CASE WHEN m.capture_attempts>=3 AND m.capture_after<=now() THEN 'capture_failed' ELSE 'capturing' END ELSE m.state END,m.vision_state,m.vision_suggestion
+      CASE WHEN m.face_id IS NOT NULL THEN 'face' ELSE coalesce(m.platform_ref->>'type','image') END,m.tag,CASE WHEN m.platform_ref->>'type'='image' AND m.state<>'revoked' THEN CASE WHEN m.capture_attempts>=3 AND m.capture_after<=now() THEN 'capture_failed' ELSE 'capturing' END ELSE m.state END,m.vision_state,m.vision_suggestion,m.blob_sha IS NOT NULL
       FROM qq_media_items m JOIN sources s ON s.id=m.source_id LEFT JOIN threads t ON t.id=m.thread_id
       WHERE s.kind='qq_onebot11' AND s.account_id=$1 ORDER BY m.id DESC LIMIT 100`, l.Account)
 	if err != nil {
@@ -154,6 +155,20 @@ func stickerPixels(raw []byte) ([]byte, error) {
 	if err != nil || (format != "png" && format != "jpeg" && format != "gif") || config.Width <= 0 || config.Height <= 0 || config.Width > 16_000_000/config.Height {
 		return nil, ErrSticker
 	}
+	if format == "gif" {
+		if !gifWithinBudget(raw) {
+			return nil, ErrSticker
+		}
+		animation, err := gif.DecodeAll(bytes.NewReader(raw))
+		if err != nil {
+			return nil, ErrSticker
+		}
+		var clean bytes.Buffer
+		if err = gif.EncodeAll(&clean, animation); err != nil || clean.Len() > MaxStickerBytes {
+			return nil, ErrSticker
+		}
+		return clean.Bytes(), nil
+	}
 	img, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return nil, ErrSticker
@@ -169,6 +184,57 @@ func stickerPixels(raw []byte) ([]byte, error) {
 		return nil, ErrSticker
 	}
 	return clean.Bytes(), nil
+}
+
+// Check frame allocations before DecodeAll expands compressed pixels.
+func gifWithinBudget(raw []byte) bool {
+	if len(raw) < 13 {
+		return false
+	}
+	pos := 13
+	if raw[10]&0x80 != 0 {
+		pos += 3 << (uint(raw[10]&7) + 1)
+	}
+	frames, pixels := 0, 0
+	for pos < len(raw) {
+		switch raw[pos] {
+		case 0x3b:
+			return frames > 0
+		case 0x21:
+			pos += 2
+		case 0x2c:
+			if pos+10 >= len(raw) {
+				return false
+			}
+			width := int(binary.LittleEndian.Uint16(raw[pos+5 : pos+7]))
+			height := int(binary.LittleEndian.Uint16(raw[pos+7 : pos+9]))
+			frames++
+			pixels += width * height
+			if frames > 256 || pixels > 32_000_000 {
+				return false
+			}
+			packed := raw[pos+9]
+			pos += 10
+			if packed&0x80 != 0 {
+				pos += 3 << (uint(packed&7) + 1)
+			}
+			pos++ // LZW minimum code size.
+		default:
+			return false
+		}
+		for {
+			if pos >= len(raw) {
+				return false
+			}
+			size := int(raw[pos])
+			pos++
+			if size == 0 {
+				break
+			}
+			pos += size
+		}
+	}
+	return false
 }
 
 func saveStickerBlob(ctx context.Context, tx pgx.Tx, clean []byte) (string, error) {
@@ -292,7 +358,11 @@ func (s *QQStore) bookmarkSticker(ctx context.Context, tx pgx.Tx, m qq.Message, 
 
 func (s *QQStore) chooseSticker(ctx context.Context, tx pgx.Tx, t *Turn, reply string) (id, version int64, err error) {
 	var user string
-	if err = tx.QueryRow(ctx, `SELECT text_body FROM qq_messages WHERE event_id=$1`, t.Event).Scan(&user); err != nil || !sticker.Celebration(strings.TrimSpace(user), reply) {
+	if err = tx.QueryRow(ctx, `SELECT text_body FROM qq_messages WHERE event_id=$1`, t.Event).Scan(&user); err != nil {
+		return
+	}
+	tag := sticker.Emotion(user, reply)
+	if tag == "" {
 		return
 	}
 	var lock bool
@@ -300,7 +370,7 @@ func (s *QQStore) chooseSticker(ctx context.Context, tx pgx.Tx, t *Turn, reply s
 		return
 	}
 	err = tx.QueryRow(ctx, `SELECT m.id,m.revision FROM qq_media_items m JOIN qq_media_scopes scope ON scope.thread_id=$2 AND scope.send
-      WHERE m.source_id=$1 AND (m.thread_id IS NULL OR m.thread_id=$2) AND m.state='ready' AND m.tag='庆祝' AND coalesce(m.platform_ref->>'type','')<>'image'
+      WHERE m.source_id=$1 AND m.state='ready' AND m.tag=$4 AND coalesce(m.platform_ref->>'type','')<>'image'
       AND NOT EXISTS(SELECT 1 FROM qq_relations r WHERE r.source_id=$1 AND r.actor_id=$3 AND r.media_optout)
       AND (m.asset_key LIKE 'sha:%' OR EXISTS(SELECT 1 FROM qq_media_origins r WHERE r.media_id=m.id
         AND NOT EXISTS(SELECT 1 FROM memory_hidden_events h WHERE h.event_id=r.event_id)))
@@ -309,7 +379,7 @@ func (s *QQStore) chooseSticker(ctx context.Context, tx pgx.Tx, t *Turn, reply s
         AND (a.created_at>now()-interval '2 minutes' OR (a.qq_media_id=m.id AND a.created_at>now()-interval '30 minutes')))
       AND (SELECT count(*) FROM actions a JOIN outbox o ON o.action_id=a.id WHERE a.source_id=$1 AND a.qq_media_id IS NOT NULL
         AND a.created_at>now()-interval '10 minutes' AND o.status IN ('pending','sending','confirmed','unknown','needs_attention'))<10
-      ORDER BY (m.thread_id IS NOT NULL) DESC,m.id LIMIT 1`, s.SourceID, t.Thread, t.Message.Actor).Scan(&id, &version)
+      ORDER BY (m.thread_id=$2) DESC NULLS LAST,m.id LIMIT 1`, s.SourceID, t.Thread, t.Message.Actor, tag).Scan(&id, &version)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = nil
 	}
@@ -327,7 +397,7 @@ func (s *QQStore) StickerSegment(ctx context.Context, d *QQDelivery, p qq.Policy
 	err := s.Pool.QueryRow(ctx, `SELECT b.body,COALESCE(m.face_id,''),COALESCE(b.sha256,''),m.platform_ref FROM qq_media_items m
       JOIN qq_media_scopes scope ON scope.thread_id=$3 AND scope.send
       LEFT JOIN qq_media_blobs b ON b.sha256=m.blob_sha
-      WHERE m.id=$1 AND m.revision=$2 AND (m.thread_id IS NULL OR m.thread_id=$3) AND m.source_id=$4 AND m.state='ready'
+      WHERE m.id=$1 AND m.revision=$2 AND m.source_id=$4 AND m.state='ready'
       AND NOT EXISTS(SELECT 1 FROM events e JOIN qq_relations r ON r.source_id=e.source_id AND r.actor_id=e.actor_id
         WHERE e.id=$5 AND r.media_optout)
       AND (m.asset_key LIKE 'sha:%' OR EXISTS(SELECT 1 FROM qq_media_origins r WHERE r.media_id=m.id
@@ -372,7 +442,7 @@ func (s *QQStore) ClaimStickerVision(ctx context.Context) (*StickerVision, error
        WHERE source_id=$1 AND vision_state='running' AND vision_until<=now()
      ), candidate AS (
        SELECT m.id FROM qq_media_items m JOIN qq_media_blobs b ON b.sha256=m.blob_sha
-       WHERE m.source_id=$1 AND m.state='ready' AND m.vision_state='queued' AND octet_length(b.body)<=1048576
+       WHERE m.source_id=$1 AND m.state IN ('ready','pending') AND m.vision_state='queued'
        ORDER BY m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED
      ) UPDATE qq_media_items m SET vision_state='running',vision_until=now()+interval '30 seconds'
        FROM candidate c,qq_media_blobs b WHERE m.id=c.id AND b.sha256=m.blob_sha RETURNING m.id,m.revision,b.body`,
@@ -390,21 +460,31 @@ func (s *QQStore) ClaimStickerVision(ctx context.Context) (*StickerVision, error
 func (s *QQStore) StickerVisionActive(ctx context.Context, job *StickerVision) bool {
 	var active bool
 	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM qq_media_items
-      WHERE id=$1 AND revision=$2 AND source_id=$3 AND state='ready' AND vision_state='running' AND vision_until>now())`,
+      WHERE id=$1 AND revision=$2 AND source_id=$3 AND state IN ('ready','pending') AND vision_state='running' AND vision_until>now())`,
 		job.ID, job.Revision, s.SourceID).Scan(&active)
 	return err == nil && active
 }
 
 func (s *QQStore) CompleteStickerVision(ctx context.Context, job *StickerVision, label string, callErr error) error {
 	state := "done"
-	if !validStickerTag(label) {
+	if callErr != nil || !validStickerTag(label) {
 		if label != "跳过" || callErr != nil {
 			state = "failed"
 		}
 		label = ""
 	}
-	_, err := s.Pool.Exec(ctx, `UPDATE qq_media_items SET vision_suggestion=$4,vision_state=$5,vision_until=NULL
-      WHERE id=$1 AND revision=$2 AND source_id=$3 AND state='ready' AND vision_state='running' AND vision_until>now()`,
+	_, err := s.Pool.Exec(ctx, `UPDATE qq_media_items SET vision_suggestion=$4,vision_state=$5,vision_until=NULL,
+      tag=CASE WHEN $4<>'' THEN $4 ELSE tag END,state=CASE WHEN $4<>'' THEN 'ready' ELSE state END,
+      revision=revision+CASE WHEN $4<>'' AND tag<>$4 THEN 1 ELSE 0 END
+      WHERE id=$1 AND revision=$2 AND source_id=$3 AND state IN ('ready','pending') AND vision_state='running' AND vision_until>now()`,
 		job.ID, job.Revision, s.SourceID, label, state)
 	return err
+}
+
+func (l Library) StickerPreview(ctx context.Context, id int64) ([]byte, error) {
+	var raw []byte
+	err := l.Pool.QueryRow(ctx, `SELECT b.body FROM qq_media_items m JOIN sources s ON s.id=m.source_id
+		JOIN qq_media_blobs b ON b.sha256=m.blob_sha
+		WHERE m.id=$1 AND s.account_id=$2 AND s.kind='qq_onebot11' AND m.state<>'revoked'`, id, l.Account).Scan(&raw)
+	return raw, err
 }

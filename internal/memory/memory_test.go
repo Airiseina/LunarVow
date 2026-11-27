@@ -20,12 +20,12 @@ func TestMemoryCommandsDoNotGrantAccess(t *testing.T) {
 }
 
 func TestExplicitLocalRequestAndOrdinaryDiscussion(t *testing.T) {
-	for _, line := range []string{"这句话只存本地：明天的安排", "明天的安排，请不要发给模型。", "记住：安排=只存本地：明天的事"} {
+	for _, line := range []string{"仅本地记住：明天的安排", "仅本地更正：安排=周六", "仅本地记住:安排=周日"} {
 		if !LocalOnly(line) || CanClassify(line) {
 			t.Errorf("explicit request missed: %q", line)
 		}
 	}
-	for _, line := range []string{"图片里写着“不要上传”，是什么意思？", "只存本地的旅行计划怎么备份？", "允许模型讨论：我最近开始学陶艺"} {
+	for _, line := range []string{"图片里写着“不要上传”，是什么意思？", "游戏存档只在本地", "视频先不要上传", "这句话只存本地：明天的安排", "只存本地的旅行计划怎么备份？", "允许模型讨论：我最近开始学陶艺"} {
 		if LocalOnly(line) || !CanClassify(line) {
 			t.Errorf("ordinary discussion was blocked: %q", line)
 		}
@@ -45,6 +45,19 @@ func TestClassifiedDistinguishesSkipFromInvalidResult(t *testing.T) {
 	n, keep, err := Classified(`{"keep":true,"key":"爱好","value":"周末常玩模拟医院","visibility":"chat_shareable"}`, "周末总会和朋友一起玩《模拟医院》。", "event")
 	if err != nil || !keep || !n.Public || n.Body != "周末常玩模拟医院" {
 		t.Fatal("bot's paraphrase or group classification was lost", n, keep, err)
+	}
+}
+
+func TestPrivacyChecksUseConcreteIdentifiers(t *testing.T) {
+	for _, line := range []string{"中二病也要谈恋爱", "这个游戏好玩得别提了", "我的官服账号练得挺好", "密码学真有趣"} {
+		if Sensitive(line) {
+			t.Error("ordinary interest marked private", line)
+		}
+	}
+	for _, line := range []string{"手机号13800138000", "身份证110101199001011234", "密码：aB_123", "替我保密", "别在群里说这件事"} {
+		if !Sensitive(line) {
+			t.Error("explicit private information missed", line)
+		}
 	}
 }
 

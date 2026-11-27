@@ -105,7 +105,8 @@ func verifyLegacyLookupUpgrade(t *testing.T, ctx context.Context, pool *pgxpool.
 type lookupModel struct{}
 
 func (lookupModel) Generate(_ context.Context, _ model.Target, in []model.Message, _ int) (model.Result, error) {
-	text := in[len(in)-1].Text
+	last := in[len(in)-1]
+	text := strings.TrimPrefix(last.Text, "["+last.Speaker+"]: ")
 	if strings.HasPrefix(in[0].Text, "Output JSON only") {
 		switch text {
 		case "周末有哪些公开展览？", "公开展览还有哪些？":
@@ -258,7 +259,10 @@ func TestA4ConversationalLookupAndManagementBoundary(t *testing.T) {
 	}
 	start(fake)
 	reply("30902", "查到适合你周末去的展览甲")
-	reply("30902", "https://example.invalid/exhibit")
+	if count(`SELECT count(*) FROM outbox o JOIN actions a ON a.id=o.action_id JOIN threads t ON t.id=a.thread_id
+		WHERE t.group_id='30902' AND o.payload::text LIKE '%https://example.invalid/exhibit%'`) != 0 {
+		t.Fatal("lookup reply had a source URL appended mechanically")
+	}
 	reply("30902", "排队对话已回答")
 	eventually(t, "lookup acknowledgement", func() bool {
 		return count(`SELECT count(*) FROM message_anchors WHERE ticket_id IS NOT NULL AND reply_kind='task_result'`) == 1

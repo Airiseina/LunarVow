@@ -74,7 +74,7 @@ func (s *QQStore) recall(ctx context.Context, a AccessScope, query string, epoch
 	var vector []float32
 	var semantic []int64
 	if s.Memory.Encoder != nil {
-		vector, err = s.queryEmbedding(ctx, args, query, lex, epoch)
+		vector, err = s.queryEmbedding(ctx, a, args, query, lex, epoch)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -105,7 +105,7 @@ func (s *QQStore) recall(ctx context.Context, a AccessScope, query string, epoch
 		}
 	}
 	k := min(8, len(selected))
-	if k > 0 && s.Memory.Reranker != nil && s.MemoryCurrent(ctx, epoch) {
+	if k > 0 && s.Memory.Reranker != nil && s.MemoryCurrent(ctx, a.Thread, a.Actor, epoch) {
 		call, stop := context.WithTimeout(ctx, 1200*time.Millisecond)
 		idx, e := s.Memory.Reranker.Rank(call, query, inputs, k)
 		stop()
@@ -168,7 +168,7 @@ func (s *QQStore) sparseRecall(ctx context.Context, args []any, query string, na
 }
 
 // Embed new, permitted facts with the query so a daytime conversation need not wait for compaction.
-func (s *QQStore) queryEmbedding(ctx context.Context, args []any, query string, lex []int64, epoch int64) ([]float32, error) {
+func (s *QQStore) queryEmbedding(ctx context.Context, a AccessScope, args []any, query string, lex []int64, epoch int64) ([]float32, error) {
 	space := s.Memory.Encoder.Space()
 	rows, err := s.Pool.Query(ctx, authorizedFacts+`SELECT p.id,p.revision,p.fact_key||'：'||p.full_body FROM permitted p
 		WHERE NOT EXISTS(SELECT FROM memory_embeddings v WHERE v.memory_id=p.id AND v.revision=p.revision AND v.space=$8)
@@ -193,7 +193,7 @@ func (s *QQStore) queryEmbedding(ctx context.Context, args []any, query string, 
 	if rows.Err() != nil {
 		return nil, rows.Err()
 	}
-	if !s.MemoryCurrent(ctx, epoch) {
+	if !s.MemoryCurrent(ctx, a.Thread, a.Actor, epoch) {
 		return nil, context.Canceled
 	}
 	call, stop := context.WithTimeout(ctx, 1200*time.Millisecond)
@@ -216,7 +216,7 @@ func (s *QQStore) queryEmbedding(ctx context.Context, args []any, query string, 
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
-	current, err := currentMemory(ctx, tx, true)
+	current, err := currentMemory(ctx, tx, a, true)
 	if err != nil {
 		return nil, err
 	}

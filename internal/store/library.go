@@ -81,10 +81,6 @@ func (l Library) PublicFact(ctx context.Context, key, body string, external bool
 	if err = tx.QueryRow(ctx, `SELECT id::text FROM sources WHERE kind='qq_onebot11' AND account_id=$1 AND enabled`, l.Account).Scan(&source); err != nil {
 		return err
 	}
-	rev, err := bumpMemory(ctx, tx)
-	if err != nil {
-		return err
-	}
 	if _, err = tx.Exec(ctx, `UPDATE user_memories SET active=false,body='',valid_to=now() WHERE source_id=$1
 		AND visibility='BOT_PUBLIC' AND fact_key=$2 AND active`, source, key); err != nil {
 		return err
@@ -98,7 +94,7 @@ func (l Library) PublicFact(ctx context.Context, key, body string, external bool
 			return errArtifact
 		}
 		if _, err = tx.Exec(ctx, `INSERT INTO user_memories(source_id,subject,fact_key,body,visibility,external_allowed,revision,visibility_level)
-			VALUES($1,'bot',$2,$3,'BOT_PUBLIC',$4,$5,'chat_shareable')`, source, key, body, external, rev); err != nil {
+			VALUES($1,'bot',$2,$3,'BOT_PUBLIC',$4,nextval('memory_version_seq'),'chat_shareable')`, source, key, body, external); err != nil {
 			return err
 		}
 	}
@@ -167,9 +163,6 @@ func (l Library) Delete(ctx context.Context, id int64) (bool, error) {
 		return false, err
 	}
 	defer tx.Rollback(ctx)
-	if _, err = bumpMemory(ctx, tx); err != nil {
-		return false, err
-	}
 	tag, err := tx.Exec(ctx, `DELETE FROM memory_artifacts d USING memory_collections c,sources s
  WHERE d.id=$1 AND c.id=d.collection_id AND s.id=c.source_id AND c.scope='BOT_PUBLIC' AND s.kind='qq_onebot11' AND s.account_id=$2`, id, l.Account)
 	if err != nil || tag.RowsAffected() == 0 {

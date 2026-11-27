@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -345,7 +346,12 @@ func (r Runtime) routeLoop(ctx context.Context, ledger *store.QQStore) {
 
 func (r Runtime) chatLoop(ctx context.Context, ledger *store.QQStore, allowProactive bool) {
 	worker := "chat:" + rand.Text()
-	generator := chat.Worker{Gateway: r.Chat, Policy: r.Policy, Friends: r.Client.FriendIDs, Log: r.Log}
+	imageClient := &http.Client{Timeout: 8 * time.Second}
+	defer imageClient.CloseIdleConnections()
+	generator := chat.Worker{Gateway: r.Chat, Policy: r.Policy, Friends: r.Client.FriendIDs, Log: r.Log,
+		Download: func(ctx context.Context, ref qq.Segment) ([]byte, error) {
+			return sticker.Download(ctx, imageClient, ref, r.Client.ImageURL)
+		}}
 	for ctx.Err() == nil {
 		db, cancel := context.WithTimeout(ctx, 3*time.Second)
 		turn, err := ledger.ClaimTurn(db, worker, allowProactive)

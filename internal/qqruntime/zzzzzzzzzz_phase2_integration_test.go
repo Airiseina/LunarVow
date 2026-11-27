@@ -25,7 +25,7 @@ func TestPhaseTwoRevocationDuringCompression(t *testing.T) {
 	const actor = "24702"
 	f.set("friend", actor, 72)
 	command := func(id int, body string) { f.receive(id, actor, "", body, false, qq.GroupRoster{}, true); f.confirm() }
-	command(1, "记住：偏好=星露谷")
+	command(1, "记住：偏好=玩星露谷")
 	m := &memoryModels{calls: map[string]int{}}
 	now := time.Now().UTC()
 	night := time.Date(now.Year(), now.Month(), now.Day(), 19, 30, 0, 0, time.UTC)
@@ -179,7 +179,7 @@ func TestPhaseTwoNightIndexAndAudience(t *testing.T) {
 	command("记住：生日=五月")
 	command("记住：经历={\"value\":\"一起参观\",\"when\":\"上周\",\"place\":\"私人地点\"}")
 	command("记住：共同经历=我们约好下星期一起出发")
-	command("这句话只存本地：LOCAL_ONLY_SENTINEL")
+	command("仅本地记住：LOCAL_ONLY_SENTINEL")
 	if f.n(`SELECT count(DISTINCT note_format) FROM user_memories WHERE source_id=$1`, f.s.SourceID) != 4 {
 		t.Fatal("missing note format")
 	}

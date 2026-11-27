@@ -125,7 +125,7 @@ func TestA5MemoryScopesRevocationAndSummary(t *testing.T) {
 		}
 	}
 	put(actor, "", "记住：偏好=火锅旧事实")
-	put(actor, "", "这句话只存本地：LOCAL_ONLY_NAME")
+	put(actor, "", "仅本地记住：LOCAL_ONLY_NAME")
 	put(actor, "", "我喜欢什么？")
 	x, msg := turn()
 	contextCheck(msg, "火锅旧事实", "LOCAL_ONLY_NAME")

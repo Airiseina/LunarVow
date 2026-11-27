@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"lunarvow/internal/redline"
 )
@@ -48,6 +49,7 @@ type Segment struct {
 }
 type Message struct {
 	Account, ThreadKey, Kind, Actor, Group, MessageID, ReplyID, Text, DedupKey string
+	DisplayName                                                                string
 	OccurredAt                                                                 time.Time
 	Segments                                                                   []Segment
 	Mentioned, Anonymous, Observed                                             bool
@@ -101,6 +103,10 @@ func (p Policy) Normalize(raw []byte) (m Message, reason string) {
 		Time        int64           `json:"time"`
 		Message     json.RawMessage `json:"message"`
 		Anonymous   json.RawMessage `json:"anonymous"`
+		Sender      struct {
+			Card     string `json:"card"`
+			Nickname string `json:"nickname"`
+		} `json:"sender"`
 	}
 	if json.Unmarshal(raw, &e) != nil {
 		return m, "malformed"
@@ -119,6 +125,10 @@ func (p Policy) Normalize(raw []byte) (m Message, reason string) {
 	}
 	m.Account = p.Account
 	m.Actor = string(e.UserID)
+	m.DisplayName = CleanName(e.Sender.Card)
+	if m.DisplayName == "" {
+		m.DisplayName = CleanName(e.Sender.Nickname)
+	}
 	m.Group = string(e.GroupID)
 	m.MessageID = string(e.MessageID)
 	m.OccurredAt = time.Unix(e.Time, 0).UTC()
@@ -213,11 +223,23 @@ func (p Policy) Normalize(raw []byte) (m Message, reason string) {
 	m.Anonymous = e.SubType == "anonymous" || (len(e.Anonymous) > 0 && !bytes.Equal(bytes.TrimSpace(e.Anonymous), []byte("null")))
 	if m.Anonymous {
 		m.Actor = "anonymous"
+		m.DisplayName = "匿名群友"
 	}
 	m.Text = text.String()
 	sum := sha256.Sum256([]byte(m.ThreadKey + ":message:" + m.MessageID))
 	m.DedupKey = hex.EncodeToString(sum[:])
 	return m, ""
+}
+
+func CleanName(name string) string {
+	name = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, name)
+	runes := []rune(strings.TrimSpace(name))
+	return string(runes[:min(len(runes), 40)])
 }
 
 const FixedReply = "收到！我已经收到你的消息，聊天功能还在准备中。"

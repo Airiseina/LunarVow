@@ -71,8 +71,6 @@ func (s *QQStore) acceptChat(ctx context.Context, tx pgx.Tx, m qq.Message, event
 			text = "已取消你的聊天请求。"
 		}
 		return s.enqueue(ctx, tx, m, event, thread, "", text, nil)
-	case "":
-		return nil
 	default:
 		_, err := tx.Exec(ctx, `UPDATE events SET chat_pending=true WHERE id=$1`, event)
 		return err
@@ -185,15 +183,17 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 		limit = 6
 	}
 	rows, err := s.Pool.Query(ctx, `WITH entries AS (
-        SELECT e.seq,0 AS offset_order,'user' AS role,left(q.text_body,1600) AS body,
+        SELECT e.seq,0 AS offset_order,'user' AS role,
+            CASE WHEN btrim(q.text_body)='' AND q.segments @> '[{"type":"image"}]' THEN '[图片]' ELSE left(q.text_body,1600) END AS body,
             e.id AS event_id,NULL::uuid AS action_id,tm.topic_id,e.received_at
         FROM events e JOIN LATERAL (
-          SELECT hot.text_body FROM qq_messages hot WHERE hot.event_id=e.id AND (($10::bigint=0 AND NOT $12) OR hot.text_body<>'')
-          UNION ALL SELECT cold.text_body FROM conversation_messages_cold cold WHERE ($10::bigint>0 OR $12) AND cold.event_id=e.id
+          SELECT hot.text_body,hot.segments FROM qq_messages hot WHERE hot.event_id=e.id AND (($10::bigint=0 AND NOT $12) OR hot.text_body<>'' OR hot.segments<>'[]')
+          UNION ALL SELECT cold.text_body,cold.segments FROM conversation_messages_cold cold WHERE ($10::bigint>0 OR $12) AND cold.event_id=e.id
         ) q ON true
         LEFT JOIN qq_topic_members tm ON tm.event_id=e.id
         WHERE e.source_id=$1 AND e.thread_id=$2 AND (e.seq<=$3 OR ($13 AND e.qq_observed AND e.seq<=(SELECT checked_through FROM qq_group_activity WHERE thread_id=$2))) AND (NOT e.qq_observed OR e.id=$5 OR ($4 AND tm.topic_id=NULLIF($6,'')::uuid))
-        AND btrim(q.text_body,E' \t\r\n') NOT IN ('','/status','/cancel','回复进度','停止回复')
+        AND (btrim(q.text_body,E' \t\r\n')<>'' OR q.segments @> '[{"type":"image"}]')
+        AND btrim(q.text_body,E' \t\r\n') NOT IN ('/status','/cancel','回复进度','停止回复')
         AND ($12 OR e.id=$5 OR (NOT $4 AND $6='' AND tm.topic_id IS NULL) OR tm.topic_id=NULLIF($6,'')::uuid)
         AND NOT EXISTS(SELECT 1 FROM memory_hidden_events mh WHERE mh.event_id=e.id)
         AND (NOT EXISTS(SELECT 1 FROM event_assignments a WHERE a.event_id=e.id AND a.handler<>'chat')
@@ -208,7 +208,7 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
         WHERE tr.thread_id=$2 AND a.source_id=$1 AND tr.input_watermark<$3 AND o.status='confirmed'
         AND ($12 OR (NOT $4 AND $6='' AND tm.topic_id IS NULL) OR tm.topic_id=NULLIF($6,'')::uuid
 			OR (NOT $4 AND first.kind='qq_dm_open' AND NOT EXISTS(SELECT FROM events newer WHERE newer.thread_id=first.thread_id AND newer.kind='qq_message' AND newer.seq>first.seq AND newer.seq<(SELECT seq FROM events WHERE id=$5))))
-        AND (o.memory_epoch IS NULL OR o.memory_epoch=(SELECT epoch FROM memory_clock))
+        AND (o.memory_epoch IS NULL OR o.memory_epoch=memory_epoch(first.source_id,first.thread_id,first.actor_id))
         AND NOT EXISTS(SELECT 1 FROM events e JOIN memory_hidden_events mh ON mh.event_id=e.id
            WHERE e.thread_id=tr.thread_id AND e.seq BETWEEN first.seq AND tr.input_watermark)
         UNION ALL
@@ -218,7 +218,7 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
         LEFT JOIN qq_topic_members tm ON tm.event_id=e.id LEFT JOIN conversation_replies_cold c ON $10>0 AND c.action_id=a.id
         WHERE k.thread_id=$2 AND k.source_id=$1 AND k.workflow='chat.lookup.v1' AND a.turn_id IS NULL AND e.seq<$3 AND o.status='confirmed'
         AND ((NOT $4 AND $6='' AND tm.topic_id IS NULL) OR tm.topic_id=NULLIF($6,'')::uuid)
-        AND (o.memory_epoch IS NULL OR o.memory_epoch=(SELECT epoch FROM memory_clock))
+        AND (o.memory_epoch IS NULL OR o.memory_epoch=memory_epoch(e.source_id,e.thread_id,e.actor_id))
         AND NOT EXISTS(SELECT 1 FROM memory_hidden_events mh WHERE mh.event_id=e.id)
         UNION ALL
         SELECT e.seq,1,'assistant',left(o.payload#>>'{message,0,data,text}',1200),e.id,a.id,NULL::uuid,e.received_at
@@ -233,7 +233,11 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
           FROM entries WHERE body IS NOT NULL
         )
         SELECT role,body,seq,quoted,event_id=$5 AND action_id IS NULL,
-          CASE WHEN $4 AND role='user' THEN 'member_'||left(md5($2::uuid::text||'/'||(SELECT actor_id FROM events WHERE id=chosen.event_id)),12) ELSE '' END FROM (
+          CASE WHEN $4 AND role='user' THEN (SELECT CASE WHEN q.anonymous THEN '匿名群友' WHEN q.sender_name='' THEN '群友·'||right(e.actor_id,4)
+            ELSE q.sender_name||CASE WHEN EXISTS(SELECT FROM qq_messages dup JOIN events other ON other.id=dup.event_id
+              WHERE other.thread_id=e.thread_id AND other.actor_id<>e.actor_id AND dup.sender_name=q.sender_name)
+              THEN '·'||right(e.actor_id,4) ELSE '' END END FROM qq_messages q JOIN events e ON e.id=q.event_id WHERE e.id=chosen.event_id)
+            ELSE '' END,event_id::text FROM (
           SELECT role,CASE WHEN $10::bigint>0 THEN left(body,140) ELSE body END AS body,seq,offset_order,quoted,event_id,action_id
           FROM marked WHERE CASE WHEN $12 THEN received_at>=$7 AND EXISTS(SELECT FROM events e WHERE e.id=marked.event_id AND `+eligibleMemoryEvent+`)
 			WHEN $10>0
@@ -254,8 +258,11 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 		var m model.Message
 		var seq int64
 		var quoted, trigger bool
-		if err = rows.Scan(&m.Role, &m.Text, &seq, &quoted, &trigger, &m.Speaker); err != nil {
+		if err = rows.Scan(&m.Role, &m.Text, &seq, &quoted, &trigger, &m.Speaker, &m.EventID); err != nil {
 			return historyWindow{}, err
+		}
+		if m.Speaker != "" {
+			m.Text = "[" + m.Speaker + "]: " + m.Text
 		}
 		if len(m.Text) > remaining {
 			break
@@ -293,7 +300,7 @@ func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p 
 	}
 	var status string
 	if t.MemoryEpoch != 0 {
-		epoch, err := currentMemory(ctx, tx, true)
+		epoch, err := currentMemory(ctx, tx, s.scope(t.Thread, t.Message), true)
 		if err != nil {
 			return err
 		}
@@ -333,7 +340,7 @@ func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p 
 				return tx.Commit(ctx)
 			}
 		}
-		if p.SendMedia && !t.Proactive && status == "completed" && t.Message.Actor != "anonymous" {
+		if p.SendMedia && status == "completed" && t.Message.Actor != "anonymous" {
 			if err = pgx.BeginFunc(ctx, tx, func(choice pgx.Tx) error {
 				var pickErr error
 				meta.MediaID, meta.MediaVersion, pickErr = s.chooseSticker(ctx, choice, t, text)

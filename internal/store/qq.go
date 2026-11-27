@@ -13,7 +13,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"lunarvow/internal/memory"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/redline"
 	"lunarvow/internal/worker/sticker"
@@ -140,9 +139,6 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 		}
 	}
 	if m.Observed {
-		if memory.LocalOnly(m.Text) {
-			return drop("unmentioned_group")
-		}
 		var eligible bool
 		if err = tx.QueryRow(ctx, `SELECT `+familiarGroup+` FROM qq_group_activity g WHERE g.thread_id=$1`, thread).Scan(&eligible); err != nil {
 			return false, err
@@ -178,10 +174,10 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 	if err != nil {
 		return false, err
 	}
-	if _, err = tx.Exec(ctx, `INSERT INTO qq_messages(event_id,platform_message_id,text_body,segments,reply_to_message_id,anonymous,sender_is_friend,memory_eligible)
+	if _, err = tx.Exec(ctx, `INSERT INTO qq_messages(event_id,platform_message_id,text_body,segments,reply_to_message_id,anonymous,sender_is_friend,memory_eligible,sender_name)
 	    VALUES($1,$2,$3,$4,NULLIF($5,''),$6,$7,$7 AND EXISTS(
-	      SELECT 1 FROM qq_relations WHERE source_id=$8 AND actor_id=$9 AND score>=60))`,
-		event, m.MessageID, m.Text, segments, m.ReplyID, m.Anonymous, friend, s.SourceID, m.Actor); err != nil {
+	      SELECT 1 FROM qq_relations WHERE source_id=$8 AND actor_id=$9 AND score>=60),$10)`,
+		event, m.MessageID, m.Text, segments, m.ReplyID, m.Anonymous, friend, s.SourceID, m.Actor, qq.CleanName(m.DisplayName)); err != nil {
 		return false, err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE events SET content_ref=$2 WHERE id=$1`, event, "qq_message:"+event); err != nil {
@@ -370,7 +366,7 @@ func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDel
 		}
 	}
 	if code == "" && d.MemoryEpoch != 0 {
-		epoch, err := currentMemory(ctx, tx, true)
+		epoch, err := currentMemory(ctx, tx, AccessScope{Source: s.SourceID, Thread: d.ThreadID, Actor: d.Owner}, true)
 		if err != nil {
 			return nil, err
 		}
@@ -419,7 +415,7 @@ func taskDeliveryActive(ctx context.Context, q taskQuery, d *QQDelivery) (bool, 
 }
 func (s *QQStore) TaskDeliveryActive(ctx context.Context, d *QQDelivery) (bool, error) {
 	if d.MemoryEpoch != 0 {
-		epoch, err := currentMemory(ctx, s.Pool, false)
+		epoch, err := currentMemory(ctx, s.Pool, AccessScope{Source: s.SourceID, Thread: d.ThreadID, Actor: d.Owner}, false)
 		if err != nil || epoch != d.MemoryEpoch {
 			return false, err
 		}

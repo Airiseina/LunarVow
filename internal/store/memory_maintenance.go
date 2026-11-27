@@ -22,10 +22,6 @@ func (s *QQStore) MaintainMemory(ctx context.Context) error {
 	if err = tx.QueryRow(ctx, `SELECT next_run_at FROM memory_maintenance WHERE source_id=$1 FOR UPDATE`, s.SourceID).Scan(&next); err != nil {
 		return err
 	}
-	epoch, err := currentMemory(ctx, tx, true)
-	if err != nil {
-		return err
-	}
 	rows, err := tx.Query(ctx, `SELECT e.id::text,e.thread_id::text,e.actor_id,t.kind,q.text_body,e.memory_order
      FROM events e JOIN qq_messages q ON q.event_id=e.id JOIN threads t ON t.id=e.thread_id
      WHERE e.source_id=$1 AND t.kind IN ('dm','group') AND NOT q.anonymous
@@ -66,7 +62,7 @@ func (s *QQStore) MaintainMemory(ctx context.Context) error {
 					return err
 				}
 			} else if note, ok := memory.NaturalNote(c.body, c.event); ok {
-				if err = saveExtractedNote(ctx, tx, c.a, note, c.event, epoch, ""); err != nil {
+				if err = saveExtractedNote(ctx, tx, c.a, note, c.event, ""); err != nil {
 					return err
 				}
 			}
@@ -107,8 +103,9 @@ func (s *QQStore) MaintainMemory(ctx context.Context) error {
 			return err
 		}
 		summaries, err := tx.Exec(ctx, `DELETE FROM memory_summaries WHERE thread_id IN (
-		  SELECT ms.thread_id FROM memory_summaries ms WHERE ms.epoch<>$1 AND EXISTS
-		  (SELECT 1 FROM events e WHERE e.thread_id=ms.thread_id AND e.source_id=$2) LIMIT 20)`, epoch, s.SourceID)
+		  SELECT ms.thread_id FROM memory_summaries ms JOIN threads t ON t.id=ms.thread_id
+		  WHERE ms.epoch<>memory_epoch($1,t.id,t.owner_id) AND EXISTS
+		  (SELECT 1 FROM events e WHERE e.thread_id=ms.thread_id AND e.source_id=$1) LIMIT 20)`, s.SourceID)
 		if err != nil {
 			return err
 		}

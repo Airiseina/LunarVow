@@ -316,7 +316,7 @@ func TestMemoryQuotaAndColdOriginal(t *testing.T) {
 		f.n(`SELECT count(*) FROM memory_fact_contents WHERE source_id=$1 AND fact_key='笔记1' AND trajectory_state='deferred' AND full_body LIKE '%原文末尾'`, f.s.SourceID) != 1 {
 		t.Fatal("full hot set rejected the new fact or lost an original while offline")
 	}
-	command(3, "记住：旅行清单=只存本地：这次的旅行计划")
+	command(3, "仅本地记住：旅行清单=这次的旅行计划")
 	if f.n(`SELECT count(*) FROM user_memories WHERE source_id=$1 AND fact_key='旅行清单'`, f.s.SourceID) != 0 {
 		t.Fatal("a local-only statement entered long-term memory")
 	}

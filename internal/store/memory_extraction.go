@@ -74,6 +74,9 @@ func (s *QQStore) CompleteExtraction(ctx context.Context, x *Extraction, accept 
 	if !accept || x.Note.Key == "" {
 		return tx.Commit(ctx)
 	}
+	if _, err = currentMemory(ctx, tx, x.Scope, true); err != nil {
+		return err
+	}
 	var eligible bool
 	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM events e JOIN sources s ON s.id=e.source_id WHERE e.id=$1
 		AND e.source_id=$2 AND s.enabled AND `+eligibleMemoryEvent+` AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id))`,
@@ -81,11 +84,7 @@ func (s *QQStore) CompleteExtraction(ctx context.Context, x *Extraction, accept 
 		return err
 	}
 	if eligible {
-		epoch, err := currentMemory(ctx, tx, false)
-		if err != nil {
-			return err
-		}
-		if err = saveExtractedNote(ctx, tx, x.Scope, x.Note, x.Event, epoch, x.requestedKey); err != nil {
+		if err = saveExtractedNote(ctx, tx, x.Scope, x.Note, x.Event, x.requestedKey); err != nil {
 			return err
 		}
 	}
@@ -97,7 +96,7 @@ func queueExtraction(ctx context.Context, tx pgx.Tx, event, key string) error {
 	return err
 }
 
-func saveExtractedNote(ctx context.Context, tx pgx.Tx, a AccessScope, n memory.Note, event string, epoch int64, requestedKey string) error {
+func saveExtractedNote(ctx context.Context, tx pgx.Tx, a AccessScope, n memory.Note, event, requestedKey string) error {
 	visibility := "PRIVATE"
 	if a.Kind == "group" {
 		visibility = "GROUP_ONLY"
@@ -132,5 +131,5 @@ func saveExtractedNote(ctx context.Context, tx pgx.Tx, a AccessScope, n memory.N
 			return err
 		}
 	}
-	return insertNote(ctx, tx, a, visibility, n, event, epoch)
+	return insertNote(ctx, tx, a, visibility, n, event)
 }

@@ -83,11 +83,6 @@ func (s *QQStore) adminRelation(ctx context.Context, tx pgx.Tx, m qq.Message, ev
 	if err != nil {
 		return err
 	}
-	if score-delta >= affinity.Familiar && score < affinity.Familiar {
-		if _, err = bumpMemory(ctx, tx); err != nil {
-			return err
-		}
-	}
 	return reply(fmt.Sprintf("已记录好感分调整。当前 %d 分。", score))
 }
 

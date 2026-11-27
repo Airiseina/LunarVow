@@ -115,10 +115,11 @@ func (s *QQStore) resolveTopicReference(ctx context.Context, tx pgx.Tx, event, t
       SELECT a.event_id,a.id FROM message_anchors anchor
       JOIN outbox o ON o.platform_message_id=anchor.platform_message_id AND o.status='confirmed'
       JOIN actions a ON a.id=o.action_id AND a.source_id=anchor.source_id AND a.thread_id=anchor.thread_id
+      JOIN events origin ON origin.id=a.event_id
       WHERE anchor.source_id=$1 AND anchor.thread_id=$2 AND anchor.platform_message_id=$4
       AND (a.turn_id IS NOT NULL OR (a.task_reply_kind='result' AND EXISTS(
         SELECT 1 FROM tickets k WHERE k.id=a.ticket_id AND k.workflow='chat.lookup.v1')))
-      AND (o.memory_epoch IS NULL OR o.memory_epoch=(SELECT epoch FROM memory_clock))
+      AND (o.memory_epoch IS NULL OR o.memory_epoch=memory_epoch(a.source_id,a.thread_id,origin.actor_id))
       AND NOT EXISTS(SELECT 1 FROM turns tr JOIN events first ON first.id=tr.input_event_id
           JOIN events affected ON affected.thread_id=tr.thread_id AND affected.seq BETWEEN first.seq AND tr.input_watermark
           JOIN memory_hidden_events h ON h.event_id=affected.id WHERE tr.id=a.turn_id)

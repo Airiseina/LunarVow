@@ -17,7 +17,7 @@ import (
 func TestTRPCStickerVisionRequest(t *testing.T) {
 	const sample = "data:image/png;base64,c3ludGhldGlj"
 	requests := make(chan bool, 1)
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Model     string
 			MaxTokens int `json:"max_tokens"`
@@ -31,7 +31,7 @@ func TestTRPCStickerVisionRequest(t *testing.T) {
 			}
 		}
 		err := json.NewDecoder(r.Body).Decode(&req)
-		requests <- err == nil && r.URL.Path == "/v1/chat/completions" && r.Header.Get("Authorization") == "Bearer local-test" &&
+		requests <- err == nil && r.URL.Path == "/v1/chat/completions" && r.URL.Query().Get("api-version") == "2026-01" && r.Header.Get("Authorization") == "Bearer local-test" &&
 			req.Model == "vision-test" && req.MaxTokens == 16 && !req.Stream &&
 			len(req.Messages) == 1 && req.Messages[0].Role == "user" && len(req.Messages[0].Content) == 2 &&
 			req.Messages[0].Content[0].Type == "text" && req.Messages[0].Content[0].Text == "建议一个标签" &&
@@ -41,7 +41,7 @@ func TestTRPCStickerVisionRequest(t *testing.T) {
 		_, _ = w.Write([]byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":"庆祝"},"finish_reason":"stop"}]}`))
 	}))
 	defer server.Close()
-	a := TRPC{Client: server.Client(), Providers: map[string]Provider{"default": {BaseURL: server.URL + "/v1", Key: "local-test"}}}
+	a := TRPC{Client: server.Client(), Providers: map[string]Provider{"default": {BaseURL: server.URL + "/v1?api-version=2026-01", Key: "local-test"}}}
 	result, err := a.Generate(context.Background(), Target{Provider: "default", Model: "vision-test"},
 		[]Message{{Role: "user", Text: "建议一个标签", ImageData: sample}}, 16)
 	if err != nil || result.Text != "庆祝" || result.Usage != nil {

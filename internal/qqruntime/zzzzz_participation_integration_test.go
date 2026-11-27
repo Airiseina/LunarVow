@@ -396,8 +396,8 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 	if err := ledger.CompleteStickerVision(ctx, job, "安慰", nil); err != nil {
 		t.Fatal(err)
 	}
-	if count(`SELECT count(*) FROM qq_media_items WHERE source_id=$1 AND tag='庆祝' AND vision_suggestion='安慰'`, ledger.SourceID) != 1 {
-		t.Fatal("duplicate image or suggestion overwrote manual tag")
+	if count(`SELECT count(*) FROM qq_media_items WHERE id=$1 AND tag='安慰' AND state='ready' AND vision_suggestion='安慰'`, job.ID) != 1 {
+		t.Fatal("valid visual label did not make the captured image usable")
 	}
 	accept(makeMessage(user, secondGroup, "介绍一下活动", "", true), true)
 	finish(turn(false, true), "")
@@ -407,8 +407,8 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 	accept(makeMessage(user, secondGroup, "好消息，我通过了考试", "", true), true)
 	finish(turn(false, true), "恭喜你！")
 	d = claim()
-	if d.MediaID != 0 {
-		t.Fatal("group asset escaped its permission scope")
+	if d.MediaID == 0 {
+		t.Fatal("ready sticker was not reused in a send-enabled conversation")
 	}
 	confirm(d)
 	accept(makeMessage(user, group, "好消息，我通过了考试", "", true), true)

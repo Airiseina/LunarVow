@@ -28,7 +28,7 @@ type TRPC struct {
 
 func ValidProvider(p Provider) bool {
 	u, err := url.Parse(p.BaseURL)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(p.BaseURL, "#") {
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil {
 		return false
 	}
 	return p.Key != "" && len(p.Key) <= 4096 && strings.IndexFunc(p.Key, func(r rune) bool { return r <= 32 || r >= 127 }) < 0
@@ -48,11 +48,20 @@ func (a TRPC) Generate(ctx context.Context, t Target, messages []Message, maxTok
 	if p.Key == "" {
 		return Result{}, Failure{Code: "provider_config"}
 	}
-	baseURL := strings.TrimRight(p.BaseURL, "/")
+	baseURL := p.BaseURL
 	if baseURL == "" {
 		// Match the default endpoint of existing openai_compatible configurations.
 		baseURL = "https://api.openai.com/v1"
 	}
+	endpoint, err := url.Parse(baseURL)
+	if err != nil || endpoint.Hostname() == "" || endpoint.User != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") {
+		return Result{}, Failure{Code: "provider_config"}
+	}
+	query := endpoint.Query()
+	endpoint.RawQuery = ""
+	endpoint.Fragment = ""
+	endpoint.Path = strings.TrimRight(endpoint.Path, "/") + "/"
+	baseURL = endpoint.String()
 	client := a.Client
 	if client == nil {
 		client = http.DefaultClient
@@ -66,17 +75,23 @@ func (a TRPC) Generate(ctx context.Context, t Target, messages []Message, maxTok
 		topenai.WithOpenAIOptions(option.WithHTTPClient(client), option.WithMaxRetries(0), option.WithMiddleware(attempt.observe)),
 		topenai.WithChatRequestCallback(func(_ context.Context, req *oai.ChatCompletionNewParams) {
 			// Existing compatible endpoints expect their output budget in max_tokens.
-			for i, msg := range messages {
-				if i < len(req.Messages) && msg.Speaker != "" && req.Messages[i].OfUser != nil {
-					req.Messages[i].OfUser.Name = oai.String(msg.Speaker)
-				}
-			}
 			req.MaxTokens = req.MaxCompletionTokens
 			req.MaxCompletionTokens = param.Opt[int64]{}
 		}),
+		topenai.WithOpenAIOptions(option.WithMiddleware(func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+			values := req.URL.Query()
+			for key, items := range query {
+				values[key] = items
+			}
+			req.URL.RawQuery = values.Encode()
+			return next(req)
+		})),
 	)
 	input := make([]tmodel.Message, 0, len(messages))
 	for _, m := range messages {
+		if m.Role == "user" && m.Speaker != "" && !strings.HasPrefix(m.Text, "["+qq.CleanName(m.Speaker)+"]: ") {
+			m.Text = "[" + qq.CleanName(m.Speaker) + "]: " + m.Text
+		}
 		message := tmodel.Message{Role: tmodel.Role(m.Role), Content: m.Text}
 		if m.ImageData != "" {
 			message.Content = ""

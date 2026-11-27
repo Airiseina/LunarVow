@@ -14,8 +14,8 @@ import (
 )
 
 type memoryJob struct {
-	scope, kind, space       string
-	generation, fence, epoch int64
+	scope, kind, space string
+	generation, fence  int64
 }
 
 // RunMemoryBatch processes a bounded slice. The scheduler also supplies a deadline at 05:00.
@@ -53,8 +53,8 @@ func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time) (bool, erro
 	), claimed AS (UPDATE memory_watermarks w SET lease_until=clock_timestamp()+interval '4 minutes',fence=fence+1
 		FROM pick p WHERE w.source_id=p.source_id AND w.scope_key=p.scope_key
 		RETURNING w.scope_key,w.generation,w.fence,p.kind)
-	SELECT c.scope_key,c.generation,c.fence,c.kind,clock.epoch FROM claimed c CROSS JOIN memory_clock clock`,
-		s.SourceID, j.space, s.Memory.Raptor, s.Memory.Graph).Scan(&j.scope, &j.generation, &j.fence, &j.kind, &j.epoch)
+	SELECT c.scope_key,c.generation,c.fence,c.kind FROM claimed c`,
+		s.SourceID, j.space, s.Memory.Raptor, s.Memory.Graph).Scan(&j.scope, &j.generation, &j.fence, &j.kind)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return progress, nil
 	}
@@ -80,12 +80,12 @@ func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time) (bool, erro
 }
 func (s *QQStore) memoryJobActive(ctx context.Context, j memoryJob) bool {
 	var ok bool
-	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM memory_watermarks w CROSS JOIN memory_clock c
-		WHERE w.source_id=$1 AND scope_key=$2 AND generation=$3 AND fence=$4 AND lease_until>clock_timestamp() AND c.epoch=$5
+	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM memory_watermarks w
+		WHERE w.source_id=$1 AND scope_key=$2 AND generation=$3 AND fence=$4 AND lease_until>clock_timestamp()
 		AND NOT EXISTS(SELECT FROM user_memories m LEFT JOIN qq_relations r ON r.source_id=m.source_id AND r.actor_id=m.subject
 			WHERE m.source_id=w.source_id AND m.scope_key=w.scope_key AND m.active AND m.external_allowed AND m.visibility<>'BOT_PUBLIC'
 			AND (coalesce(r.score,0)<60 OR EXISTS(SELECT FROM qq_group_activity g WHERE g.thread_id=m.thread_id AND g.score<0))))`,
-		s.SourceID, j.scope, j.generation, j.fence, j.epoch).Scan(&ok)
+		s.SourceID, j.scope, j.generation, j.fence).Scan(&ok)
 	return err == nil && ok
 }
 
@@ -148,11 +148,7 @@ func (s *QQStore) buildMemory(ctx context.Context, now time.Time, j memoryJob) e
 		return err
 	}
 	defer tx.Rollback(ctx)
-	epoch, err := currentMemory(ctx, tx, true)
-	if err != nil {
-		return err
-	}
-	if epoch != j.epoch {
+	if !s.memoryJobActive(ctx, j) {
 		return context.Canceled
 	}
 	var generation int64
@@ -348,10 +344,6 @@ func (s *QQStore) stageTrajectories(ctx context.Context, now time.Time) (bool, e
 		return false, err
 	}
 	defer tx.Rollback(ctx)
-	epoch, err := currentMemory(ctx, tx, true)
-	if err != nil {
-		return false, err
-	}
 	// Admission is immutable; group silence, score loss and forgotten inputs are checked again here.
 	rows, err := tx.Query(ctx, `SELECT e.id::text,e.thread_id::text,e.actor_id,t.kind,e.seq,e.memory_order,q.text_body,e.received_at
 		FROM events e JOIN qq_messages q ON q.event_id=e.id JOIN threads t ON t.id=e.thread_id
@@ -410,7 +402,7 @@ func (s *QQStore) stageTrajectories(ctx context.Context, now time.Time) (bool, e
 				if v.a.Kind == "group" {
 					visibility = "GROUP_ONLY"
 				}
-				if err = insertNote(ctx, tx, v.a, visibility, n, v.event, epoch); err != nil {
+				if err = insertNote(ctx, tx, v.a, visibility, n, v.event); err != nil {
 					return false, err
 				}
 			}
@@ -456,7 +448,7 @@ func (s *QQStore) stageTrajectories(ctx context.Context, now time.Time) (bool, e
 	tag, err := tx.Exec(ctx, `WITH expired AS (
 		SELECT q.event_id FROM qq_messages q JOIN events e ON e.id=q.event_id WHERE e.source_id=$1 AND NOT q.memory_eligible
 		AND NOT e.chat_pending AND e.received_at<$2 AND (q.text_body<>'' OR q.segments<>'[]') ORDER BY e.memory_order LIMIT 48 FOR UPDATE OF q SKIP LOCKED)
-		UPDATE qq_messages q SET text_body='',segments='[]' FROM expired WHERE expired.event_id=q.event_id`, s.SourceID, now.Add(-24*time.Hour))
+		UPDATE qq_messages q SET text_body='',segments='[]' FROM expired WHERE expired.event_id=q.event_id`, s.SourceID, now.Add(-14*24*time.Hour))
 	if err != nil {
 		return false, err
 	}
@@ -466,7 +458,7 @@ func (s *QQStore) stageTrajectories(ctx context.Context, now time.Time) (bool, e
 		JOIN qq_messages q ON q.event_id=e.id WHERE e.source_id=$1 AND e.received_at<$2 AND NOT q.memory_eligible
 		AND (tr.id IS NOT NULL OR k.workflow='chat.lookup.v1') AND o.status='confirmed' AND o.payload ? 'message'
 		ORDER BY e.memory_order LIMIT 48 FOR UPDATE OF o SKIP LOCKED)
-		UPDATE outbox o SET payload=o.payload-'message' FROM picked WHERE o.action_id=picked.action_id`, s.SourceID, now.Add(-24*time.Hour))
+		UPDATE outbox o SET payload=o.payload-'message' FROM picked WHERE o.action_id=picked.action_id`, s.SourceID, now.Add(-14*24*time.Hour))
 	if err != nil {
 		return false, err
 	}

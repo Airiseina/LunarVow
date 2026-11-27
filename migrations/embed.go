@@ -5,4 +5,4 @@ import "embed"
 //go:embed *.sql
 var FS embed.FS
 
-const Version int64 = 15
+const Version int64 = 16

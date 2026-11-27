@@ -36,6 +36,17 @@ type ChatIngress struct {
 func (s *QQStore) dispatch(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread string, in ChatIngress) error {
 	text := strings.TrimSpace(m.Text)
 	if text == "" {
+		for _, seg := range m.Segments {
+			if seg.Type == "image" {
+				if err := s.assignTopic(ctx, tx, m, event, thread); err != nil {
+					return err
+				}
+				if err := assign(ctx, tx, event, m.Actor, "chat", 0); err != nil {
+					return err
+				}
+				return s.acceptChat(ctx, tx, m, event, thread)
+			}
+		}
 		return nil
 	}
 	if m.Kind == "dm" && !m.Anonymous && in.AdminID != "" && m.Actor == in.AdminID {
@@ -64,7 +75,7 @@ func (s *QQStore) dispatch(ctx context.Context, tx pgx.Tx, m qq.Message, event, 
 		var epoch int64
 		var err error
 		if i.Kind == "read" || i.Kind == "read_fact" {
-			epoch, err = currentMemory(ctx, tx, true)
+			epoch, err = currentMemory(ctx, tx, s.scope(thread, m), true)
 			if err != nil {
 				return err
 			}

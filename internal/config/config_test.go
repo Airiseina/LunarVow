@@ -9,7 +9,7 @@ import (
 
 func TestMemoryEndpointsAndIndependentIndexFlags(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "memory.json")
-	if err := os.WriteFile(path, []byte(`{"memory":{"embedding":{"url":"https://example.org/v1/embeddings","model":"embed"},"structured_index":{"raptor_enabled":true,"graph_enabled":false}}}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"memory":{"embedding":{"url":"http://one-api:3000/v1/embeddings?api-version=2026-01","model":"embed"},"structured_index":{"raptor_enabled":true,"graph_enabled":false}}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := Load(path)

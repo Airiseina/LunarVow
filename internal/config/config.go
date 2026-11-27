@@ -174,8 +174,8 @@ func Load(path string) (Config, error) {
 		}
 	}
 	for name, p := range map[string]retriever.Endpoint{"embedding": c.Memory.Embedding, "reranker": c.Memory.Reranker} {
-		if (p.URL != "" || p.Model != "") && (!endpoint(p.URL, true) || strings.TrimSpace(p.Model) == "" || len(p.Model) > 128) {
-			return c, invalid("memory." + name + " requires an HTTPS URL and model")
+		if (p.URL != "" || p.Model != "") && (!endpoint(p.URL) || strings.TrimSpace(p.Model) == "" || len(p.Model) > 128) {
+			return c, invalid("memory." + name + " requires an HTTP(S) URL and model")
 		}
 	}
 	return c, nil
@@ -248,7 +248,7 @@ func (c Config) ServeSecrets() (s ServiceSecrets, err error) {
 		}
 	}
 	if c.QQ.StatusURL != "" || c.QQ.WebSocketURL != "" || c.QQ.ReverseWS {
-		if !endpoint(c.QQ.StatusURL, false) {
+		if !endpoint(c.QQ.StatusURL) {
 			if c.QQ.StatusURL != "" {
 				return s, invalid("qq.status_url must be an HTTP(S) URL without credentials, query, or fragment")
 			}
@@ -278,7 +278,12 @@ func (m Model) GatewayURL() string {
 	if m.BaseURL != "" {
 		return m.BaseURL
 	}
-	return strings.TrimSuffix(strings.TrimRight(m.ModelsURL, "/"), "/models")
+	u, err := url.Parse(m.ModelsURL)
+	if err != nil {
+		return ""
+	}
+	u.Path = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/models")
+	return u.String()
 }
 
 func qqID(s string) bool {
@@ -286,11 +291,10 @@ func qqID(s string) bool {
 	return err == nil && n > 0 && strconv.FormatInt(n, 10) == s
 }
 
-func endpoint(value string, httpsOnly bool) bool {
+func endpoint(value string) bool {
 	u, err := url.Parse(value)
-	return err == nil && u.Hostname() != "" && u.User == nil && u.RawQuery == "" &&
-		!u.ForceQuery && !strings.Contains(value, "#") &&
-		(u.Scheme == "https" || (!httpsOnly && u.Scheme == "http"))
+	return err == nil && u.Hostname() != "" && u.User == nil &&
+		(u.Scheme == "https" || u.Scheme == "http")
 }
 
 func (c Config) bearer(env, path, field string) (string, error) {

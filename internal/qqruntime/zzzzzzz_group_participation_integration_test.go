@@ -34,11 +34,12 @@ type participationModel struct{ calls atomic.Int32 }
 func (m *participationModel) Generate(_ context.Context, _ model.Target, messages []model.Message, _ int) (model.Result, error) {
 	m.calls.Add(1)
 	for _, m := range messages {
-		if m.Text == "哈哈" {
+		if strings.TrimPrefix(m.Text, "["+m.Speaker+"]: ") == "哈哈" {
 			return model.Result{}, model.Failure{Code: "unrelated_message_in_context"}
 		}
 	}
-	if messages[len(messages)-1].Text == movieQuestion {
+	last := messages[len(messages)-1]
+	if strings.TrimPrefix(last.Text, "["+last.Speaker+"]: ") == movieQuestion {
 		return model.Result{Text: movieReply}, nil
 	}
 	return model.Result{Text: "保持沉默"}, nil
