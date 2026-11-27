@@ -85,20 +85,20 @@ func (l Library) PublicFact(ctx context.Context, key, body string, external bool
 	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE memories SET active=false,body='',valid_to=now() WHERE source_id=$1
+	if _, err = tx.Exec(ctx, `UPDATE user_memories SET active=false,body='',valid_to=now() WHERE source_id=$1
 		AND visibility='BOT_PUBLIC' AND fact_key=$2 AND active`, source, key); err != nil {
 		return err
 	}
 	if body != "" {
 		var n int
-		if err = tx.QueryRow(ctx, `SELECT count(*) FROM memories WHERE source_id=$1 AND visibility='BOT_PUBLIC' AND active`, source).Scan(&n); err != nil {
+		if err = tx.QueryRow(ctx, `SELECT count(*) FROM user_memories WHERE source_id=$1 AND visibility='BOT_PUBLIC' AND active`, source).Scan(&n); err != nil {
 			return err
 		}
 		if n >= 80 {
 			return errArtifact
 		}
-		if _, err = tx.Exec(ctx, `INSERT INTO memories(source_id,subject,fact_key,body,visibility,external_allowed,revision)
-			VALUES($1,'bot',$2,$3,'BOT_PUBLIC',$4,$5)`, source, key, body, external, rev); err != nil {
+		if _, err = tx.Exec(ctx, `INSERT INTO user_memories(source_id,subject,fact_key,body,visibility,external_allowed,revision,visibility_level)
+			VALUES($1,'bot',$2,$3,'BOT_PUBLIC',$4,$5,'chat_shareable')`, source, key, body, external, rev); err != nil {
 			return err
 		}
 	}

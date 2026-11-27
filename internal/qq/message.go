@@ -1,4 +1,4 @@
-// Package qq owns normalized QQ messages and the minimal A2 admission policy.
+// Package qq owns normalized QQ messages and protocol-level admission.
 package qq
 
 import (
@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"lunarvow/internal/redline"
 )
 
 // ID preserves int64 IDs without conversion through float64.
@@ -48,15 +50,34 @@ type Message struct {
 	Account, ThreadKey, Kind, Actor, Group, MessageID, ReplyID, Text, DedupKey string
 	OccurredAt                                                                 time.Time
 	Segments                                                                   []Segment
-	Mentioned, Anonymous                                                       bool
+	Mentioned, Anonymous, Observed                                             bool
 }
 type Policy struct {
 	Account        string
 	DisabledGroups map[string]bool
+	TrialGroup     string
+	ProactiveDM    bool
+	AdminID        string
+	SendMedia      bool
+	Redline        redline.RedlineChecker
+}
+
+func (p Policy) CheckText(text string) redline.Level {
+	if p.Redline == nil {
+		return redline.Clear
+	}
+	return p.Redline.Check(text)
+}
+
+// GroupRoster contains only the membership evidence needed by the score engine.
+type GroupRoster struct {
+	SenderIsFriend bool
+	MemberCount    int
+	FriendMembers  []string
 }
 
 func NewPolicy(account string, disabled []string) Policy {
-	p := Policy{account, make(map[string]bool, len(disabled))}
+	p := Policy{Account: account, DisabledGroups: make(map[string]bool, len(disabled))}
 	for _, s := range disabled {
 		p.DisabledGroups[s] = true
 	}
@@ -153,7 +174,7 @@ func (p Policy) Normalize(raw []byte) (m Message, reason string) {
 	for _, part := range parts {
 		s := Segment{Type: part.Type, Data: map[string]string{}}
 		// Keep only protocol fields needed for context and future media inspection.
-		keys := map[string][]string{"text": {"text"}, "at": {"qq"}, "reply": {"id"}, "image": {"file", "url", "sub_type", "type"}, "face": {"id"}, "mface": {"emoji_id", "emoji_package_id", "key"}}
+		keys := map[string][]string{"text": {"text"}, "at": {"qq"}, "reply": {"id"}, "image": {"file", "file_id", "url", "sub_type", "type", "emoji_id", "emoji_package_id", "key"}, "face": {"id"}, "mface": {"emoji_id", "emoji_package_id", "key"}}
 		for _, k := range keys[part.Type] {
 			raw, ok := part.Data[k]
 			if !ok {
@@ -184,7 +205,10 @@ func (p Policy) Normalize(raw []byte) (m Message, reason string) {
 		m.Segments = append(m.Segments, s)
 	}
 	if m.Kind == "group" && !m.Mentioned {
-		return Message{}, "unmentioned_group"
+		if p.TrialGroup != "" && m.Group != p.TrialGroup {
+			return Message{}, "unmentioned_group"
+		}
+		m.Observed = true
 	}
 	m.Anonymous = e.SubType == "anonymous" || (len(e.Anonymous) > 0 && !bytes.Equal(bytes.TrimSpace(e.Anonymous), []byte("null")))
 	if m.Anonymous {

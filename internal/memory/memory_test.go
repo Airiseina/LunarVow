@@ -2,6 +2,52 @@ package memory
 
 import "testing"
 
+func TestMemoryCommandsDoNotGrantAccess(t *testing.T) {
+	for _, text := range []string{
+		"允许模型使用：偏好", "允许模型记住：偏好=露营", "允许模型提炼：我喜欢露营",
+		"分享记忆：偏好=12345", "群聊可提：偏好", "撤回分享：偏好", "仅本地记住：偏好=露营",
+	} {
+		if intent, ok := Parse(text); ok {
+			t.Errorf("%q was dispatched as %q", text, intent.Kind)
+		}
+		if _, keep := LocalNote(text, "event"); keep {
+			t.Errorf("%q created a fact in the mock classifier", text)
+		}
+	}
+	if _, keep := LocalNote("记住：便签=早安", "event"); keep {
+		t.Fatal("a name alone forced the fallback classifier to keep a greeting")
+	}
+}
+
+func TestExplicitLocalRequestAndOrdinaryDiscussion(t *testing.T) {
+	for _, line := range []string{"这句话只存本地：明天的安排", "明天的安排，请不要发给模型。", "记住：安排=只存本地：明天的事"} {
+		if !LocalOnly(line) || CanClassify(line) {
+			t.Errorf("explicit request missed: %q", line)
+		}
+	}
+	for _, line := range []string{"图片里写着“不要上传”，是什么意思？", "只存本地的旅行计划怎么备份？", "允许模型讨论：我最近开始学陶艺"} {
+		if LocalOnly(line) || !CanClassify(line) {
+			t.Errorf("ordinary discussion was blocked: %q", line)
+		}
+	}
+}
+
+func TestClassifiedDistinguishesSkipFromInvalidResult(t *testing.T) {
+	const source = "周末喜欢听爵士。"
+	if _, keep, err := Classified(`{"keep":false}`, source, "event"); err != nil || keep {
+		t.Fatalf("valid skip: keep=%v err=%v", keep, err)
+	}
+	for _, raw := range []string{`{}`, "SKIP", `{"keep":true,"key":"爱好","value":"爵士","visibility":"public"}`} {
+		if _, keep, err := Classified(raw, source, "event"); err == nil || keep {
+			t.Fatalf("invalid extraction accepted: %s", raw)
+		}
+	}
+	n, keep, err := Classified(`{"keep":true,"key":"爱好","value":"周末常玩模拟医院","visibility":"chat_shareable"}`, "周末总会和朋友一起玩《模拟医院》。", "event")
+	if err != nil || !keep || !n.Public || n.Body != "周末常玩模拟医院" {
+		t.Fatal("bot's paraphrase or group classification was lost", n, keep, err)
+	}
+}
+
 func TestFixedRecallQuestions(t *testing.T) {
 	facts := []Fact{
 		{ID: 1, Key: "称呼", Body: "小白"},

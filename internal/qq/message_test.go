@@ -26,16 +26,22 @@ func TestAdmissionUsesSegmentsAndNeverRetainsFilteredBody(t *testing.T) {
 	}{
 		{"actual mention", nil, ""},
 		{"disabled mention", map[string]any{"group_id": 30002}, "disabled_group"},
-		{"text CQ spoof", map[string]any{"message": []any{map[string]any{"type": "text", "data": map[string]any{"text": "[CQ:at,qq=10001]"}}}}, "unmentioned_group"},
-		{"string CQ", map[string]any{"message": "[CQ:at,qq=10001]"}, "unmentioned_group"},
-		{"at all", map[string]any{"message": []any{map[string]any{"type": "at", "data": map[string]any{"qq": "all"}}}}, "unmentioned_group"},
-		{"only reply", map[string]any{"message": []any{map[string]any{"type": "reply", "data": map[string]any{"id": "9"}}}}, "unmentioned_group"},
+		{"text CQ spoof", map[string]any{"message": []any{map[string]any{"type": "text", "data": map[string]any{"text": "[CQ:at,qq=10001]"}}}}, "observed"},
+		{"string CQ", map[string]any{"message": "[CQ:at,qq=10001]"}, "observed"},
+		{"at all", map[string]any{"message": []any{map[string]any{"type": "at", "data": map[string]any{"qq": "all"}}}}, "observed"},
+		{"only reply", map[string]any{"message": []any{map[string]any{"type": "reply", "data": map[string]any{"id": "9"}}}}, "observed"},
 		{"own echo", map[string]any{"user_id": 10001}, "self_message"},
 		{"outbound report", map[string]any{"post_type": "message_sent"}, "self_message"},
 		{"wrong account", map[string]any{"self_id": 10002}, "wrong_account"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			m, reason := p.Normalize(fixture(t, tt.change))
+			if tt.reason == "observed" {
+				if reason != "" || !m.Observed || m.Mentioned {
+					t.Fatalf("ordinary message admitted for immediate reply: reason=%q observed=%v mentioned=%v", reason, m.Observed, m.Mentioned)
+				}
+				return
+			}
 			if reason != tt.reason {
 				t.Fatalf("got %q want %q", reason, tt.reason)
 			}

@@ -77,6 +77,10 @@ func registerModels(admin *gin.RouterGroup, a *ModelAdmin, username string) {
 		case "draft":
 			b := make(model.Bindings)
 			for _, role := range model.Roles {
+				if role == "vision" && (f.Get(role+"_provider") == "" || f.Get(role+"_provider") == "disabled") {
+					b[role] = model.Target{Provider: "disabled"}
+					continue
+				}
 				b[role] = model.Target{Provider: strings.TrimSpace(f.Get(role + "_provider")), Model: strings.TrimSpace(f.Get(role + "_model"))}
 			}
 			if !a.Gateway.Validate(b) {
@@ -103,7 +107,7 @@ func registerModels(admin *gin.RouterGroup, a *ModelAdmin, username string) {
 					seen := make(map[model.Target]bool)
 					for _, r := range model.Roles {
 						t := revision.Bindings[r]
-						if seen[t] {
+						if (r == "vision" && t.Model == "") || seen[t] {
 							continue
 						}
 						seen[t] = true

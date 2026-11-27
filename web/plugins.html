@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>插件管理 · LunarVow</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { max-width: 48rem; margin: 4rem auto; padding: 0 1.25rem; }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    th, td { padding: .75rem .5rem; border-bottom: 1px solid GrayText; overflow-wrap: anywhere; }
+    button { font: inherit; padding: .25rem .5rem; margin: .15rem 0; }
+  </style>
+</head>
+<body>
+  <p><a href="/">返回状态页</a></p>
+  <h1>内置插件</h1>
+  <p>示例插件用固定提示词调用当前聊天模型，成功后更新自己的自检计数。</p>
+  {{if .Error}}<p role="alert">{{.Error}}</p>{{end}}
+  {{if .Runs}}<p role="status">模型回调通过，累计自检成功 {{.Runs}} 次。</p>{{end}}
+  {{if .Plugins}}
+  <table>
+    <thead><tr><th scope="col">插件</th><th scope="col">版本</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
+    <tbody>
+      {{range .Plugins}}
+      <tr>
+        <th scope="row"><code>{{.ID}}</code></th>
+        <td>{{.Version}} <small>SDK {{.SDKMajor}}</small></td>
+        <td>{{if .Enabled}}已启用{{else}}已停用{{end}}</td>
+        <td>
+          <form method="post" action="/plugins">
+            <input type="hidden" name="csrf" value="{{$.CSRF}}">
+            <input type="hidden" name="id" value="{{.ID}}">
+            {{if .Enabled}}
+              <button type="submit" name="operation" value="check">运行自检</button>
+              <button type="submit" name="operation" value="disable">停用</button>
+            {{else}}
+              <button type="submit" name="operation" value="enable">启用</button>
+            {{end}}
+          </form>
+        </td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+  {{end}}
+</body>
+</html>

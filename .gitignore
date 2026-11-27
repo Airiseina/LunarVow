@@ -5,3 +5,4 @@
 /reports/
 /config.local.json
 /vendor/
+/.agents/

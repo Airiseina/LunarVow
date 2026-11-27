@@ -20,7 +20,7 @@ type topicReference struct {
 // The ingress transaction holds the thread lock. Membership is assigned once,
 // so pending turns and background lookups keep the same topic across restarts.
 func (s *QQStore) assignTopic(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread string) error {
-	if m.Kind != "group" || m.Anonymous {
+	if (m.Kind != "group" && m.Kind != "dm") || m.Anonymous {
 		return nil
 	}
 	if m.ReplyID != "" {

@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"lunarvow/internal/qq"
+	"lunarvow/internal/task"
 )
 
 type TaskRun struct {
@@ -67,6 +68,15 @@ func (s *QQStore) ClaimTask(ctx context.Context, owner string) (*TaskRun, error)
 	return r, tx.Commit(ctx)
 }
 
+func (s *QQStore) TaskRunning(ctx context.Context, r *TaskRun) bool {
+	var ok bool
+	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM tickets t JOIN worker_states w ON w.ticket_id=t.id
+		WHERE t.id=$1 AND t.source_id=$2 AND t.state='running' AND t.input_revision=$3 AND w.fence=$4
+		AND w.lease_owner=$5 AND least(w.lease_until,t.deadline_at)>clock_timestamp())`,
+		r.ID, s.SourceID, r.Revision, r.Fence, r.Owner).Scan(&ok)
+	return err == nil && ok
+}
+
 func (s *QQStore) RenewTask(ctx context.Context, r *TaskRun) (bool, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
@@ -96,12 +106,16 @@ func (s *QQStore) lockTaskRun(ctx context.Context, tx pgx.Tx, r *TaskRun, parent
 	return err
 }
 
-func (s *QQStore) FinishTask(ctx context.Context, r *TaskRun, answer string, unsuccessful bool, p qq.Policy) (bool, error) {
+func (s *QQStore) FinishTask(ctx context.Context, r *TaskRun, evidence task.SearchEvidence, unsuccessful bool, p qq.Policy) (bool, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback(ctx)
+	// Match admission's thread-before-ticket lock order when cancellation races completion.
+	if _, err = tx.Exec(ctx, `SELECT id FROM threads WHERE id=$1 FOR UPDATE`, r.Thread); err != nil {
+		return false, err
+	}
 	var parent int64
 	if err = s.lockTaskRun(ctx, tx, r, &parent); errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
@@ -112,19 +126,25 @@ func (s *QQStore) FinishTask(ctx context.Context, r *TaskRun, answer string, uns
 	if unsuccessful {
 		status = "failed"
 	}
-	data, err := json.Marshal([]string{answer})
+	data, err := json.Marshal(evidence.Links)
 	if err != nil {
 		return false, err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE tickets SET state=$2,result=$3 WHERE id=$1`, r.ID, status, data); err != nil {
 		return false, err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE worker_states SET checkpoint='done',lease_owner=NULL,lease_until=NULL WHERE ticket_id=$1`, r.ID); err != nil {
+	public, err := json.Marshal(evidence)
+	if err != nil {
+		return false, err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE worker_states SET checkpoint='done',external_result=$2,lease_owner=NULL,lease_until=NULL WHERE ticket_id=$1`, r.ID, string(public)); err != nil {
 		return false, err
 	}
 	if parent == 0 && p.CanSend(r.Destination.Kind, r.Destination.Group) {
-		if err = s.enqueue(ctx, tx, r.Destination, r.Event, r.Thread, "", answer, &r.Deadline,
-			taskReply{Ticket: r.ID, Revision: r.Revision, Kind: "result"}); err != nil {
+		if err = assign(ctx, tx, r.Event, r.Destination.Actor, "chat", r.ID); err != nil {
+			return false, err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE events SET chat_pending=true WHERE id=$1`, r.Event); err != nil {
 			return false, err
 		}
 	}

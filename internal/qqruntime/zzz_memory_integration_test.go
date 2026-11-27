@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"lunarvow/internal/config"
+	"lunarvow/internal/memory"
 	"lunarvow/internal/model"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
@@ -51,7 +52,8 @@ func TestA5MemoryScopesRevocationAndSummary(t *testing.T) {
 			kind, thread = "group", "qq:19201:group:"+group
 		}
 		m := qq.Message{Kind: kind, ThreadKey: thread, Group: group, Actor: actor, MessageID: strconv.Itoa(seq), DedupKey: strconv.Itoa(seq), Text: text, OccurredAt: time.Now(), Segments: []qq.Segment{}}
-		if ok, err := ledger.AcceptChat(ctx, m, p, store.ChatIngress{}); !ok || err != nil {
+		m.Mentioned = kind == "group"
+		if ok, err := ledger.AcceptChat(ctx, m, p, store.ChatIngress{Roster: qq.GroupRoster{SenderIsFriend: true}}); !ok || err != nil {
 			t.Fatalf("accept %q: %v", text, err)
 		}
 	}
@@ -116,8 +118,14 @@ func TestA5MemoryScopesRevocationAndSummary(t *testing.T) {
 		}
 	}
 	actor, other := "29401", "29402"
-	put(actor, "", "允许模型记住：偏好=火锅旧事实")
-	put(actor, "", "记住：称呼=LOCAL_ONLY_NAME")
+	scores := store.Relations{Pool: pool, Account: p.Account}
+	for _, familiar := range []string{actor, other, "29409", "29407", "29404"} {
+		if err := scores.SetScore(ctx, "friend", familiar, 60, "fixture"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(actor, "", "记住：偏好=火锅旧事实")
+	put(actor, "", "这句话只存本地：LOCAL_ONLY_NAME")
 	put(actor, "", "我喜欢什么？")
 	x, msg := turn()
 	contextCheck(msg, "火锅旧事实", "LOCAL_ONLY_NAME")
@@ -134,31 +142,42 @@ func TestA5MemoryScopesRevocationAndSummary(t *testing.T) {
 	finish(x, "未共享")
 	drain()
 
-	put(actor, "", "分享记忆：偏好=39401")
+	// Relaxing a personal preference cannot turn a bot-classified private fact into a public one.
+	put(actor, "", "可以在群里提我的偏好")
 	put(actor, "39401", "我喜欢什么？")
 	x, msg = turn()
-	contextCheck(msg, "火锅旧事实", "LOCAL_ONLY_NAME")
+	contextCheck(msg, "", "火锅旧事实")
+	finish(x, "")
+	put(actor, "39401", "查看记忆：偏好")
+	if intQuery(`SELECT count(*) FROM outbox o JOIN actions a ON a.id=o.action_id JOIN threads t ON t.id=a.thread_id
+	    WHERE a.source_id=$1 AND t.group_id='39401' AND o.payload::text LIKE '%火锅旧事实%'`, ledger.SourceID) != 0 {
+		t.Fatal("direct memory read bypassed private_only in a group")
+	}
+	put(actor, "", "更正记忆：偏好=玩星露谷物语")
+	put(actor, "39401", "我喜欢什么？")
+	x, msg = turn()
+	contextCheck(msg, "星露谷物语", "LOCAL_ONLY_NAME")
 	// A different scope mutation must invalidate an already constructed prompt and result.
-	put(actor, "", "撤回分享：偏好")
+	put(actor, "", "别在群里提我的偏好")
 	finish(x, "WITHDRAWN_LATE")
 	if intQuery(`SELECT count(*) FROM turns WHERE id=$1 AND outcome_code='memory_scope_changed'`, x.ID) != 1 {
 		t.Fatal("in-flight generation was not invalidated")
 	}
 	put(actor, "39401", "我喜欢什么？")
 	x, msg = turn()
-	contextCheck(msg, "", "火锅旧事实")
+	contextCheck(msg, "", "星露谷物语")
 	finish(x, "撤回后群内")
 	drain()
 	put(actor, "", "我喜欢什么？")
 	x, msg = turn()
-	contextCheck(msg, "火锅旧事实", "LOCAL_ONLY_NAME")
+	contextCheck(msg, "星露谷物语", "LOCAL_ONLY_NAME")
 	finish(x, "待发的旧答案")
 	put(actor, "", "忘记：偏好")
 	drain()
 	if intQuery(`SELECT count(*) FROM outbox o JOIN actions a ON a.id=o.action_id WHERE a.turn_id=$1 AND o.outcome_code='memory_scope_changed'`, x.ID) != 1 {
 		t.Fatal("revoked outbox payload was sent")
 	}
-	put(actor, "", "允许模型记住：偏好=清淡新事实")
+	put(actor, "", "记住：偏好=清淡新事实")
 	put(actor, "", "我喜欢什么？")
 	x, msg = turn()
 	contextCheck(msg, "清淡新事实", "火锅旧事实")
@@ -210,7 +229,7 @@ func TestA5MemoryScopesRevocationAndSummary(t *testing.T) {
 	if err = ledger.MaintainMemory(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if intQuery(`SELECT count(*) FROM memories WHERE source_id=$1 AND subject=$2 AND fact_key='偏好' AND body='芒果' AND active AND NOT external_allowed`, ledger.SourceID, extractor) != 1 {
+	if intQuery(`SELECT count(*) FROM memories WHERE source_id=$1 AND subject=$2 AND fact_key='偏好' AND body='芒果' AND active AND external_allowed`, ledger.SourceID, extractor) != 1 {
 		t.Fatal("incremental extraction did not run")
 	}
 	put(extractor, "", "忘记：偏好")
@@ -224,13 +243,15 @@ func TestA5MemoryScopesRevocationAndSummary(t *testing.T) {
 	if intQuery(`SELECT count(*) FROM memories WHERE source_id=$1 AND subject=$2 AND fact_key='偏好' AND active`, ledger.SourceID, extractor) != 0 {
 		t.Fatal("forgotten memory returned from maintenance")
 	}
-	put("29407", "", "允许模型提炼：我喜欢章鱼烧")
+	ledger.Memory.ClassifyConversations = true
+	put("29407", "", "记住：偏好=章鱼烧")
 	job, err := ledger.ClaimExtraction(ctx, "extractor")
-	if err != nil || job == nil || job.Value != "章鱼烧" {
-		t.Fatal("failed to claim consented extraction", err)
+	if err != nil || job == nil || job.Text != "记住：偏好=章鱼烧" {
+		t.Fatal("failed to claim a named proposal", err)
 	}
+	job.Note = memory.Describe("偏好", "章鱼烧", job.Event)
 	put("29407", "", "忘记：偏好")
-	if err = ledger.CompleteExtraction(ctx, job, true); err != nil {
+	if err = ledger.CompleteExtraction(ctx, job, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	if intQuery(`SELECT count(*) FROM memories WHERE source_id=$1 AND subject='29407' AND active`, ledger.SourceID) != 0 {

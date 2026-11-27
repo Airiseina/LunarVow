@@ -13,12 +13,17 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"lunarvow/internal/memory"
 	"lunarvow/internal/qq"
+	"lunarvow/internal/redline"
+	"lunarvow/internal/worker/sticker"
 )
 
 type QQStore struct {
 	Pool              *pgxpool.Pool
 	SourceID, Account string
+	AdminID           string
+	Memory            MemoryServices
 }
 
 func OpenQQ(ctx context.Context, pool *pgxpool.Pool, account string) (*QQStore, error) {
@@ -57,25 +62,115 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 	if !enabled {
 		return false, nil
 	}
+	admin := p.AdminID
+	if in != nil && in.AdminID != "" {
+		admin = in.AdminID
+	}
+	key, err := tx.Exec(ctx, `INSERT INTO qq_ingress_keys(source_id,dedup_key) VALUES($1,$2) ON CONFLICT DO NOTHING`, s.SourceID, m.DedupKey)
+	if err != nil {
+		return false, err
+	}
+	if key.RowsAffected() == 0 {
+		return false, tx.Commit(ctx)
+	}
+	drop := func(reason string) (bool, error) {
+		_, err := tx.Exec(ctx, `INSERT INTO qq_filter_counts(source_id,reason) VALUES($1,$2)
+		    ON CONFLICT(source_id,day,reason) DO UPDATE SET count=qq_filter_counts.count+1`, s.SourceID, reason)
+		if err != nil {
+			return false, err
+		}
+		return false, tx.Commit(ctx)
+	}
+	allowed, err := s.replyAllowed(ctx, tx, m.Kind, m.Actor, m.Group, admin, redline.Clear)
+	if err != nil {
+		return false, err
+	}
+	if !allowed {
+		return drop("negative_affinity")
+	}
+	if m.Observed {
+		if in == nil || (p.TrialGroup != "" && m.Group != p.TrialGroup) || m.Anonymous || !p.CanSend(m.Kind, m.Group) {
+			return drop("unmentioned_group")
+		}
+	}
 	var thread string
 	err = tx.QueryRow(ctx, `INSERT INTO threads(logical_key,kind,owner_id,group_id) VALUES($1,$2,NULLIF($3,''),NULLIF($4,''))
  ON CONFLICT(logical_key) DO UPDATE SET logical_key=EXCLUDED.logical_key RETURNING id::text`, m.ThreadKey, m.Kind, owner(m), m.Group).Scan(&thread)
 	if err != nil {
 		return false, err
 	}
-	var exists bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM events WHERE source_id=$1 AND dedup_key=$2)`, s.SourceID, m.DedupKey).Scan(&exists); err != nil {
-		return false, err
+	var roster qq.GroupRoster
+	if in != nil {
+		roster = in.Roster
 	}
-	if exists {
-		return false, tx.Commit(ctx)
+	friend := m.Kind == "dm" || m.Kind == "group" && roster.SenderIsFriend && !m.Anonymous
+	if m.Kind == "group" {
+		if err = s.seedGroup(ctx, tx, thread, m, roster); err != nil {
+			return false, err
+		}
+		if err = tx.QueryRow(ctx, `SELECT score>=0 FROM qq_group_activity WHERE thread_id=$1 FOR UPDATE`, thread).Scan(&allowed); err != nil {
+			return false, err
+		}
+		if !allowed {
+			return drop("negative_affinity")
+		}
+	}
+	level := p.CheckText(m.Text)
+	if !m.Anonymous && (friend || level != redline.Clear) {
+		if _, err = tx.Exec(ctx, `INSERT INTO qq_relations(source_id,actor_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, s.SourceID, m.Actor); err != nil {
+			return false, err
+		}
+	}
+	if !m.Anonymous {
+		if err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT score>=0 FROM qq_relations
+		    WHERE source_id=$1 AND actor_id=$2 FOR UPDATE),true)`, s.SourceID, m.Actor).Scan(&allowed); err != nil {
+			return false, err
+		}
+		if !allowed {
+			return drop("negative_affinity")
+		}
+	}
+	if level != redline.Clear && p.CanSend(m.Kind, m.Group) {
+		blocked, err := s.applyAffinity(ctx, tx, m, thread, friend, level)
+		if err != nil {
+			return false, err
+		}
+		if blocked {
+			return drop("redline")
+		}
+	}
+	if m.Observed {
+		if memory.LocalOnly(m.Text) {
+			return drop("unmentioned_group")
+		}
+		var eligible bool
+		if err = tx.QueryRow(ctx, `SELECT `+familiarGroup+` FROM qq_group_activity g WHERE g.thread_id=$1`, thread).Scan(&eligible); err != nil {
+			return false, err
+		}
+		// Retain reusable media so an administrator can quote it in the same group.
+		media := make([]qq.Segment, 0)
+		for _, seg := range m.Segments {
+			if key, ref := sticker.Reference(seg); key != "" {
+				media = append(media, ref)
+			}
+		}
+		m.Segments = media
+		if !eligible && len(media) > 0 {
+			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM qq_media_scopes WHERE thread_id=$1 AND collect)`, thread).Scan(&eligible); err != nil {
+				return false, err
+			}
+			m.Text = ""
+		}
+		if !eligible || (strings.TrimSpace(m.Text) == "" && len(media) == 0) {
+			return drop("unmentioned_group")
+		}
 	}
 	var seq int64
 	if err = tx.QueryRow(ctx, `UPDATE threads SET next_seq=next_seq+1 WHERE id=$1 RETURNING next_seq-1`, thread).Scan(&seq); err != nil {
 		return false, err
 	}
 	var event string
-	err = tx.QueryRow(ctx, `INSERT INTO events(source_id,dedup_key,thread_id,seq,kind,actor_id,occurred_at) VALUES($1,$2,$3,$4,'qq_message',$5,$6) RETURNING id::text`, s.SourceID, m.DedupKey, thread, seq, m.Actor, m.OccurredAt).Scan(&event)
+	err = tx.QueryRow(ctx, `INSERT INTO events(source_id,dedup_key,thread_id,seq,kind,actor_id,occurred_at,qq_observed) VALUES($1,$2,$3,$4,'qq_message',$5,$6,$7) RETURNING id::text`, s.SourceID, m.DedupKey, thread, seq, m.Actor, m.OccurredAt, m.Observed).Scan(&event)
 	if err != nil {
 		return false, err
 	}
@@ -83,7 +178,10 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 	if err != nil {
 		return false, err
 	}
-	if _, err = tx.Exec(ctx, `INSERT INTO qq_messages(event_id,platform_message_id,text_body,segments,reply_to_message_id,anonymous) VALUES($1,$2,$3,$4,NULLIF($5,''),$6)`, event, m.MessageID, m.Text, segments, m.ReplyID, m.Anonymous); err != nil {
+	if _, err = tx.Exec(ctx, `INSERT INTO qq_messages(event_id,platform_message_id,text_body,segments,reply_to_message_id,anonymous,sender_is_friend,memory_eligible)
+	    VALUES($1,$2,$3,$4,NULLIF($5,''),$6,$7,$7 AND EXISTS(
+	      SELECT 1 FROM qq_relations WHERE source_id=$8 AND actor_id=$9 AND score>=60))`,
+		event, m.MessageID, m.Text, segments, m.ReplyID, m.Anonymous, friend, s.SourceID, m.Actor); err != nil {
 		return false, err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE events SET content_ref=$2 WHERE id=$1`, event, "qq_message:"+event); err != nil {
@@ -110,6 +208,25 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 	}
 	if p.CanSend(m.Kind, m.Group) {
 		if in != nil {
+			if err = s.collectStickers(ctx, tx, m, event, thread); err != nil {
+				return false, err
+			}
+		}
+		if m.Observed && strings.TrimSpace(m.Text) == "" {
+			return true, tx.Commit(ctx)
+		}
+		if m.Observed {
+			err = s.assignTopic(ctx, tx, m, event, thread)
+			if err == nil {
+				err = s.queueGroupMessage(ctx, tx, thread, event, seq)
+			}
+		} else if in != nil {
+			if m.Kind == "group" && m.Mentioned {
+				if _, err = tx.Exec(ctx, `UPDATE events SET chat_pending=false WHERE thread_id=$1
+				    AND chat_pending AND qq_observed AND seq<$2`, thread, seq); err != nil {
+					return false, err
+				}
+			}
 			err = s.dispatch(ctx, tx, m, event, thread, *in)
 		} else {
 			err = s.enqueue(ctx, tx, m, event, thread, "", qq.FixedReply, nil)
@@ -139,7 +256,9 @@ func (s *QQStore) enqueue(ctx context.Context, tx pgx.Tx, m qq.Message, event, t
 	var meta taskReply
 	if len(replies) > 0 {
 		meta = replies[0]
-		if meta.Kind == "" {
+		if meta.Proactive == "dm" {
+			key = "qq:dm-open:" + event
+		} else if meta.Kind == "" {
 			// A conversation reply may carry only the memory revision.
 		} else if meta.Kind == "command" {
 			key = fmt.Sprintf("task:command:%s:%d", event, meta.Part)
@@ -148,9 +267,9 @@ func (s *QQStore) enqueue(ctx context.Context, tx pgx.Tx, m qq.Message, event, t
 		}
 	}
 	var action string
-	err = tx.QueryRow(ctx, `INSERT INTO actions(source_id,event_id,thread_id,actor_account,operation,destination,payload_hash,idempotency_key,policy_revision,status,turn_id,ticket_id,input_revision,task_reply_kind,task_part)
-	  VALUES($1,$2,$3,$4,$5,$6,$7,$8,0,'authorized',NULLIF($9,'')::uuid,NULLIF($10::bigint,0),NULLIF($11::bigint,0),NULLIF($12,''),$13) RETURNING id::text`,
-		s.SourceID, event, thread, s.Account, operation, m.ThreadKey, hex.EncodeToString(hash[:]), key, turn, meta.Ticket, meta.Revision, meta.Kind, meta.Part).Scan(&action)
+	err = tx.QueryRow(ctx, `INSERT INTO actions(source_id,event_id,thread_id,actor_account,operation,destination,payload_hash,idempotency_key,policy_revision,status,turn_id,ticket_id,input_revision,task_reply_kind,task_part,qq_proactive,qq_media_id,qq_media_revision)
+	  VALUES($1,$2,$3,$4,$5,$6,$7,$8,0,'authorized',NULLIF($9,'')::uuid,NULLIF($10::bigint,0),NULLIF($11::bigint,0),NULLIF($12,''),$13,$14,NULLIF($15::bigint,0),NULLIF($16::bigint,0)) RETURNING id::text`,
+		s.SourceID, event, thread, s.Account, operation, m.ThreadKey, hex.EncodeToString(hash[:]), key, turn, meta.Ticket, meta.Revision, meta.Kind, meta.Part, meta.Proactive, meta.MediaID, meta.MediaVersion).Scan(&action)
 	if err != nil {
 		return err
 	}
@@ -181,12 +300,15 @@ func canonicalJSON(raw []byte) ([]byte, error) {
 
 type QQDelivery struct {
 	ActionID, ThreadID, Kind, Group, Operation string
+	Owner, Text                                string
 	Payload                                    []byte
 	Fence                                      int64
 	ExpiresAt                                  *time.Time
 	TaskID, TaskRevision                       int64
 	TaskKind                                   string
 	MemoryEpoch                                int64
+	EventID, Proactive                         string
+	MediaID, MediaVersion                      int64
 }
 
 func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDelivery, error) {
@@ -198,16 +320,20 @@ func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDel
 	d := &QQDelivery{}
 	var hash string
 	var expired bool
-	err = tx.QueryRow(ctx, `SELECT o.action_id::text,a.thread_id::text,t.kind,COALESCE(t.group_id,''),a.operation,o.payload,o.fence,a.payload_hash,o.expires_at,COALESCE(o.expires_at<=clock_timestamp(),true),
-	    COALESCE(a.ticket_id,0),COALESCE(a.input_revision,0),COALESCE(a.task_reply_kind,''),COALESCE(o.memory_epoch,0)
+	err = tx.QueryRow(ctx, `SELECT o.action_id::text,a.thread_id::text,t.kind,COALESCE(t.group_id,''),COALESCE(t.owner_id,(SELECT actor_id FROM events WHERE id=a.event_id),''),a.operation,o.payload,o.fence,a.payload_hash,o.expires_at,COALESCE(o.expires_at<=clock_timestamp(),true),
+	    COALESCE(a.ticket_id,0),COALESCE(a.input_revision,0),COALESCE(a.task_reply_kind,''),COALESCE(o.memory_epoch,0),COALESCE(a.event_id::text,''),a.qq_proactive,
+	    COALESCE(a.qq_media_id,0),COALESCE(a.qq_media_revision,0),
+	    COALESCE((SELECT string_agg(seg->'data'->>'text','' ORDER BY idx)
+	      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(o.payload->'message')='array' THEN o.payload->'message' ELSE '[]'::jsonb END)
+	      WITH ORDINALITY AS part(seg,idx) WHERE seg->>'type'='text'),'')
  FROM outbox o JOIN actions a ON a.id=o.action_id JOIN threads t ON t.id=a.thread_id JOIN sources s ON s.id=a.source_id
  WHERE a.source_id=$1 AND o.status='pending' AND a.status='authorized' AND o.next_attempt_at<=now() AND s.enabled
 	AND (a.task_reply_kind IS DISTINCT FROM 'result' OR NOT EXISTS(
 	   SELECT 1 FROM actions prior JOIN outbox q ON q.action_id=prior.id
 	   WHERE prior.ticket_id=a.ticket_id AND prior.input_revision=a.input_revision AND prior.task_reply_kind='result'
 	     AND prior.task_part<a.task_part AND q.status IN ('pending','sending')))
-	ORDER BY o.created_at,a.task_part,o.action_id LIMIT 1 FOR UPDATE OF o SKIP LOCKED`, s.SourceID).
-		Scan(&d.ActionID, &d.ThreadID, &d.Kind, &d.Group, &d.Operation, &d.Payload, &d.Fence, &hash, &d.ExpiresAt, &expired, &d.TaskID, &d.TaskRevision, &d.TaskKind, &d.MemoryEpoch)
+	ORDER BY (a.qq_proactive<>'') ASC,o.created_at,a.task_part,o.action_id LIMIT 1 FOR UPDATE OF o SKIP LOCKED`, s.SourceID).
+		Scan(&d.ActionID, &d.ThreadID, &d.Kind, &d.Group, &d.Owner, &d.Operation, &d.Payload, &d.Fence, &hash, &d.ExpiresAt, &expired, &d.TaskID, &d.TaskRevision, &d.TaskKind, &d.MemoryEpoch, &d.EventID, &d.Proactive, &d.MediaID, &d.MediaVersion, &d.Text)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -225,6 +351,15 @@ func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDel
 	} else if parseErr != nil || hash != hex.EncodeToString(digest[:]) {
 		code = "payload_changed"
 	}
+	if code == "" {
+		allowed, err := s.replyAllowed(ctx, tx, d.Kind, d.Owner, d.Group, p.AdminID, p.CheckText(d.Text))
+		if err != nil {
+			return nil, err
+		}
+		if !allowed {
+			code = "affinity_or_redline"
+		}
+	}
 	if code == "" && d.TaskID != 0 && d.TaskRevision != 0 {
 		ok, err := taskDeliveryActive(ctx, tx, d)
 		if err != nil {
@@ -241,6 +376,15 @@ func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDel
 		}
 		if epoch != d.MemoryEpoch {
 			code = "memory_scope_changed"
+		}
+	}
+	if code == "" && d.Proactive != "" {
+		ok, err := s.proactiveActive(ctx, tx, d, p)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			code = "participation_revoked"
 		}
 	}
 	if code != "" {
@@ -328,6 +472,9 @@ func (s *QQStore) Finish(ctx context.Context, action string, fence int64, state,
 		return err
 	}
 	if state == "confirmed" {
+		if err = s.recordInteraction(ctx, tx, action); err != nil {
+			return err
+		}
 		if _, err = tx.Exec(ctx, `INSERT INTO message_anchors(source_id,thread_id,platform_message_id,turn_id,reply_kind,ticket_id)
 			SELECT $1,$2,$3,turn_id,CASE WHEN ticket_id IS NOT NULL THEN 'task_'||task_reply_kind WHEN turn_id IS NULL THEN 'a2_fixed' ELSE 'chat_turn' END,ticket_id
 			FROM actions WHERE id=$4 ON CONFLICT DO NOTHING`, s.SourceID, thread, messageID, action); err != nil {

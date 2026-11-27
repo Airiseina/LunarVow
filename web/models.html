@@ -14,8 +14,8 @@ input,select,button{font:inherit;padding:.35rem}table{border-collapse:collapse;w
 <form method="post" action="/models">
 <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="op" value="draft">
 {{range .Roles}}{{$role := .}}{{$target := index $.Active.Bindings $role}}
-<p><label>{{$role}} 供应商 <select name="{{$role}}_provider">{{range $.Providers}}<option {{if eq . $target.Provider}}selected{{end}}>{{.}}</option>{{end}}</select></label>
-<label>模型 <input required name="{{$role}}_model" maxlength="128" value="{{$target.Model}}"></label></p>
+<p><label>{{$role}} 供应商 <select name="{{$role}}_provider">{{if eq $role "vision"}}<option value="disabled" {{if not $target.Model}}selected{{end}}>停用</option>{{end}}{{range $.Providers}}<option {{if eq . $target.Provider}}selected{{end}}>{{.}}</option>{{end}}</select></label>
+<label>模型 <input {{if ne $role "vision"}}required{{end}} name="{{$role}}_model" maxlength="128" value="{{$target.Model}}"></label></p>
 {{end}}<button>保存草稿</button>
 </form>
 <h2>配置版本</h2>

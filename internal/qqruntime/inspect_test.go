@@ -13,7 +13,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"lunarvow/internal/diagnostics"
-	"lunarvow/internal/onebot"
+	"lunarvow/internal/napcat"
 	"lunarvow/internal/qq"
 )
 
@@ -68,7 +68,7 @@ func TestInspectRedactsValuesAndDoesNotGrantCapabilities(t *testing.T) {
 	defer server.Close()
 	client := diagnostics.NewClient()
 	defer client.CloseIdleConnections()
-	c := onebot.New("ws"+strings.TrimPrefix(server.URL, "http"), "test-token", "10001", time.Second, client)
+	c := napcat.New("ws"+strings.TrimPrefix(server.URL, "http"), "test-token", "10001", time.Second, client)
 	out := &inspectionOutput{}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

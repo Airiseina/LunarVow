@@ -1,0 +1,481 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"lunarvow/internal/memory"
+	"lunarvow/internal/memory/compression"
+	"lunarvow/internal/memory/retriever"
+)
+
+type memoryJob struct {
+	scope, kind, space       string
+	generation, fence, epoch int64
+}
+
+// RunMemoryBatch processes a bounded slice. The scheduler also supplies a deadline at 05:00.
+// Scope generations track edits and late commits independently of event arrival order.
+func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time) (bool, error) {
+	if _, inside := memory.NightWindow(now); !inside {
+		return false, nil
+	}
+	progress, err := s.stageTrajectories(ctx, now)
+	if err != nil {
+		return false, err
+	}
+	if s.Memory.Encoder == nil || s.Memory.Transform == nil {
+		return progress, nil
+	}
+	// Revisit decay in bounded batches even if a quiet scope receives no new facts.
+	if _, err = s.Pool.Exec(ctx, `WITH due AS (
+		SELECT w.scope_key FROM memory_watermarks w WHERE w.source_id=$1 AND w.next_review_at<=$2 AND w.compressed=w.generation
+		AND EXISTS(SELECT FROM user_memories m WHERE m.source_id=w.source_id AND m.scope_key=w.scope_key AND m.active AND m.external_allowed)
+		ORDER BY w.next_review_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+		UPDATE memory_watermarks w SET generation=generation+1,next_review_at='infinity' FROM due WHERE w.source_id=$1 AND w.scope_key=due.scope_key`, s.SourceID, now); err != nil {
+		return progress, err
+	}
+	j := memoryJob{space: s.Memory.Encoder.Space()}
+	err = s.Pool.QueryRow(ctx, `WITH pick AS (
+		SELECT w.source_id,w.scope_key,CASE WHEN compressed<>generation OR vector_space<>$2 THEN 'base'
+		   WHEN $3 AND raptor<>generation AND (NOT $4 OR graph=generation OR mod(fence,2)=0) THEN 'tree'
+		   ELSE 'graph' END AS kind
+		FROM memory_watermarks w WHERE source_id=$1 AND (lease_until IS NULL OR lease_until<=clock_timestamp()) AND retry_at<=clock_timestamp()
+		AND (compressed<>generation OR vector_space<>$2 OR ($3 AND raptor<>generation) OR ($4 AND graph<>generation))
+		AND NOT EXISTS(SELECT FROM user_memories m LEFT JOIN qq_relations r ON r.source_id=m.source_id AND r.actor_id=m.subject
+		  WHERE m.source_id=w.source_id AND m.scope_key=w.scope_key AND m.active AND m.external_allowed AND m.visibility<>'BOT_PUBLIC'
+		  AND (coalesce(r.score,0)<60 OR EXISTS(SELECT FROM qq_group_activity g WHERE g.thread_id=m.thread_id AND g.score<0)))
+		ORDER BY updated_at,scope_key FOR UPDATE OF w SKIP LOCKED LIMIT 1
+	), claimed AS (UPDATE memory_watermarks w SET lease_until=clock_timestamp()+interval '4 minutes',fence=fence+1
+		FROM pick p WHERE w.source_id=p.source_id AND w.scope_key=p.scope_key
+		RETURNING w.scope_key,w.generation,w.fence,p.kind)
+	SELECT c.scope_key,c.generation,c.fence,c.kind,clock.epoch FROM claimed c CROSS JOIN memory_clock clock`,
+		s.SourceID, j.space, s.Memory.Raptor, s.Memory.Graph).Scan(&j.scope, &j.generation, &j.fence, &j.kind, &j.epoch)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return progress, nil
+	}
+	if err != nil {
+		return progress, err
+	}
+	work, stop := context.WithTimeout(ctx, 3*time.Minute)
+	defer stop()
+	if s.Memory.CheckModel != nil {
+		err = s.Memory.CheckModel(work, j.kind)
+	}
+	if err == nil {
+		err = s.buildMemory(work, now, j)
+	}
+	if err != nil {
+		release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		_, _ = s.Pool.Exec(release, `UPDATE memory_watermarks SET lease_until=NULL,retry_at=CASE WHEN generation=$4 THEN now()+interval '1 minute' ELSE now() END,updated_at=now()
+			WHERE source_id=$1 AND scope_key=$2 AND fence=$3`, s.SourceID, j.scope, j.fence, j.generation)
+		return progress, err
+	}
+	return true, nil
+}
+func (s *QQStore) memoryJobActive(ctx context.Context, j memoryJob) bool {
+	var ok bool
+	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM memory_watermarks w CROSS JOIN memory_clock c
+		WHERE w.source_id=$1 AND scope_key=$2 AND generation=$3 AND fence=$4 AND lease_until>clock_timestamp() AND c.epoch=$5
+		AND NOT EXISTS(SELECT FROM user_memories m LEFT JOIN qq_relations r ON r.source_id=m.source_id AND r.actor_id=m.subject
+			WHERE m.source_id=w.source_id AND m.scope_key=w.scope_key AND m.active AND m.external_allowed AND m.visibility<>'BOT_PUBLIC'
+			AND (coalesce(r.score,0)<60 OR EXISTS(SELECT FROM qq_group_activity g WHERE g.thread_id=m.thread_id AND g.score<0))))`,
+		s.SourceID, j.scope, j.generation, j.fence, j.epoch).Scan(&ok)
+	return err == nil && ok
+}
+
+func (s *QQStore) buildMemory(ctx context.Context, now time.Time, j memoryJob) error {
+	active := func(ctx context.Context) bool { return s.memoryJobActive(ctx, j) }
+	analyze := func(ctx context.Context, kind, input string) (string, error) {
+		if !active(ctx) {
+			return "", context.Canceled
+		}
+		return s.Memory.Transform(ctx, kind, input, active)
+	}
+	embed := func(ctx context.Context, texts []string) ([][]float32, error) {
+		if !active(ctx) {
+			return nil, context.Canceled
+		}
+		call, stop := context.WithTimeout(ctx, 8*time.Second)
+		defer stop()
+		return s.Memory.Encoder.Embed(call, texts)
+	}
+	var items []compression.Item
+	var reviewed []int64
+	var discarded []int64
+	var leaves, nodes []compression.Node
+	var nav compression.Node
+	var edges []compression.Edge
+	var err error
+	if j.kind == "base" {
+		items, err = s.scopeItems(ctx, j, now)
+		if err == nil {
+			for _, item := range items {
+				reviewed = append(reviewed, item.ID)
+			}
+			items, discarded = compression.Select(items, now)
+			err = fillEmbeddings(ctx, items, embed)
+		}
+		if err == nil {
+			leaves, err = compression.Leaves(ctx, items, analyze)
+		}
+		if err == nil {
+			var previous []compression.Node
+			previous, err = s.untouchedSummaries(ctx, j, reviewed, 16-len(leaves))
+			if err == nil && len(leaves)+len(previous) > 0 {
+				nav, err = compression.Navigation(ctx, append(previous, leaves...), analyze)
+			}
+		}
+	} else {
+		leaves, err = s.scopeSummaries(ctx, j)
+		if err == nil && j.kind == "tree" {
+			nodes, err = compression.Tree(ctx, leaves, analyze, embed)
+		}
+		if err == nil && j.kind == "graph" {
+			edges, err = compression.Graph(ctx, leaves, analyze)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	epoch, err := currentMemory(ctx, tx, true)
+	if err != nil {
+		return err
+	}
+	if epoch != j.epoch {
+		return context.Canceled
+	}
+	var generation int64
+	err = tx.QueryRow(ctx, `SELECT generation FROM memory_watermarks WHERE source_id=$1 AND scope_key=$2 AND fence=$3 AND lease_until>clock_timestamp() FOR UPDATE`,
+		s.SourceID, j.scope, j.fence).Scan(&generation)
+	if err != nil {
+		return err
+	}
+	if generation != j.generation {
+		return context.Canceled
+	}
+	switch j.kind {
+	case "base":
+		var merged []int64
+		for _, leaf := range leaves {
+			merged = append(merged, leaf.Evidence...)
+		}
+		// Publish the products, archive their originals and release quota in one transaction.
+		if _, err = tx.Exec(ctx, `UPDATE user_memories SET trajectory_state='consolidated',review_after=$4 WHERE source_id=$1 AND scope_key=$2 AND id=ANY($3::bigint[])`, s.SourceID, j.scope, merged, now.AddDate(0, 0, 7)); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `WITH cold AS (UPDATE user_memories SET trajectory_state='cold'
+			WHERE source_id=$1 AND scope_key=$2 AND id=ANY($3::bigint[]) RETURNING id)
+			DELETE FROM memory_embeddings v USING cold WHERE v.memory_id=cold.id`, s.SourceID, j.scope, discarded); err != nil {
+			return err
+		}
+		// Rebuild only clusters touched by this batch. A remaining member of a
+		// replaced cluster will be selected again until it has a current summary.
+		if _, err = tx.Exec(ctx, `DELETE FROM topic_summaries d WHERE source_id=$1 AND scope_key=$2
+			AND (evidence && coalesce($3::bigint[],'{}') OR NOT (`+nightSummaryAllowed+`))`, s.SourceID, j.scope, reviewed); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE topic_summaries SET generation=$3 WHERE source_id=$1 AND scope_key=$2 AND generation<>$3`, s.SourceID, j.scope, generation); err != nil {
+			return err
+		}
+		for _, t := range []string{"user_persona_nav", "raptor_summary_nodes", "memory_graph_edges"} {
+			if _, err = tx.Exec(ctx, "DELETE FROM "+t+" WHERE source_id=$1 AND scope_key=$2", s.SourceID, j.scope); err != nil {
+				return err
+			}
+		}
+		for _, i := range items {
+			if _, err = tx.Exec(ctx, `INSERT INTO memory_embeddings(memory_id,revision,space,embedding) VALUES($1,$2,$3,$4) ON CONFLICT(memory_id) DO UPDATE
+				SET revision=excluded.revision,space=excluded.space,embedding=excluded.embedding`, i.ID, i.Revision, j.space, i.Vector); err != nil {
+				return err
+			}
+		}
+		for _, n := range leaves {
+			if _, err = tx.Exec(ctx, `INSERT INTO topic_summaries
+				SELECT $1,$2,$3,coalesce(max(cluster),0)+1,$4,$5,coalesce($6::text[]::uuid[],'{}') FROM topic_summaries WHERE source_id=$1 AND scope_key=$2`, s.SourceID, j.scope, generation, n.Body, n.Evidence, n.Topics); err != nil {
+				return err
+			}
+		}
+		if nav.Body != "" {
+			if _, err = tx.Exec(ctx, `INSERT INTO user_persona_nav VALUES($1,$2,$3,$4,$5)`, s.SourceID, j.scope, generation, nav.Body, nav.Evidence); err != nil {
+				return err
+			}
+		}
+	case "tree":
+		if _, err = tx.Exec(ctx, `DELETE FROM raptor_summary_nodes WHERE source_id=$1 AND scope_key=$2`, s.SourceID, j.scope); err != nil {
+			return err
+		}
+		for _, n := range nodes {
+			if _, err = tx.Exec(ctx, `INSERT INTO raptor_summary_nodes(source_id,scope_key,generation,node,parent,level,body,embedding,evidence) VALUES($1,$2,$3,$4,nullif($5::int,0),$6,$7,$8,$9)`, s.SourceID, j.scope, generation, n.ID, n.Parent, n.Level, n.Body, n.Vector, n.Evidence); err != nil {
+				return err
+			}
+		}
+	case "graph":
+		if _, err = tx.Exec(ctx, `DELETE FROM memory_graph_edges WHERE source_id=$1 AND scope_key=$2`, s.SourceID, j.scope); err != nil {
+			return err
+		}
+		for _, e := range edges {
+			if _, err = tx.Exec(ctx, `INSERT INTO memory_graph_edges VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(source_id,scope_key,head,relation,tail) DO NOTHING`, s.SourceID, j.scope, generation, e.Head, e.Relation, e.Tail, e.Evidence); err != nil {
+				return err
+			}
+		}
+	}
+	update := map[string]string{"base": `compressed=generation,raptor=0,graph=0,vector_space=$3,
+		next_review_at=CASE WHEN EXISTS(SELECT 1 ` + pendingNightFacts + `) THEN $4 ELSE coalesce(
+			(SELECT min(m.review_after) FROM user_memories m WHERE ` + nightEligible + `), 'infinity') END`, "tree": "raptor=generation", "graph": "graph=generation"}[j.kind]
+	args := []any{s.SourceID, j.scope}
+	if j.kind == "base" {
+		args = append(args, j.space, now)
+	}
+	if _, err = tx.Exec(ctx, "UPDATE memory_watermarks SET "+update+",lease_until=NULL,updated_at=now(),retry_at='-infinity' WHERE source_id=$1 AND scope_key=$2", args...); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+const nightEligible = `m.source_id=$1 AND m.scope_key=$2 AND m.active AND m.external_allowed
+		AND m.trajectory_state IS DISTINCT FROM 'cold'
+		AND ` + admittedMemoryFact + ` AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=m.source_event_id)`
+
+const nightSummaryAllowed = `d.evidence <@ ARRAY(SELECT m.id FROM user_memories m WHERE ` + nightEligible + `)`
+
+const pendingNightFacts = `FROM memory_fact_contents m
+		LEFT JOIN qq_topic_members tm ON tm.event_id=m.source_event_id
+		LEFT JOIN memory_embeddings v ON v.memory_id=m.id AND v.revision=m.revision AND v.space=$3
+		WHERE ` + nightEligible + ` AND (m.trajectory_state IS DISTINCT FROM 'consolidated' OR m.review_after<=$4
+		OR v.memory_id IS NULL OR NOT EXISTS(SELECT FROM topic_summaries d WHERE d.source_id=$1 AND d.scope_key=$2 AND m.id=ANY(d.evidence)))`
+
+func (s *QQStore) scopeItems(ctx context.Context, j memoryJob, now time.Time) ([]compression.Item, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT m.id,m.revision,m.hits,m.fact_key,m.full_body,coalesce(tm.topic_id::text,''),m.valid_from,v.embedding `+
+		pendingNightFacts+` ORDER BY m.review_after,m.id LIMIT 80`, s.SourceID, j.scope, j.space, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []compression.Item
+	for rows.Next() {
+		var i compression.Item
+		if err = rows.Scan(&i.ID, &i.Revision, &i.Hits, &i.Key, &i.Body, &i.Topic, &i.Created, &i.Vector); err != nil {
+			return nil, err
+		}
+		out = append(out, i)
+	}
+	return out, rows.Err()
+}
+
+func (s *QQStore) untouchedSummaries(ctx context.Context, j memoryJob, reviewed []int64, limit int) ([]compression.Node, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT body,evidence FROM topic_summaries d WHERE source_id=$1 AND scope_key=$2
+		AND NOT (evidence && coalesce($3::bigint[],'{}')) AND `+nightSummaryAllowed+` ORDER BY cluster DESC LIMIT $4`,
+		s.SourceID, j.scope, reviewed, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var nodes []compression.Node
+	for rows.Next() {
+		var n compression.Node
+		if err = rows.Scan(&n.Body, &n.Evidence); err != nil {
+			return nil, err
+		}
+		nodes = append(nodes, n)
+	}
+	return nodes, rows.Err()
+}
+func fillEmbeddings(ctx context.Context, items []compression.Item, embed compression.Embed) error {
+	var pending []int
+	for idx, i := range items {
+		if len(i.Vector) == 0 {
+			pending = append(pending, idx)
+		}
+	}
+	for start := 0; start < len(pending); start += 16 {
+		batch := pending[start:min(start+16, len(pending))]
+		var texts []string
+		for _, idx := range batch {
+			texts = append(texts, items[idx].Key+"："+items[idx].Body)
+		}
+		v, err := embed(ctx, texts)
+		if err != nil {
+			return err
+		}
+		if len(v) != len(batch) {
+			return retriever.ErrProvider
+		}
+		for i, idx := range batch {
+			items[idx].Vector = v[i]
+		}
+	}
+	var dim int
+	for _, i := range items {
+		if dim == 0 {
+			dim = len(i.Vector)
+		}
+		if len(i.Vector) != dim || !retriever.ValidVector(i.Vector) {
+			return retriever.ErrProvider
+		}
+	}
+	return nil
+}
+func (s *QQStore) scopeSummaries(ctx context.Context, j memoryJob) ([]compression.Node, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT row_number() OVER (ORDER BY cluster),body,evidence FROM topic_summaries WHERE source_id=$1 AND scope_key=$2 AND generation=$3 ORDER BY cluster`, s.SourceID, j.scope, j.generation)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []compression.Node
+	for rows.Next() {
+		var n compression.Node
+		if err = rows.Scan(&n.ID, &n.Body, &n.Evidence); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+func (s *QQStore) stageTrajectories(ctx context.Context, now time.Time) (bool, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	epoch, err := currentMemory(ctx, tx, true)
+	if err != nil {
+		return false, err
+	}
+	// Admission is immutable; group silence, score loss and forgotten inputs are checked again here.
+	rows, err := tx.Query(ctx, `SELECT e.id::text,e.thread_id::text,e.actor_id,t.kind,e.seq,e.memory_order,q.text_body,e.received_at
+		FROM events e JOIN qq_messages q ON q.event_id=e.id JOIN threads t ON t.id=e.thread_id
+		WHERE e.source_id=$1 AND NOT q.night_staged AND NOT q.anonymous AND NOT e.qq_observed AND NOT e.chat_pending
+		AND e.received_at<$2 AND q.text_body<>'' AND `+eligibleMemoryEvent+`
+		AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id)
+		AND EXISTS(SELECT FROM memory_processed p WHERE p.event_id=e.id)
+		AND NOT EXISTS(SELECT FROM jobs j WHERE j.kind='a5_extract' AND j.owner_id=e.id AND j.status IN ('queued','running'))
+		ORDER BY e.memory_order LIMIT 24 FOR UPDATE OF q SKIP LOCKED`, s.SourceID, now.Add(-12*time.Hour))
+	if err != nil {
+		return false, err
+	}
+	type entry struct {
+		event, body string
+		a           AccessScope
+		seq, order  int64
+		created     time.Time
+	}
+	var batch []entry
+	for rows.Next() {
+		v := entry{a: AccessScope{Source: s.SourceID}}
+		if err = rows.Scan(&v.event, &v.a.Thread, &v.a.Actor, &v.a.Kind, &v.seq, &v.order, &v.body, &v.created); err != nil {
+			rows.Close()
+			return false, err
+		}
+		batch = append(batch, v)
+	}
+	rows.Close()
+	if rows.Err() != nil {
+		return false, rows.Err()
+	}
+	var watermark int64
+	for _, v := range batch {
+		_, known := memory.NaturalNote(v.body, v.event)
+		if !known {
+			// An extraction decision, including a skip, also applies to nightly L1 writes.
+			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM memory_evidence WHERE event_id=$1)
+				OR EXISTS(SELECT FROM jobs WHERE owner_id=$1 AND kind='a5_extract')`, v.event).Scan(&known); err != nil {
+				return false, err
+			}
+		}
+		_, command := memory.Parse(v.body)
+		if !known && !command && !memory.LocalOnly(v.body) && !memory.Greeting(v.body) && len([]rune(v.body)) >= 12 && !strings.ContainsAny(v.body, "？?") &&
+			compression.Salience(v.body, 0, now.Sub(v.created), 1) >= .4 {
+			var permitted bool
+			key := "对话片段·" + strconv.FormatInt(v.seq, 10)
+			err = tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM user_memories WHERE source_id=$1 AND thread_id=$2 AND subject=$3 AND active AND external_allowed AND coalesce(trajectory_state,'candidate')='candidate')<80
+				AND NOT EXISTS(SELECT FROM memory_suppressions WHERE source_id=$1 AND thread_id=$2 AND subject=$3 AND fact_key=$4 AND restriction='forget')`,
+				s.SourceID, v.a.Thread, v.a.Actor, key).Scan(&permitted)
+			if err != nil {
+				return false, err
+			}
+			if permitted {
+				n := memory.Note{Key: key, Body: memory.Bound(v.body, 1000), Format: "enhanced_note", Kind: "episodic", FromTrajectory: true}
+				visibility := "PRIVATE"
+				if v.a.Kind == "group" {
+					visibility = "GROUP_ONLY"
+				}
+				if err = insertNote(ctx, tx, v.a, visibility, n, v.event, epoch); err != nil {
+					return false, err
+				}
+			}
+		}
+		if _, err = tx.Exec(ctx, `UPDATE qq_messages SET night_staged=true WHERE event_id=$1`, v.event); err != nil {
+			return false, err
+		}
+		watermark = max(watermark, v.order)
+	}
+	var archived int64
+	err = tx.QueryRow(ctx, `WITH picked AS (
+		SELECT q.event_id,q.text_body,q.segments,e.memory_order FROM qq_messages q JOIN events e ON e.id=q.event_id
+		WHERE e.source_id=$1 AND (q.night_staged OR (e.qq_observed AND NOT e.chat_pending AND e.received_at<$2)) AND (q.text_body<>'' OR q.segments<>'[]') AND `+eligibleMemoryEvent+`
+		AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id)
+		AND NOT EXISTS(SELECT FROM user_memories m JOIN memory_watermarks w USING(source_id,scope_key)
+			WHERE m.source_event_id=q.event_id AND m.active AND m.external_allowed AND w.compressed<>w.generation)
+		ORDER BY e.memory_order LIMIT 48 FOR UPDATE OF q SKIP LOCKED
+	), saved AS (INSERT INTO conversation_messages_cold(event_id,text_body,segments) SELECT event_id,text_body,segments FROM picked
+		ON CONFLICT DO NOTHING RETURNING event_id), cleared AS (
+		UPDATE qq_messages q SET text_body='',segments='[]' FROM saved WHERE q.event_id=saved.event_id RETURNING q.event_id)
+		SELECT coalesce(max(p.memory_order),0) FROM picked p JOIN cleared c USING(event_id)`, s.SourceID, now.Add(-12*time.Hour)).Scan(&archived)
+	if err != nil {
+		return false, err
+	}
+	replyTag, err := tx.Exec(ctx, `WITH picked AS (
+		SELECT a.id,e.id AS event_id,o.payload->'message' AS segments FROM outbox o JOIN actions a ON a.id=o.action_id
+		LEFT JOIN turns tr ON tr.id=a.turn_id LEFT JOIN tickets k ON k.id=a.ticket_id
+		JOIN events e ON e.id=coalesce(tr.input_event_id,k.origin_event_id) JOIN conversation_messages_cold c ON c.event_id=e.id
+		WHERE e.source_id=$1 AND o.status='confirmed' AND o.payload ? 'message' AND `+eligibleMemoryEvent+`
+		AND (tr.id IS NOT NULL OR k.workflow='chat.lookup.v1')
+		AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id)
+		AND NOT EXISTS(SELECT FROM events part JOIN qq_messages part_q ON part_q.event_id=part.id
+			WHERE part.thread_id=e.thread_id AND part.seq BETWEEN e.seq AND tr.input_watermark AND (
+			NOT part_q.memory_eligible OR EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=part.id)
+			OR NOT EXISTS(SELECT FROM qq_relations r WHERE r.source_id=part.source_id AND r.actor_id=part.actor_id AND r.score>=60)))
+		ORDER BY e.memory_order LIMIT 48 FOR UPDATE OF o SKIP LOCKED
+	), saved AS (INSERT INTO conversation_replies_cold(action_id,event_id,segments) SELECT id,event_id,segments FROM picked ON CONFLICT DO NOTHING RETURNING action_id)
+		UPDATE outbox o SET payload=o.payload-'message' FROM saved WHERE o.action_id=saved.action_id`, s.SourceID)
+	if err != nil {
+		return false, err
+	}
+	// Ineligible historical conversations have only a temporary hot payload.
+	tag, err := tx.Exec(ctx, `WITH expired AS (
+		SELECT q.event_id FROM qq_messages q JOIN events e ON e.id=q.event_id WHERE e.source_id=$1 AND NOT q.memory_eligible
+		AND NOT e.chat_pending AND e.received_at<$2 AND (q.text_body<>'' OR q.segments<>'[]') ORDER BY e.memory_order LIMIT 48 FOR UPDATE OF q SKIP LOCKED)
+		UPDATE qq_messages q SET text_body='',segments='[]' FROM expired WHERE expired.event_id=q.event_id`, s.SourceID, now.Add(-24*time.Hour))
+	if err != nil {
+		return false, err
+	}
+	expiredReplies, err := tx.Exec(ctx, `WITH picked AS (
+		SELECT o.action_id FROM outbox o JOIN actions a ON a.id=o.action_id LEFT JOIN turns tr ON tr.id=a.turn_id
+		LEFT JOIN tickets k ON k.id=a.ticket_id JOIN events e ON e.id=coalesce(tr.input_event_id,k.origin_event_id)
+		JOIN qq_messages q ON q.event_id=e.id WHERE e.source_id=$1 AND e.received_at<$2 AND NOT q.memory_eligible
+		AND (tr.id IS NOT NULL OR k.workflow='chat.lookup.v1') AND o.status='confirmed' AND o.payload ? 'message'
+		ORDER BY e.memory_order LIMIT 48 FOR UPDATE OF o SKIP LOCKED)
+		UPDATE outbox o SET payload=o.payload-'message' FROM picked WHERE o.action_id=picked.action_id`, s.SourceID, now.Add(-24*time.Hour))
+	if err != nil {
+		return false, err
+	}
+	if watermark > 0 || archived > 0 {
+		_, err = tx.Exec(ctx, `INSERT INTO memory_night_runs VALUES($1,$2,$3) ON CONFLICT(source_id) DO UPDATE SET
+			event_cursor=greatest(memory_night_runs.event_cursor,excluded.event_cursor),archive_cursor=greatest(memory_night_runs.archive_cursor,excluded.archive_cursor)`, s.SourceID, watermark, archived)
+		if err != nil {
+			return false, err
+		}
+	}
+	return len(batch) > 0 || archived > 0 || replyTag.RowsAffected() > 0 || expiredReplies.RowsAffected() > 0 || tag.RowsAffected() > 0, tx.Commit(ctx)
+}

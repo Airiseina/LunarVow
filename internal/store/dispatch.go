@@ -7,6 +7,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"lunarvow/internal/memory"
 	"lunarvow/internal/qq"
+	"lunarvow/internal/task"
 )
 
 type taskReply struct {
@@ -14,6 +15,9 @@ type taskReply struct {
 	Part             int
 	Kind             string
 	MemoryEpoch      int64
+	Proactive        string
+	MediaID          int64
+	MediaVersion     int64
 }
 
 func assign(ctx context.Context, tx pgx.Tx, event, actor, handler string, ticket int64) error {
@@ -26,6 +30,7 @@ func assign(ctx context.Context, tx pgx.Tx, event, actor, handler string, ticket
 type ChatIngress struct {
 	LookupEnabled bool
 	AdminID       string
+	Roster        qq.GroupRoster
 }
 
 func (s *QQStore) dispatch(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread string, in ChatIngress) error {
@@ -33,7 +38,26 @@ func (s *QQStore) dispatch(ctx context.Context, tx pgx.Tx, m qq.Message, event, 
 	if text == "" {
 		return nil
 	}
-	if i, ok := memory.Parse(text); ok {
+	if m.Kind == "dm" && !m.Anonymous && in.AdminID != "" && m.Actor == in.AdminID {
+		if handled, err := s.adminParticipation(ctx, tx, m, event, thread, text); handled || err != nil {
+			return err
+		}
+	}
+	if strings.HasPrefix(text, "收藏表情：") && !m.Anonymous && in.AdminID != "" && m.Actor == in.AdminID &&
+		(m.Kind == "dm" || m.Kind == "group" && m.Mentioned) {
+		return s.bookmarkSticker(ctx, tx, m, event, thread, strings.TrimSpace(strings.TrimPrefix(text, "收藏表情：")))
+	}
+	if handled, err := s.participationIntent(ctx, tx, m, event, thread, text); handled || err != nil {
+		return err
+	}
+	i, isMemory := memory.Parse(text)
+	if memory.LocalOnly(text) {
+		if err := assign(ctx, tx, event, m.Actor, "clarification", 0); err != nil {
+			return err
+		}
+		return s.enqueue(ctx, tx, m, event, thread, "", "这句话只留在本地对话记录里。", nil)
+	}
+	if isMemory {
 		if err := assign(ctx, tx, event, m.Actor, "clarification", 0); err != nil {
 			return err
 		}
@@ -69,7 +93,7 @@ func (s *QQStore) dispatch(ctx context.Context, tx pgx.Tx, m qq.Message, event, 
 			return err
 		}
 	}
-	if !in.LookupEnabled || m.Anonymous || control {
+	if !in.LookupEnabled || m.Anonymous || control || !task.MayNeedLookup(text) {
 		if err := assign(ctx, tx, event, m.Actor, "chat", 0); err != nil {
 			return err
 		}

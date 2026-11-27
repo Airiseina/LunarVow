@@ -27,7 +27,7 @@ import (
 	"lunarvow/internal/config"
 	"lunarvow/internal/diagnostics"
 	"lunarvow/internal/model"
-	"lunarvow/internal/onebot"
+	"lunarvow/internal/napcat"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/qqruntime"
 	"lunarvow/internal/store"
@@ -48,6 +48,10 @@ type fakeOneBot struct {
 }
 
 func newFake(t *testing.T) *fakeOneBot {
+	return newFakeForAccount(t, 10001)
+}
+
+func newFakeForAccount(t *testing.T, account int64) *fakeOneBot {
 	f := &fakeOneBot{t: t}
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer test-token" {
@@ -58,41 +62,47 @@ func newFake(t *testing.T) *fakeOneBot {
 		if err != nil {
 			return
 		}
-		defer c.CloseNow()
-		f.mu.Lock()
-		f.conn = c
-		f.mu.Unlock()
-		for {
-			var req request
-			if wsjson.Read(r.Context(), c, &req) != nil {
-				return
-			}
-			switch req.Action {
-			case "get_login_info":
-				f.respond(c, req, map[string]any{"user_id": 10001})
-			case "get_status":
-				f.respond(c, req, map[string]any{"online": true})
-			default:
-				f.mu.Lock()
-				f.requests = append(f.requests, req)
-				index := len(f.requests)
-				f.mu.Unlock()
-				destination := string(req.Params["group_id"])
-				switch destination {
-				case "30003":
-					continue // the platform accepts, but withholds the receipt
-				case "30004":
-					return // disconnect after the request reached the server
-				case "30005":
-					_ = wsjson.Write(r.Context(), c, map[string]any{"echo": req.Echo, "status": "failed", "retcode": 100})
-					continue
-				}
-				f.respond(c, req, map[string]any{"message_id": 90000 + index})
-			}
-		}
+		f.serve(r.Context(), c, account)
 	}))
 	t.Cleanup(f.server.Close)
 	return f
+}
+
+func (f *fakeOneBot) serve(ctx context.Context, c *websocket.Conn, account int64) {
+	defer c.CloseNow()
+	f.mu.Lock()
+	f.conn = c
+	f.mu.Unlock()
+	for {
+		var req request
+		if wsjson.Read(ctx, c, &req) != nil {
+			return
+		}
+		switch req.Action {
+		case "get_login_info":
+			f.respond(c, req, map[string]any{"user_id": account})
+		case "get_status":
+			f.respond(c, req, map[string]any{"online": true})
+		case "get_friend_list", "get_group_member_list":
+			f.respond(c, req, []map[string]any{{"user_id": 20001}, {"user_id": 20002}})
+		default:
+			f.mu.Lock()
+			f.requests = append(f.requests, req)
+			index := len(f.requests)
+			f.mu.Unlock()
+			destination := string(req.Params["group_id"])
+			switch destination {
+			case "30003":
+				continue // the platform accepts, but withholds the receipt
+			case "30004":
+				return // disconnect after the request reached the server
+			case "30005":
+				_ = wsjson.Write(ctx, c, map[string]any{"echo": req.Echo, "status": "failed", "retcode": 100})
+				continue
+			}
+			f.respond(c, req, map[string]any{"message_id": 90000 + index})
+		}
+	}
 }
 func (f *fakeOneBot) respond(c *websocket.Conn, req request, data any) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -132,7 +142,12 @@ func event(id, group int64) map[string]any {
 }
 func eventually(t *testing.T, description string, check func() bool) {
 	t.Helper()
-	end := time.Now().Add(8 * time.Second)
+	eventuallyWithin(t, 8*time.Second, description, check)
+}
+
+func eventuallyWithin(t *testing.T, timeout time.Duration, description string, check func() bool) {
+	t.Helper()
+	end := time.Now().Add(timeout)
 	for time.Now().Before(end) {
 		if check() {
 			return
@@ -200,12 +215,12 @@ func TestA2EndToEnd(t *testing.T) {
 	policy := qq.NewPolicy("10001", []string{"39999"})
 	var stop context.CancelFunc
 	var done chan struct{}
-	var client *onebot.Client
+	var client *napcat.Client
 	start := func(p qq.Policy) {
 		runCtx, runCancel := context.WithCancel(ctx)
 		stop = runCancel
 		done = make(chan struct{})
-		client = onebot.New("ws"+strings.TrimPrefix(f.server.URL, "http"), "test-token", "10001", 150*time.Millisecond, httpClient)
+		client = napcat.New("ws"+strings.TrimPrefix(f.server.URL, "http"), "test-token", "10001", 150*time.Millisecond, httpClient)
 		go func() {
 			defer close(done)
 			qqruntime.Runtime{Client: client, Pool: pool, Policy: p, Log: log}.Run(runCtx)
@@ -537,7 +552,7 @@ func TestA3ChatAndModelConfiguration(t *testing.T) {
 	}))
 	defer endpoint.Close()
 	catalog := store.Models{Pool: pool}
-	gateway := model.New(catalog, model.Eino{Client: endpoint.Client(), Providers: map[string]model.Provider{"local": {BaseURL: endpoint.URL + "/v1", Key: "provider-test-key"}}}, model.Uniform(model.Target{Provider: "mock", Model: "mock"}), map[string]bool{"mock": true, "local": true})
+	gateway := model.New(catalog, model.TRPC{Client: endpoint.Client(), Providers: map[string]model.Provider{"local": {BaseURL: endpoint.URL + "/v1", Key: "provider-test-key"}}}, model.Uniform(model.Target{Provider: "mock", Model: "mock"}), map[string]bool{"mock": true, "local": true})
 	settings := transport.NewHTTP(app.StatusService{}, "admin", "test-admin-password", log, transport.Options{Models: &transport.ModelAdmin{Store: catalog, Gateway: gateway, Providers: []string{"mock", "local"}}})
 	requestPage := func(method string, form url.Values, auth bool) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, "/models", strings.NewReader(form.Encode()))
@@ -589,7 +604,7 @@ func TestA3ChatAndModelConfiguration(t *testing.T) {
 	f := newFake(t)
 	wc := diagnostics.NewClient()
 	defer wc.CloseIdleConnections()
-	wire := onebot.New("ws"+strings.TrimPrefix(f.server.URL, "http"), "test-token", "10001", 200*time.Millisecond, wc)
+	wire := napcat.New("ws"+strings.TrimPrefix(f.server.URL, "http"), "test-token", "10001", 200*time.Millisecond, wc)
 	runtimeCtx, stop := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -692,5 +707,5 @@ func TestA3ChatAndModelConfiguration(t *testing.T) {
 	if s := requestPage("GET", nil, true).Body.String(); strings.Contains(s, "provider-test-key") || strings.Contains(s, "provider-secret-detail") || !strings.Contains(s, "未知") {
 		t.Fatal("model page did not protect keys and error bodies or omitted unknown usage")
 	}
-	t.Log("PASS: Eino HTTPS generation, revisions and rollback, role settings/auth, known/unknown usage, bounded retry, cancellation, group deadlines, thread isolation and A2 anchors")
+	t.Log("PASS: tRPC-Agent-Go HTTPS generation, revisions and rollback, role settings/auth, known/unknown usage, bounded retry, cancellation, group deadlines, thread isolation and A2 anchors")
 }

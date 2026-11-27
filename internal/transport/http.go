@@ -13,16 +13,20 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"lunarvow/internal/app"
+	"lunarvow/internal/pluginhost"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
 	"lunarvow/web"
 )
 
 type Options struct {
+	OneBot    http.Handler
 	QQSummary func(context.Context) (qq.Summary, error)
 	Models    *ModelAdmin
 	Tasks     *store.Tasks
 	Library   *store.Library
+	Relations *store.Relations
+	Plugins   *pluginhost.Service
 }
 
 func NewHTTP(status app.StatusService, username, password string, log *slog.Logger, options ...Options) http.Handler {
@@ -44,6 +48,9 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 	router.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"state": "alive"})
 	})
+	if len(options) > 0 && options[0].OneBot != nil {
+		router.GET("/onebot/v11/ws", gin.WrapH(options[0].OneBot))
+	}
 	router.GET("/readyz", func(c *gin.Context) {
 		check := status.Readiness(c.Request.Context())
 		if check.State != "ready" {
@@ -76,6 +83,13 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 	}
 	if len(options) > 0 && options[0].Library != nil {
 		registerLibrary(admin, options[0].Library)
+		registerStickers(admin, options[0].Library)
+	}
+	if len(options) > 0 && options[0].Relations != nil {
+		registerRelations(admin, options[0].Relations, username)
+	}
+	if len(options) > 0 && options[0].Plugins != nil {
+		registerPlugins(admin, options[0].Plugins, username)
 	}
 	if len(options) > 0 && options[0].QQSummary != nil {
 		admin.GET("/api/admin/qq", func(c *gin.Context) {

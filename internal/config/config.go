@@ -14,15 +14,27 @@ import (
 	"unicode"
 
 	"lunarvow/internal/fault"
+	"lunarvow/internal/memory/retriever"
+	"lunarvow/internal/redline"
 )
 
 type Config struct {
-	HTTP     HTTP     `json:"http"`
-	Admin    Admin    `json:"admin"`
-	Database Database `json:"database"`
-	QQ       QQ       `json:"qq"`
-	Model    Model    `json:"model"`
+	HTTP     HTTP          `json:"http"`
+	Admin    Admin         `json:"admin"`
+	Database Database      `json:"database"`
+	QQ       QQ            `json:"qq"`
+	Model    Model         `json:"model"`
+	Memory   Memory        `json:"memory"`
+	Redline  redline.Terms `json:"redline"`
 	dir      string
+}
+type Memory struct {
+	Embedding       retriever.Endpoint `json:"embedding"`
+	Reranker        retriever.Endpoint `json:"reranker"`
+	StructuredIndex struct {
+		Raptor bool `json:"raptor_enabled"`
+		Graph  bool `json:"graph_enabled"`
+	} `json:"structured_index"`
 }
 type HTTP struct {
 	Listen string `json:"listen"`
@@ -41,6 +53,13 @@ type Database struct {
 	MaxConnections int    `json:"max_connections"`
 }
 type QQ struct {
+	ReverseWS             bool     `json:"reverse_ws"`
+	TrialGroup            string   `json:"trial_group"`
+	ProactiveDM           bool     `json:"proactive_dm"`
+	LegacyFollowups       bool     `json:"followups,omitempty"` // Accepted in old JSON without enabling proactive chat.
+	SendMedia             bool     `json:"send_media"`
+	VisionProvider        string   `json:"vision_provider"`
+	VisionModel           string   `json:"vision_model"`
 	AdminID               string   `json:"admin_id"`
 	StatusURL             string   `json:"status_url"`
 	TokenFile             string   `json:"token_file"`
@@ -95,17 +114,36 @@ func Load(path string) (Config, error) {
 		c.dir = filepath.Dir(path)
 	}
 	for name, target := range map[string]*string{
-		"HTTP_LISTEN":    &c.HTTP.Listen,
+		"HTTP_LISTEN":          &c.HTTP.Listen,
+		"MEMORY_EMBEDDING_URL": &c.Memory.Embedding.URL, "MEMORY_EMBEDDING_MODEL": &c.Memory.Embedding.Model,
+		"MEMORY_RERANKER_URL": &c.Memory.Reranker.URL, "MEMORY_RERANKER_MODEL": &c.Memory.Reranker.Model,
 		"ADMIN_USERNAME": &c.Admin.Username, "ADMIN_PASSWORD_FILE": &c.Admin.PasswordFile,
 		"DB_HOST": &c.Database.Host, "DB_NAME": &c.Database.Name, "DB_USER": &c.Database.User,
 		"DB_PASSWORD_FILE": &c.Database.PasswordFile, "DB_SSLMODE": &c.Database.SSLMode,
 		"QQ_STATUS_URL": &c.QQ.StatusURL, "QQ_TOKEN_FILE": &c.QQ.TokenFile,
 		"QQ_WEBSOCKET_URL": &c.QQ.WebSocketURL, "QQ_ACCOUNT_ID": &c.QQ.AccountID, "QQ_ADMIN_ID": &c.QQ.AdminID,
+		"QQ_TRIAL_GROUP":  &c.QQ.TrialGroup,
+		"QQ_VISION_MODEL": &c.QQ.VisionModel, "QQ_VISION_PROVIDER": &c.QQ.VisionProvider,
 		"MODEL_MODE": &c.Model.Mode, "MODEL_MODELS_URL": &c.Model.ModelsURL, "MODEL_BASE_URL": &c.Model.BaseURL,
 		"MODEL_ID": &c.Model.ID, "MODEL_API_KEY_FILE": &c.Model.APIKeyFile,
 	} {
 		if v, ok := os.LookupEnv("LUNARVOW_" + name); ok {
 			*target = v
+		}
+	}
+	for name, target := range map[string]*bool{"MEMORY_RAPTOR_ENABLED": &c.Memory.StructuredIndex.Raptor, "MEMORY_GRAPH_ENABLED": &c.Memory.StructuredIndex.Graph, "QQ_REVERSE_WS": &c.QQ.ReverseWS, "QQ_PROACTIVE_DM": &c.QQ.ProactiveDM, "QQ_SEND_MEDIA": &c.QQ.SendMedia} {
+		if v, ok := os.LookupEnv("LUNARVOW_" + name); ok && v != "" {
+			enabled, err := strconv.ParseBool(v)
+			if err != nil {
+				return c, invalid("LUNARVOW_" + name + " must be true or false")
+			}
+			*target = enabled
+		}
+	}
+	if c.QQ.TrialGroup != "" {
+		id, err := strconv.ParseInt(c.QQ.TrialGroup, 10, 64)
+		if err != nil || id <= 0 || strconv.FormatInt(id, 10) != c.QQ.TrialGroup {
+			return c, invalid("LUNARVOW_QQ_TRIAL_GROUP must be one positive QQ group ID")
 		}
 	}
 	for name, target := range map[string]*int{"DB_PORT": &c.Database.Port, "DB_MAX_CONNECTIONS": &c.Database.MaxConnections, "QQ_REQUEST_TIMEOUT_SECONDS": &c.QQ.RequestTimeoutSeconds} {
@@ -117,12 +155,27 @@ func Load(path string) (Config, error) {
 			*target = i
 		}
 	}
+	for name, target := range map[string]*[]string{"MILD": &c.Redline.Mild, "SEVERE": &c.Redline.Severe} {
+		if raw, ok := os.LookupEnv("LUNARVOW_REDLINE_" + name + "_TERMS"); ok {
+			*target = nil
+			for _, term := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == '，' || r == '\n' }) {
+				if word := strings.TrimSpace(term); word != "" {
+					*target = append(*target, word)
+				}
+			}
+		}
+	}
 	if value, ok := os.LookupEnv("LUNARVOW_QQ_DISABLED_GROUPS"); ok {
 		c.QQ.DisabledGroups = nil
 		if strings.TrimSpace(value) != "" {
 			for _, id := range strings.Split(value, ",") {
 				c.QQ.DisabledGroups = append(c.QQ.DisabledGroups, strings.TrimSpace(id))
 			}
+		}
+	}
+	for name, p := range map[string]retriever.Endpoint{"embedding": c.Memory.Embedding, "reranker": c.Memory.Reranker} {
+		if (p.URL != "" || p.Model != "") && (!endpoint(p.URL, true) || strings.TrimSpace(p.Model) == "" || len(p.Model) > 128) {
+			return c, invalid("memory." + name + " requires an HTTPS URL and model")
 		}
 	}
 	return c, nil
@@ -172,13 +225,16 @@ func (c Config) ServeSecrets() (s ServiceSecrets, err error) {
 		return s, invalid("LUNARVOW_QQ_ADMIN_ID must be a positive numeric QQ account")
 	}
 	if c.QQ.WebSocketURL != "" {
+		if c.QQ.ReverseWS {
+			return s, invalid("choose either qq.reverse_ws or qq.websocket_url")
+		}
 		u, parseErr := url.Parse(c.QQ.WebSocketURL)
 		if parseErr != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(c.QQ.WebSocketURL, "#") || (u.Scheme != "ws" && u.Scheme != "wss") || (u.Path != "" && u.Path != "/") {
 			return s, invalid("qq.websocket_url must be a WS(S) combined endpoint '/' without credentials, query, or fragment")
 		}
-		if !qqID(c.QQ.AccountID) {
-			return s, invalid("qq.account_id must be a positive numeric QQ account when WebSocket is enabled")
-		}
+	}
+	if (c.QQ.WebSocketURL != "" || c.QQ.ReverseWS) && !qqID(c.QQ.AccountID) {
+		return s, invalid("qq.account_id must be a positive numeric QQ account when WebSocket is enabled")
 	}
 	if c.QQ.RequestTimeoutSeconds < 1 || c.QQ.RequestTimeoutSeconds > 30 {
 		return s, invalid("qq.request_timeout_seconds must be between 1 and 30")
@@ -191,7 +247,7 @@ func (c Config) ServeSecrets() (s ServiceSecrets, err error) {
 			return s, invalid("qq.disabled_groups must contain positive numeric group IDs")
 		}
 	}
-	if c.QQ.StatusURL != "" || c.QQ.WebSocketURL != "" {
+	if c.QQ.StatusURL != "" || c.QQ.WebSocketURL != "" || c.QQ.ReverseWS {
 		if !endpoint(c.QQ.StatusURL, false) {
 			if c.QQ.StatusURL != "" {
 				return s, invalid("qq.status_url must be an HTTP(S) URL without credentials, query, or fragment")

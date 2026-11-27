@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LunarVow 好感度管理</title>
+  <style>
+    :root{color-scheme:light dark;font:16px system-ui,sans-serif;--body:CanvasText;--soft:GrayText;--line:color-mix(in srgb,CanvasText 22%,Canvas);--panel:color-mix(in srgb,CanvasText 3%,Canvas)}
+    *{box-sizing:border-box}
+    body{max-width:72rem;margin:2rem auto;padding:0 clamp(.9rem,3vw,2rem);color:var(--body);background:Canvas}
+    nav,form{margin-bottom:1rem}
+    h1,h2{line-height:1.2;letter-spacing:.01em;margin:0 0 .6rem}
+    p{margin:.5rem 0 1rem;line-height:1.55}
+    .note{color:var(--soft)}
+    .lookup,.editor{display:flex;align-items:end;flex-wrap:wrap;gap:.7rem}
+    label{display:grid;gap:.25rem}
+    input,select,button{font:inherit;padding:.5rem .65rem;border:1px solid var(--line);border-radius:.4rem}
+    input[type=number]{width:7rem}
+    input[type=text]{width:13rem;max-width:100%}
+    button{cursor:pointer}
+    .primary{background:#215a54;color:white;border-color:#215a54}
+    .feedback{padding:.6rem .85rem;border-left:3px solid #438d81;background:var(--panel)}
+    [role=alert]{border-left-color:#b75332}
+    .panels{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem;align-items:start}
+    section{padding:1rem;border:1px solid var(--line);border-radius:.7rem;background:var(--panel)}
+    table{width:100%;border-collapse:collapse;text-align:left;font-variant-numeric:tabular-nums}
+    th,td{padding:.65rem .35rem;border-top:1px solid var(--line)}
+    td:first-child{overflow-wrap:anywhere}
+    tr.selected{background:color-mix(in srgb,#63a899 19%,Canvas)}
+    @media(max-width:52rem){.panels{grid-template-columns:1fr}}
+  </style>
+</head>
+<body>
+  <nav><a href="/">返回状态页</a></nav>
+  <h1>好感度管理</h1>
+  {{if .Error}}<p class="feedback" role="alert">{{.Error}}</p>{{end}}
+  {{if .Notice}}<p class="feedback" role="status">{{.Notice}}</p>{{end}}
+  {{if .Available}}
+  <form class="lookup" method="get" action="/relations">
+    <label>类型
+      <select name="kind">
+        <option value="friend">好友</option>
+        <option value="group" {{if eq .Kind "group"}}selected{{end}}>群聊</option>
+      </select>
+    </label>
+    <label>QQ 号或群号 <input type="text" name="id" value="{{.Target}}" inputmode="numeric" pattern="[1-9][0-9]*" maxlength="19" required></label>
+    <button>查找分数</button>
+  </form>
+  <div class="panels">
+    <section id="friend" aria-labelledby="friend-title">
+      <h2 id="friend-title">好友与联系人</h2>
+      <p class="note">新好友初始 5 分。负分联系人在私聊和群聊中均会被静默。开启主动私聊后，达到 60 分的已验证好友可以收到主动问候。</p>
+      <form class="editor" method="post" action="/relations">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <input type="hidden" name="kind" value="friend">
+        <label>好友 QQ 号 <input type="text" name="id" value="{{.Friend.ID}}" inputmode="numeric" pattern="[1-9][0-9]*" maxlength="19" required></label>
+        <label>分数 <input type="number" name="score" value="{{.Friend.Score}}" min="-100" max="100" step="1" required></label>
+        <button class="primary">保存好友分</button>
+      </form>
+      <table aria-label="好友与联系人好感分">
+        <thead><tr><th scope="col">QQ 号</th><th scope="col">分数</th><th scope="col">操作</th></tr></thead>
+        <tbody>{{range .Friends}}
+          <tr {{if eq .ID $.Friend.ID}}class="selected"{{end}}><td>{{.ID}}</td><td>{{.Score}}</td><td><a href="/relations?kind=friend&amp;id={{.ID}}#friend">编辑</a></td></tr>
+        {{else}}<tr><td colspan="3">暂无联系人分数，可按 QQ 号添加。</td></tr>{{end}}</tbody>
+      </table>
+    </section>
+    <section id="group" aria-labelledby="group-title">
+      <h2 id="group-title">群聊</h2>
+      <p class="note">负分群会被静默。达到 60 分后，普通群消息进入巡检队列，巡检频率随好感度提高。</p>
+      <form class="editor" method="post" action="/relations">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <input type="hidden" name="kind" value="group">
+        <label>群号 <input type="text" name="id" value="{{.Group.ID}}" inputmode="numeric" pattern="[1-9][0-9]*" maxlength="19" required></label>
+        <label>分数 <input type="number" name="score" value="{{.Group.Score}}" min="-100" max="100" step="1" required></label>
+        <button class="primary">保存群聊分</button>
+      </form>
+      <table aria-label="群聊好感分">
+        <thead><tr><th scope="col">群号</th><th scope="col">当前分</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
+        <tbody>{{range .Groups}}
+          <tr {{if eq .ID $.Group.ID}}class="selected"{{end}}>
+            <td>{{.ID}}</td><td>{{.Score}}</td>
+            <td>{{if lt .Score 0}}已封禁{{else if eq .Band "active"}}活跃{{else if eq .Band "familiar"}}熟悉{{else if eq .Band "new"}}新群{{else}}陌生{{end}}{{if .Muted}} · 静默中{{end}}</td>
+            <td><a href="/relations?kind=group&amp;id={{.ID}}#group">编辑</a></td>
+          </tr>
+        {{else}}<tr><td colspan="4">暂无群聊分数，可按群号添加。</td></tr>{{end}}</tbody>
+      </table>
+    </section>
+  </div>
+  {{else if not .Error}}<p>请先配置并启动 QQ 接入，再回来管理好感分。</p>{{end}}
+</body>
+</html>

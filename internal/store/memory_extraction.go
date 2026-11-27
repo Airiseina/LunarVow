@@ -9,9 +9,20 @@ import (
 )
 
 type Extraction struct {
-	Job, Event, Worker, Key, Value string
-	Scope                          AccessScope
-	Epoch, Fence                   int64
+	Job, Event, Worker string
+	Scope              AccessScope
+	Text               string
+	Note               memory.Note
+	requestedKey       string
+	Fence              int64
+}
+
+func (s *QQStore) ExtractionActive(ctx context.Context, x *Extraction) bool {
+	var live bool
+	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM jobs j JOIN events e ON e.id=j.owner_id JOIN sources s ON s.id=e.source_id
+		WHERE j.id=$1 AND j.lease_owner=$2 AND j.fence=$3 AND j.status='running' AND j.lease_until>now() AND s.enabled
+		AND `+eligibleMemoryEvent+` AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id))`, x.Job, x.Worker, x.Fence).Scan(&live)
+	return err == nil && live
 }
 
 func (s *QQStore) ClaimExtraction(ctx context.Context, owner string) (*Extraction, error) {
@@ -22,30 +33,27 @@ func (s *QQStore) ClaimExtraction(ctx context.Context, owner string) (*Extractio
 		return nil, err
 	}
 	x := &Extraction{Worker: owner, Scope: AccessScope{Source: s.SourceID}}
-	var body string
 	err := s.Pool.QueryRow(ctx, `WITH pick AS (
    SELECT j.id FROM jobs j JOIN events e ON e.id=j.owner_id JOIN sources s ON s.id=e.source_id
    WHERE j.kind='a5_extract' AND j.status='queued' AND j.run_after<=now() AND e.source_id=$1 AND s.enabled
+     AND `+eligibleMemoryEvent+`
    ORDER BY j.created_at,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
  ), claimed AS (
    UPDATE jobs j SET status='running',lease_owner=$2,lease_until=now()+interval '16 seconds',
-   fence=fence+1,attempt=attempt+1 FROM pick p WHERE j.id=p.id RETURNING j.id,j.owner_id,j.fence
- ) SELECT j.id::text,e.id::text,e.thread_id::text,e.actor_id,t.kind,q.text_body,j.fence,clock.epoch
+   fence=fence+1,attempt=attempt+1 FROM pick p WHERE j.id=p.id RETURNING j.id,j.owner_id,j.fence,j.memory_key
+ ) SELECT j.id::text,e.id::text,e.thread_id::text,e.actor_id,t.kind,coalesce(c.text_body,q.text_body),j.fence,coalesce(j.memory_key,'')
   FROM claimed j JOIN events e ON e.id=j.owner_id JOIN threads t ON t.id=e.thread_id
-  JOIN qq_messages q ON q.event_id=e.id CROSS JOIN memory_clock clock`, s.SourceID, owner).
-		Scan(&x.Job, &x.Event, &x.Scope.Thread, &x.Scope.Actor, &x.Scope.Kind, &body, &x.Fence, &x.Epoch)
+  JOIN qq_messages q ON q.event_id=e.id LEFT JOIN conversation_messages_cold c ON c.event_id=e.id`, s.SourceID, owner).
+		Scan(&x.Job, &x.Event, &x.Scope.Thread, &x.Scope.Actor, &x.Scope.Kind, &x.Text, &x.Fence, &x.requestedKey)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if i, ok := memory.Parse(body); ok && i.Kind == "extract" {
-		x.Key, x.Value, _ = memory.Extract(i.Value)
-	}
 	return x, nil
 }
-func (s *QQStore) CompleteExtraction(ctx context.Context, x *Extraction, accept bool) error {
+func (s *QQStore) CompleteExtraction(ctx context.Context, x *Extraction, accept bool, modelErr error) error {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -54,31 +62,75 @@ func (s *QQStore) CompleteExtraction(ctx context.Context, x *Extraction, accept 
 	if _, err = tx.Exec(ctx, `SELECT id FROM threads WHERE id=$1 FOR UPDATE`, x.Scope.Thread); err != nil {
 		return err
 	}
-	epoch, err := currentMemory(ctx, tx, true)
-	if err != nil {
-		return err
+	status := "completed"
+	if modelErr != nil {
+		status, accept = "failed", false
 	}
-	tag, err := tx.Exec(ctx, `UPDATE jobs SET status='completed',lease_owner=NULL,lease_until=NULL
-    WHERE id=$1 AND lease_owner=$2 AND fence=$3 AND status='running' AND lease_until>clock_timestamp()`, x.Job, x.Worker, x.Fence)
+	tag, err := tx.Exec(ctx, `UPDATE jobs SET status=$4,lease_owner=NULL,lease_until=NULL
+    WHERE id=$1 AND lease_owner=$2 AND fence=$3 AND status='running' AND lease_until>clock_timestamp()`, x.Job, x.Worker, x.Fence, status)
 	if err != nil || tag.RowsAffected() == 0 {
 		return err
 	}
-	if accept && epoch == x.Epoch && x.Key != "" && x.Value != "" {
-		var blocked bool
-		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM memory_suppressions WHERE source_id=$1 AND thread_id=$2 AND subject=$3 AND fact_key=$4)
-    OR (SELECT count(*) FROM memories WHERE source_id=$1 AND thread_id=$2 AND subject=$3 AND active)>=80`,
-			x.Scope.Source, x.Scope.Thread, x.Scope.Actor, x.Key).Scan(&blocked); err != nil {
+	if !accept || x.Note.Key == "" {
+		return tx.Commit(ctx)
+	}
+	var eligible bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM events e JOIN sources s ON s.id=e.source_id WHERE e.id=$1
+		AND e.source_id=$2 AND s.enabled AND `+eligibleMemoryEvent+` AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id))`,
+		x.Event, s.SourceID).Scan(&eligible); err != nil {
+		return err
+	}
+	if eligible {
+		epoch, err := currentMemory(ctx, tx, false)
+		if err != nil {
 			return err
 		}
-		visibility := "PRIVATE"
-		if x.Scope.Kind == "group" {
-			visibility = "GROUP_ONLY"
-		}
-		if !blocked {
-			if err = insertMemory(ctx, tx, x.Scope, visibility, x.Key, x.Value, x.Event, epoch, false); err != nil {
-				return err
-			}
+		if err = saveExtractedNote(ctx, tx, x.Scope, x.Note, x.Event, epoch, x.requestedKey); err != nil {
+			return err
 		}
 	}
 	return tx.Commit(ctx)
+}
+func queueExtraction(ctx context.Context, tx pgx.Tx, event, key string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO jobs(kind,owner_kind,owner_id,status,max_attempts,dedup_key,memory_key)
+		VALUES('a5_extract','event',$1,'queued',1,$2,nullif($3,'')) ON CONFLICT(dedup_key) DO NOTHING`, event, "memory-extract:"+event, key)
+	return err
+}
+
+func saveExtractedNote(ctx context.Context, tx pgx.Tx, a AccessScope, n memory.Note, event string, epoch int64, requestedKey string) error {
+	visibility := "PRIVATE"
+	if a.Kind == "group" {
+		visibility = "GROUP_ONLY"
+	}
+	if requestedKey != "" {
+		publish := n.Public
+		n = memory.Describe(requestedKey, n.Body, event)
+		n.Public = publish
+		if _, err := tx.Exec(ctx, `DELETE FROM memory_suppressions WHERE source_id=$1 AND thread_id=$2 AND subject=$3 AND fact_key=$4 AND restriction='forget'`, a.Source, a.Thread, a.Actor, requestedKey); err != nil {
+			return err
+		}
+		if err := retireMemoryFact(ctx, tx, a, requestedKey); err != nil {
+			return err
+		}
+	} else {
+		key := n.Key
+		var previous string
+		err := tx.QueryRow(ctx, `SELECT coalesce((SELECT full_body FROM memory_fact_contents WHERE source_id=$1 AND thread_id=$2 AND subject=$3 AND fact_key=$4 AND visibility=$5 AND active),'')`, a.Source, a.Thread, a.Actor, key, visibility).Scan(&previous)
+		if err != nil {
+			return err
+		}
+		if previous != "" && previous != n.Body {
+			n.Key = memory.Bound(key+"·"+n.Body, 120)
+		}
+		var blocked bool
+		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM memory_suppressions WHERE source_id=$1 AND thread_id=$2 AND subject=$3
+			AND fact_key IN ($4,$5) AND restriction='forget') OR EXISTS(
+			SELECT FROM jobs j JOIN events newer ON newer.id=j.owner_id JOIN events original ON original.id=$6
+			WHERE newer.thread_id=$2 AND newer.actor_id=$3 AND newer.seq>original.seq AND j.kind='a5_extract' AND j.memory_key IN ($4,$5))`,
+			a.Source, a.Thread, a.Actor, key, n.Key, event).Scan(&blocked)
+		if err != nil || blocked {
+			return err
+		}
+	}
+	return insertNote(ctx, tx, a, visibility, n, event, epoch)
 }

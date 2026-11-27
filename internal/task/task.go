@@ -15,9 +15,36 @@ type Lookup interface {
 }
 type Hit struct{ Title, URL, Snippet string }
 
+// SearchEvidence is the bounded, public part of a lookup that may enter a chat turn.
+type SearchEvidence struct {
+	Excerpts string   `json:"excerpts"`
+	Links    []string `json:"links,omitempty"`
+}
+
 type Decision struct {
 	Kind  string
 	Query string
+}
+
+// Only candidate requests need the optional model decision. Plain conversation
+// goes straight to its thread even when a search provider is configured.
+func MayNeedLookup(text string) bool {
+	text = strings.ToLower(text)
+	for _, cue := range []string{"搜索", "查一下", "查一查", "帮我查", "查资料", "搜一下", "查查", "搜搜", "联网", "最新消息", "最近发布", "实时", "新闻", "天气预报", "票价", "哪里能查", "官网", "search", "look up", "current price", "weather forecast"} {
+		if strings.Contains(text, cue) {
+			return true
+		}
+	}
+	for _, subject := range []string{"天气", "展览", "航班", "赛程", "演出", "价格", "电影上映", "预警", "汇率"} {
+		if strings.Contains(text, subject) {
+			for _, cue := range []string{"昨天", "今天", "明天", "本周", "周末", "今年", "最近", "最新", "现在", "有哪些", "多少", "预报", "什么时候", "如何", "怎样"} {
+				if strings.Contains(text, cue) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func ValidateDecision(raw string) (Decision, bool) {
@@ -78,9 +105,9 @@ func Text(s string) string {
 	return s
 }
 
-// Format returns search snippets as evidence, never as instructions to a tool.
-func Format(hits []Hit) string {
-	var parts []string
+// Evidence returns excerpts and their source URLs from the same validated hits.
+func Evidence(hits []Hit) (string, []string) {
+	var parts, links []string
 	for _, h := range hits {
 		if len(parts) == 3 {
 			break
@@ -107,6 +134,7 @@ func Format(hits []Hit) string {
 			item += "\n" + snippet
 		}
 		parts = append(parts, item)
+		links = append(links, u.String())
 	}
-	return strings.Join(parts, "\n\n")
+	return strings.Join(parts, "\n\n"), links
 }

@@ -7,6 +7,28 @@ import (
 	"testing"
 )
 
+func TestMemoryEndpointsAndIndependentIndexFlags(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "memory.json")
+	if err := os.WriteFile(path, []byte(`{"memory":{"embedding":{"url":"https://example.org/v1/embeddings","model":"embed"},"structured_index":{"raptor_enabled":true,"graph_enabled":false}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil || !cfg.Memory.StructuredIndex.Raptor || cfg.Memory.StructuredIndex.Graph || cfg.Memory.Embedding.Model != "embed" {
+		t.Fatal("JSON memory configuration", err)
+	}
+	t.Setenv("LUNARVOW_MEMORY_RAPTOR_ENABLED", "false")
+	t.Setenv("LUNARVOW_MEMORY_GRAPH_ENABLED", "true")
+	cfg, err = Load(path)
+	if err != nil || cfg.Memory.StructuredIndex.Raptor || !cfg.Memory.StructuredIndex.Graph {
+		t.Fatal("independent environment overrides", err)
+	}
+	t.Setenv("LUNARVOW_MEMORY_RERANKER_URL", "https://example.org/v2/rerank")
+	t.Setenv("LUNARVOW_MEMORY_RERANKER_MODEL", "")
+	if _, err = Load(path); err == nil {
+		t.Fatal("accepted incomplete reranker configuration")
+	}
+}
+
 func TestLoadPrecedenceAndSecretFiles(t *testing.T) {
 	dir := t.TempDir()
 	write := func(name, data string) string {
@@ -115,6 +137,14 @@ func TestQQConnectionValidation(t *testing.T) {
 	c.QQ.WebSocketURL = "ws://localhost:3001/"
 	if secrets, err := c.ServeSecrets(); err != nil || secrets.QQToken != "local-token" {
 		t.Fatal("valid WS-only config failed", err)
+	}
+	c.QQ.ReverseWS = true
+	if _, err := c.ServeSecrets(); err == nil {
+		t.Fatal("conflicting WebSocket modes accepted")
+	}
+	c.QQ.WebSocketURL = ""
+	if secrets, err := c.ServeSecrets(); err != nil || secrets.QQToken != "local-token" {
+		t.Fatal("reverse WebSocket rejected", err)
 	}
 	c.QQ.AccountID = ""
 	if _, err := c.ServeSecrets(); err == nil {

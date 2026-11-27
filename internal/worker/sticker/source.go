@@ -1,0 +1,114 @@
+package sticker
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"lunarvow/internal/qq"
+)
+
+const MaxBytes = 5 << 20
+
+var imageFile = regexp.MustCompile(`(?i)^([0-9a-f]{32}(\.(png|jpe?g|gif|webp|image))?|NapCatOneBot-[a-z0-9_=-]{1,400})$`)
+var token = regexp.MustCompile(`^[A-Za-z0-9_+=/-]{1,160}$`)
+
+func cdn(raw string) string {
+	if len(raw) > 4096 {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" || u.Path == "" {
+		return ""
+	}
+	switch u.Host {
+	case "multimedia.nt.qq.com.cn", "gchat.qpic.cn", "c2cpicdw.qpic.cn", "gxh.vip.qq.com":
+	default:
+		return ""
+	}
+	u.Scheme = "https"
+	return u.String()
+}
+
+// Reference keeps only fields that QQ can resolve or replay. Local paths and
+// arbitrary URLs are never accepted as image sources.
+func Reference(in qq.Segment) (key string, ref qq.Segment) {
+	d := in.Data
+	if in.Type == "face" {
+		id, err := strconv.ParseUint(d["id"], 10, 32)
+		if err == nil && strconv.FormatUint(id, 10) == d["id"] {
+			return "face:" + d["id"], qq.Segment{Type: "face", Data: map[string]string{"id": d["id"]}}
+		}
+	}
+	if (in.Type == "mface" || in.Type == "image") && qq.ID(d["emoji_package_id"]).Positive() && token.MatchString(d["emoji_id"]) && token.MatchString(d["key"]) {
+		return "mface:" + d["emoji_package_id"] + ":" + d["emoji_id"], qq.Segment{Type: "mface", Data: map[string]string{"emoji_package_id": d["emoji_package_id"], "emoji_id": d["emoji_id"], "key": d["key"], "summary": "[表情]"}}
+	}
+	if in.Type == "image" {
+		data := map[string]string{}
+		file := d["file_id"]
+		if !imageFile.MatchString(file) {
+			file = d["file"]
+		}
+		id := ""
+		if imageFile.MatchString(file) {
+			data["file"] = file
+			id = file
+		}
+		if endpoint := cdn(d["url"]); endpoint != "" {
+			data["url"] = endpoint
+			if id == "" {
+				u, _ := url.Parse(endpoint)
+				q := u.Query()
+				q.Del("rkey")
+				u.RawQuery = q.Encode()
+				id = u.String()
+			}
+		}
+		if id != "" {
+			sum := sha256.Sum256([]byte(id))
+			return "qqimg:" + hex.EncodeToString(sum[:]), qq.Segment{Type: "image", Data: data}
+		}
+	}
+	return "", qq.Segment{}
+}
+
+func Download(ctx context.Context, client *http.Client, ref qq.Segment, resolve func(context.Context, string) (string, error)) ([]byte, error) {
+	endpoint := cdn(ref.Data["url"])
+	if endpoint == "" && imageFile.MatchString(ref.Data["file"]) && resolve != nil {
+		raw, err := resolve(ctx, ref.Data["file"])
+		if err != nil {
+			return nil, err
+		}
+		endpoint = cdn(raw)
+	}
+	if endpoint == "" {
+		return nil, errors.New("missing QQ image source")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	// Never forward a signed QQ URL to a redirect target.
+	c := *client
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	res, err := c.Do(req)
+	if err != nil {
+		return nil, errors.New("QQ image unavailable")
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK || res.ContentLength > MaxBytes || strings.HasPrefix(res.Header.Get("Content-Type"), "text/") {
+		return nil, errors.New("invalid QQ image")
+	}
+	body, err := io.ReadAll(io.LimitReader(res.Body, MaxBytes+1))
+	if err != nil || len(body) == 0 || len(body) > MaxBytes {
+		return nil, errors.New("invalid QQ image size")
+	}
+	return body, nil
+}

@@ -19,12 +19,16 @@ import (
 	"lunarvow/internal/config"
 	"lunarvow/internal/diagnostics"
 	"lunarvow/internal/fault"
+	"lunarvow/internal/memory/retriever"
 	"lunarvow/internal/model"
-	"lunarvow/internal/onebot"
+	"lunarvow/internal/napcat"
+	"lunarvow/internal/pluginhost"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/qqruntime"
 	"lunarvow/internal/store"
+	"lunarvow/internal/task"
 	"lunarvow/internal/transport"
+	"lunarvow/internal/worker/search"
 )
 
 func main() {
@@ -106,7 +110,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		}
 		client := diagnostics.NewClient()
 		defer client.CloseIdleConnections()
-		qqClient := onebot.New(cfg.QQ.WebSocketURL, secrets.QQToken, cfg.QQ.AccountID, time.Duration(cfg.QQ.RequestTimeoutSeconds)*time.Second, client)
+		qqClient := napcat.New(cfg.QQ.WebSocketURL, secrets.QQToken, cfg.QQ.AccountID, time.Duration(cfg.QQ.RequestTimeoutSeconds)*time.Second, client)
 		if err := qqruntime.Inspect(ctx, qqClient, qq.NewPolicy(cfg.QQ.AccountID, cfg.QQ.DisabledGroups), os.Stdout); err != nil {
 			return fault.New(fault.HTTP, "QQ inspection failed; check account, WebSocket settings and output destination")
 		}
@@ -127,7 +131,11 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	}
 	sort.Strings(names)
 	modelStore := store.Models{Pool: pool}
-	gateway := model.New(modelStore, model.Eino{Providers: providers, Client: client}, defaults, available)
+	gateway := model.New(modelStore, model.TRPC{Providers: providers, Client: client}, defaults, available)
+	plugins, err := pluginhost.New(store.Plugins{Pool: pool}, gateway)
+	if err != nil {
+		return fault.New(fault.Config, "built-in plugin registration failed: "+err.Error())
+	}
 	modelStatus := func(ctx context.Context) app.Check {
 		active, err := gateway.Active(ctx)
 		if err != nil {
@@ -149,7 +157,13 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		QQ:       diagnostics.QQ(client, cfg.QQ.StatusURL, secrets.QQToken),
 		Model:    modelStatus,
 	}
-	options := transport.Options{Models: &transport.ModelAdmin{Store: modelStore, Gateway: gateway, Providers: names}, Tasks: &store.Tasks{Pool: pool}, Library: &store.Library{Pool: pool, Account: cfg.QQ.AccountID}}
+	options := transport.Options{
+		Models:    &transport.ModelAdmin{Store: modelStore, Gateway: gateway, Providers: names},
+		Tasks:     &store.Tasks{Pool: pool},
+		Library:   &store.Library{Pool: pool, Account: cfg.QQ.AccountID},
+		Relations: &store.Relations{Pool: pool, Account: cfg.QQ.AccountID, QQAdminID: cfg.QQ.AdminID},
+		Plugins:   plugins,
+	}
 	srv := &http.Server{
 		ReadHeaderTimeout: 3 * time.Second,
 		WriteTimeout:      20 * time.Second,
@@ -162,15 +176,37 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	if err != nil {
 		return fault.New(fault.HTTP, "cannot bind http.listen; check address and port availability")
 	}
-	if cfg.QQ.WebSocketURL != "" {
-		qqClient := onebot.New(cfg.QQ.WebSocketURL, secrets.QQToken, cfg.QQ.AccountID, time.Duration(cfg.QQ.RequestTimeoutSeconds)*time.Second, client)
+	if cfg.QQ.ReverseWS || cfg.QQ.WebSocketURL != "" {
+		policy := qq.NewPolicy(cfg.QQ.AccountID, cfg.QQ.DisabledGroups)
+		policy.Redline = cfg.Redline
+		policy.TrialGroup, policy.ProactiveDM, policy.SendMedia = cfg.QQ.TrialGroup, cfg.QQ.ProactiveDM, cfg.QQ.SendMedia
+		qqClient := napcat.New(cfg.QQ.WebSocketURL, secrets.QQToken, cfg.QQ.AccountID, time.Duration(cfg.QQ.RequestTimeoutSeconds)*time.Second, client)
+		if cfg.QQ.ReverseWS {
+			qqClient = napcat.NewReverse(secrets.QQToken, cfg.QQ.AccountID, time.Duration(cfg.QQ.RequestTimeoutSeconds)*time.Second)
+			options.OneBot = qqClient
+		}
 		status.QQ = qqClient.Probe
 		options.QQSummary = func(ctx context.Context) (qq.Summary, error) { return store.QQSummary(ctx, pool, cfg.QQ.AccountID) }
 		qqCtx, stopQQ := context.WithCancel(ctx)
+		var lookup task.Lookup
+		if key := os.Getenv("LUNARVOW_SEARCH_API_KEY"); key != "" {
+			lookup = search.Brave{Client: client, Key: key}
+		}
+		mem := store.MemoryServices{Raptor: cfg.Memory.StructuredIndex.Raptor, Graph: cfg.Memory.StructuredIndex.Graph,
+			Transform: gateway.TransformMemory, CheckModel: gateway.CheckMemoryModel}
+		if cfg.Memory.Embedding.URL != "" {
+			mem.Encoder = retriever.Remote{Endpoint: cfg.Memory.Embedding, Client: client, Key: os.Getenv("LUNARVOW_MEMORY_EMBEDDING_API_KEY")}
+		}
+		if cfg.Memory.Reranker.URL != "" {
+			mem.Reranker = retriever.Remote{Endpoint: cfg.Memory.Reranker, Client: client, Key: os.Getenv("LUNARVOW_MEMORY_RERANKER_API_KEY")}
+		}
 		qqDone := make(chan struct{})
 		go func() {
 			defer close(qqDone)
-			qqruntime.Runtime{Client: qqClient, Pool: pool, Policy: qq.NewPolicy(cfg.QQ.AccountID, cfg.QQ.DisabledGroups), Log: log, Chat: gateway, AdminID: cfg.QQ.AdminID}.Run(qqCtx)
+			qqruntime.Runtime{
+				Client: qqClient, Pool: pool, Policy: policy, Log: log, Chat: gateway, Lookup: lookup, Memory: mem,
+				AdminID: cfg.QQ.AdminID,
+			}.Run(qqCtx)
 		}()
 		defer func() { stopQQ(); <-qqDone }()
 	}
@@ -221,7 +257,18 @@ func modelSettings(cfg config.Config, secrets config.ServiceSecrets) (map[string
 		}
 		providers[id] = p
 	}
-	return providers, model.Uniform(target), nil
+	bindings := model.Uniform(target)
+	if cfg.QQ.VisionModel != "" {
+		source := cfg.QQ.VisionProvider
+		if source == "" {
+			source = "default"
+		}
+		if _, ok := providers[source]; !ok {
+			return nil, nil, fault.New(fault.Config, "vision provider is not configured")
+		}
+		bindings["vision"] = model.Target{Provider: source, Model: cfg.QQ.VisionModel}
+	}
+	return providers, bindings, nil
 }
 
 func usage() error {

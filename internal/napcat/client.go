@@ -1,9 +1,10 @@
-// Package onebot implements the OneBot 11 combined forward WebSocket transport.
-package onebot
+// Package napcat implements OneBot 11 universal WebSocket sessions in either direction.
+package napcat
 
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -45,15 +46,19 @@ func (r Response) Outcome() (state, code, messageID string) {
 type Handler func(context.Context, json.RawMessage) error
 type LinkObserver func(context.Context, bool) error
 type session struct {
-	conn    *websocket.Conn
-	ctx     context.Context
-	pending map[string]chan Response
-	ready   bool
+	conn         *websocket.Conn
+	ctx          context.Context
+	pending      map[string]chan Response
+	ready        bool
+	friends      map[string]bool
+	friendsUntil time.Time
 }
 type Client struct {
 	URL, Token, Account string
 	Timeout             time.Duration
 	HTTP                *http.Client
+	FriendDiscovery     bool
+	reverse             chan *websocket.Conn
 	mu                  sync.Mutex
 	current             *session
 	state               app.Check
@@ -61,6 +66,37 @@ type Client struct {
 
 func New(url, token, account string, timeout time.Duration, httpClient *http.Client) *Client {
 	return &Client{URL: url, Token: token, Account: account, Timeout: timeout, HTTP: httpClient, state: app.Check{State: "connecting"}}
+}
+
+func NewReverse(token, account string, timeout time.Duration) *Client {
+	c := New("", token, account, timeout, nil)
+	c.reverse = make(chan *websocket.Conn)
+	return c
+}
+
+// ServeHTTP hands one authenticated universal connection to Run. A reconnect
+// cannot displace a live session or consume receipts belonging to its predecessor.
+func (c *Client) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if c.reverse == nil || c.Token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+c.Token)) != 1 {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	role := r.Header.Get("X-Client-Role")
+	if r.Header.Get("X-Self-ID") != c.Account || (role != "" && !strings.EqualFold(role, "Universal")) {
+		http.Error(w, "wrong OneBot account or role", http.StatusForbidden)
+		return
+	}
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	select {
+	case c.reverse <- conn:
+	case <-r.Context().Done():
+		conn.CloseNow()
+	case <-time.After(c.Timeout):
+		conn.CloseNow()
+	}
 }
 func (c *Client) Probe(context.Context) app.Check { c.mu.Lock(); defer c.mu.Unlock(); return c.state }
 func (c *Client) Ready() bool {
@@ -74,6 +110,18 @@ func (c *Client) setState(state, code string) {
 	c.state = app.Check{State: state, Code: code}
 }
 func (c *Client) Run(ctx context.Context, handle Handler, observe LinkObserver) {
+	defer c.setState("stopped", "")
+	if c.reverse != nil {
+		for {
+			c.setState("connecting", "awaiting_reverse_websocket")
+			select {
+			case <-ctx.Done():
+				return
+			case conn := <-c.reverse:
+				c.serveSession(ctx, conn, handle, observe)
+			}
+		}
+	}
 	backoff := time.Second
 	for ctx.Err() == nil {
 		connected := c.connect(ctx, handle, observe)
@@ -102,7 +150,6 @@ func (c *Client) Run(ctx context.Context, handle Handler, observe LinkObserver) 
 			}
 		}
 	}
-	c.setState("stopped", "")
 }
 func (c *Client) connect(ctx context.Context, handle Handler, observe LinkObserver) (wasReady bool) {
 	dialCtx, cancel := context.WithTimeout(ctx, c.Timeout)
@@ -115,9 +162,16 @@ func (c *Client) connect(ctx context.Context, handle Handler, observe LinkObserv
 		c.setState("unavailable", "websocket_connect_failed")
 		return false
 	}
+	return c.serveSession(ctx, conn, handle, observe)
+}
+
+func (c *Client) serveSession(ctx context.Context, conn *websocket.Conn, handle Handler, observe LinkObserver) (wasReady bool) {
 	sessionCtx, stop := context.WithCancel(ctx)
 	s := &session{conn: conn, ctx: sessionCtx, pending: map[string]chan Response{}}
 	conn.SetReadLimit(128 << 10)
+	if c.FriendDiscovery {
+		conn.SetReadLimit(1 << 20)
+	}
 	c.mu.Lock()
 	c.current = s
 	c.mu.Unlock()
@@ -239,7 +293,7 @@ func (c *Client) connect(ctx context.Context, handle Handler, observe LinkObserv
 
 // ReadInfo exposes capability queries without providing a send bypass.
 func (c *Client) ReadInfo(ctx context.Context, action string) (Response, error) {
-	if action != "get_version_info" && action != "can_send_image" {
+	if action != "get_version_info" && action != "can_send_image" && action != "get_friend_list" {
 		return Response{}, fmt.Errorf("unsupported inspection")
 	}
 	c.mu.Lock()
@@ -251,6 +305,95 @@ func (c *Client) ReadInfo(ctx context.Context, action string) (Response, error) 
 	}
 	r, _, err := c.call(ctx, s, action, map[string]any{}, "", true)
 	return r, err
+}
+
+// ImageURL resolves a received OneBot image identifier on the authenticated QQ session.
+func (c *Client) ImageURL(ctx context.Context, file string) (string, error) {
+	r, _, err := c.Send(ctx, "get_image", map[string]any{"file": file}, "")
+	if err != nil || !r.OK() {
+		return "", fmt.Errorf("onebot image unavailable")
+	}
+	var info struct{ URL string }
+	if json.Unmarshal(r.Data, &info) != nil || info.URL == "" {
+		return "", fmt.Errorf("no QQ image URL")
+	}
+	return info.URL, nil
+}
+
+func (c *Client) FriendIDs(ctx context.Context) ([]string, error) {
+	result, err := c.ReadInfo(ctx, "get_friend_list")
+	if err != nil || !result.OK() {
+		return nil, fmt.Errorf("onebot friend list unavailable")
+	}
+	var entries []struct {
+		ID qq.ID `json:"user_id"`
+	}
+	if json.Unmarshal(result.Data, &entries) != nil || entries == nil {
+		return nil, fmt.Errorf("invalid onebot friend list")
+	}
+	ids := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.ID.Positive() && string(entry.ID) != c.Account {
+			ids = append(ids, string(entry.ID))
+		}
+	}
+	return ids, nil
+}
+
+// GroupRoster uses a per-connection friend cache. A failed or stale lookup
+// grants no personal credit. Full group membership is needed only for seeding.
+func (c *Client) GroupRoster(ctx context.Context, group, actor string, seed bool) qq.GroupRoster {
+	c.mu.Lock()
+	s := c.current
+	if s == nil || !s.ready {
+		c.mu.Unlock()
+		return qq.GroupRoster{}
+	}
+	friends, until := s.friends, s.friendsUntil
+	c.mu.Unlock()
+	if time.Now().After(until) {
+		ids, err := c.FriendIDs(ctx)
+		friends = nil
+		until = time.Now().Add(30 * time.Second)
+		if err == nil {
+			friends = make(map[string]bool, len(ids))
+			for _, id := range ids {
+				friends[id] = true
+			}
+			until = time.Now().Add(5 * time.Minute)
+		}
+		c.mu.Lock()
+		if c.current != s {
+			c.mu.Unlock()
+			return qq.GroupRoster{}
+		}
+		s.friends, s.friendsUntil = friends, until
+		c.mu.Unlock()
+	}
+	roster := qq.GroupRoster{SenderIsFriend: friends[actor]}
+	if !seed || friends == nil {
+		return roster
+	}
+	result, _, err := c.call(ctx, s, "get_group_member_list", map[string]any{"group_id": json.Number(group)}, "", true)
+	var members []struct {
+		ID qq.ID `json:"user_id"`
+	}
+	if err != nil || !result.OK() || json.Unmarshal(result.Data, &members) != nil {
+		return roster
+	}
+	seen := make(map[string]bool, len(members))
+	for _, m := range members {
+		id := string(m.ID)
+		if !m.ID.Positive() || id == c.Account || seen[id] {
+			continue
+		}
+		seen[id] = true
+		roster.MemberCount++
+		if friends[id] {
+			roster.FriendMembers = append(roster.FriendMembers, id)
+		}
+	}
+	return roster
 }
 
 func (c *Client) online(ctx context.Context, s *session) bool {

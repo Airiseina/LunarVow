@@ -7,36 +7,63 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"lunarvow/internal/diagnostics"
 	"lunarvow/internal/model"
-	"lunarvow/internal/onebot"
+	"lunarvow/internal/napcat"
 	"lunarvow/internal/qq"
+	"lunarvow/internal/redline"
+	"lunarvow/internal/router"
+	"lunarvow/internal/scheduler"
 	"lunarvow/internal/store"
 	"lunarvow/internal/task"
+	"lunarvow/internal/worker/chat"
+	"lunarvow/internal/worker/search"
+	"lunarvow/internal/worker/sticker"
 )
 
 type Runtime struct {
-	Client  *onebot.Client
-	Pool    *pgxpool.Pool
-	Policy  qq.Policy
-	Log     *slog.Logger
-	Chat    *model.Gateway
-	Lookup  task.Lookup
-	AdminID string
+	Client     *napcat.Client
+	Pool       *pgxpool.Pool
+	Policy     qq.Policy
+	Log        *slog.Logger
+	Chat       *model.Gateway
+	Lookup     task.Lookup
+	AdminID    string
+	Memory     store.MemoryServices
+	searchFlow *search.Flow
 }
 
 func (r Runtime) Run(ctx context.Context) {
+	r.Policy.AdminID = r.AdminID
+	if r.Lookup != nil && r.Chat != nil {
+		var err error
+		r.searchFlow, err = search.NewFlow(ctx, r.Lookup)
+		if err != nil {
+			r.Log.Error("cannot compile search workflow", "code", "search_graph_invalid")
+			return
+		}
+	}
 	// A failed DB or a pending migration must not block the HTTP status page.
 	var ledger *store.QQStore
 	for ctx.Err() == nil {
 		attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
 		if store.Readiness(r.Pool)(attempt).State == "ready" {
 			ledger, _ = store.OpenQQ(attempt, r.Pool, r.Policy.Account)
+			if ledger != nil {
+				ledger.AdminID = r.AdminID
+				ledger.Memory = r.Memory
+				ledger.Memory.ClassifyConversations = r.Chat != nil
+				if err := ledger.ConfigurePrivateChat(attempt, r.Policy); err != nil {
+					ledger = nil
+				}
+			}
 		}
 		cancel()
 		if ledger != nil {
@@ -63,14 +90,28 @@ func (r Runtime) Run(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	r.Client.FriendDiscovery = true
+	ingress, err := router.NewIngress(ctx, ledger, r.Client, r.Policy, r.Chat != nil, r.Lookup != nil)
+	if err != nil {
+		r.Log.Error("cannot compile QQ ingress", "code", "ingress_graph_invalid")
+		return
+	}
 	senderDone := make(chan struct{})
 	go func() { defer close(senderDone); r.sendLoop(ctx, ledger) }()
-	var chatDone []chan struct{}
+	nightDone := make(chan struct{})
+	go func() { defer close(nightDone); scheduler.RunMemory(ctx, ledger, r.Log) }()
+	chatDone := []chan struct{}{nightDone}
 	if r.Chat != nil {
-		for range 2 {
+		participation := scheduler.Participation{Ledger: ledger, Policy: r.Policy, Client: r.Client, Log: r.Log}
+		if r.Policy.ProactiveDM {
 			done := make(chan struct{})
 			chatDone = append(chatDone, done)
-			go func() { defer close(done); r.chatLoop(ctx, ledger) }()
+			go func() { defer close(done); participation.Friends(ctx) }()
+		}
+		for i := range 2 {
+			done := make(chan struct{})
+			chatDone = append(chatDone, done)
+			go func() { defer close(done); r.chatLoop(ctx, ledger, i == 1) }()
 		}
 		// Drain persisted route decisions back to normal chat if lookup was disabled.
 		if r.Lookup != nil {
@@ -83,11 +124,33 @@ func (r Runtime) Run(ctx context.Context) {
 		done := make(chan struct{})
 		chatDone = append(chatDone, done)
 		go func() { defer close(done); r.routeLoop(ctx, ledger) }()
+		participationDone := make(chan struct{})
+		chatDone = append(chatDone, participationDone)
+		go func() { defer close(participationDone); participation.Groups(ctx) }()
+		mediaDone := make(chan struct{})
+		chatDone = append(chatDone, mediaDone)
+		go func() {
+			defer close(mediaDone)
+			client := diagnostics.NewClient()
+			defer client.CloseIdleConnections()
+			for pause(ctx, 2*time.Second) {
+				call, stop := context.WithTimeout(ctx, 10*time.Second)
+				_, err := ledger.CaptureSticker(call, func(ctx context.Context, ref qq.Segment) ([]byte, error) {
+					return sticker.Download(ctx, client, ref, r.Client.ImageURL)
+				})
+				stop()
+				if err != nil && ctx.Err() == nil {
+					r.Log.Warn("sticker capture deferred", "code", "image_unavailable")
+				}
+			}
+		}()
+		extractDone := make(chan struct{})
+		chatDone = append(chatDone, extractDone)
+		go func() { defer close(extractDone); r.extractLoop(ctx, ledger) }()
 		maintenanceDone := make(chan struct{})
 		chatDone = append(chatDone, maintenanceDone)
 		go func() {
 			defer close(maintenanceDone)
-			worker := "memory:" + rand.Text()
 			for pause(ctx, 10*time.Second) {
 				db, cancel := context.WithTimeout(ctx, 2*time.Second)
 				err := ledger.MaintainMemory(db)
@@ -95,28 +158,15 @@ func (r Runtime) Run(ctx context.Context) {
 				if err != nil && ctx.Err() == nil {
 					r.Log.Warn("memory maintenance failed", "code", "database_unavailable")
 				}
-				db, cancel = context.WithTimeout(ctx, 2*time.Second)
-				x, err := ledger.ClaimExtraction(db, worker)
-				cancel()
-				if err != nil || x == nil {
-					continue
-				}
-				call, stop := context.WithTimeout(ctx, 10*time.Second)
-				allowed := false
-				if x.Value != "" && ledger.MemoryCurrent(call, x.Epoch) {
-					allowed, _ = r.Chat.AllowMemory(call, x.Event, x.Value)
-				}
-				stop()
-				db, cancel = context.WithTimeout(ctx, 2*time.Second)
-				_ = ledger.CompleteExtraction(db, x, allowed)
-				cancel()
+				r.labelSticker(ctx, ledger)
+
 			}
 		}()
 	}
 	r.Client.Run(ctx, func(ctx context.Context, raw json.RawMessage) error {
 		attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
-		var response onebot.Response
+		var response napcat.Response
 		if json.Unmarshal(raw, &response) == nil && strings.HasPrefix(response.Echo, "action:") {
 			id := strings.TrimPrefix(response.Echo, "action:")
 			if !validUUID(id) {
@@ -125,16 +175,7 @@ func (r Runtime) Run(ctx context.Context) {
 			state, code, receipt := response.Outcome()
 			return ledger.Finish(attempt, id, 0, state, code, receipt)
 		}
-		m, reason := r.Policy.Normalize(raw)
-		if reason != "" {
-			return ledger.Filter(attempt, reason)
-		}
-		var err error
-		if r.Chat != nil {
-			_, err = ledger.AcceptChat(attempt, m, r.Policy, store.ChatIngress{LookupEnabled: r.Lookup != nil, AdminID: r.AdminID})
-		} else {
-			_, err = ledger.Accept(attempt, m, r.Policy)
-		}
+		_, err := ingress.Invoke(attempt, raw)
 		if err != nil {
 			var dbErr *pgconn.PgError
 			sqlstate := ""
@@ -148,6 +189,58 @@ func (r Runtime) Run(ctx context.Context) {
 	<-senderDone
 	for _, done := range chatDone {
 		<-done
+	}
+}
+
+func (r Runtime) extractLoop(ctx context.Context, ledger *store.QQStore) {
+	worker := "memory:" + rand.Text()
+	for ctx.Err() == nil {
+		db, cancel := context.WithTimeout(ctx, 2*time.Second)
+		x, err := ledger.ClaimExtraction(db, worker)
+		cancel()
+		if err != nil || x == nil {
+			if !pause(ctx, 2*time.Second) {
+				return
+			}
+			continue
+		}
+		active := func(ctx context.Context) bool { return ledger.ExtractionActive(ctx, x) }
+		call, stop := context.WithTimeout(ctx, 10*time.Second)
+		var keep bool
+		x.Note, keep, err = r.Chat.ExtractNote(call, x.Event, x.Text, active)
+		stop()
+		if err != nil {
+			r.Log.Warn("memory extraction failed", "code", model.Code(err))
+		}
+		db, cancel = context.WithTimeout(ctx, 2*time.Second)
+		if finishErr := ledger.CompleteExtraction(db, x, keep, err); finishErr != nil && ctx.Err() == nil {
+			r.Log.Warn("cannot finish memory extraction", "code", "database_unavailable")
+		}
+		cancel()
+	}
+}
+
+func (r Runtime) labelSticker(ctx context.Context, ledger *store.QQStore) {
+	db, cancel := context.WithTimeout(ctx, 2*time.Second)
+	binding, err := r.Chat.Active(db)
+	if err != nil || binding.Bindings["vision"].Model == "" {
+		cancel()
+		return
+	}
+	job, err := ledger.ClaimStickerVision(db)
+	cancel()
+	if err != nil || job == nil {
+		return
+	}
+	call, cancel := context.WithTimeout(ctx, 12*time.Second)
+	label, callErr := r.Chat.StickerTag(call, job.Data, func(ctx context.Context) bool {
+		return ledger.StickerVisionActive(ctx, job)
+	})
+	cancel()
+	db, cancel = context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err = ledger.CompleteStickerVision(db, job, label, callErr); err != nil && ctx.Err() == nil {
+		r.Log.Warn("sticker suggestion completion failed", "code", "database_unavailable")
 	}
 }
 
@@ -185,25 +278,23 @@ func (r Runtime) runTask(ctx context.Context, ledger *store.QQStore, run *store.
 			}
 		}
 	}()
-	answer := "这次没能完成联网查询。"
+	var evidence task.SearchEvidence
 	failed := true
 	if !run.Exhausted && r.Policy.CanSend(run.Destination.Kind, run.Destination.Group) {
-		call, stop := context.WithTimeout(step, 8*time.Second)
-		hits, err := r.Lookup.Search(call, run.Query)
+		call, stop := context.WithTimeout(step, 12*time.Second)
+		active := func(ctx context.Context) bool {
+			ok, err := ledger.ReplyAllowed(ctx, run.Destination.Kind, run.Destination.Actor, run.Destination.Group, r.AdminID, redline.Clear)
+			return err == nil && ok && ledger.TaskRunning(ctx, run)
+		}
+		result, err := r.searchFlow.Invoke(call, search.Request{Query: run.Query, Active: active})
 		stop()
 		if err == nil {
-			evidence := task.Format(hits)
-			if evidence != "" {
-				answer = "我找到这些公开资料：\n\n" + evidence
-				failed = false
-			} else {
-				answer = "没找到可以引用的资料。"
-			}
+			evidence, failed = result, false
 		}
 	}
 	if step.Err() == nil {
 		db, stop := context.WithTimeout(step, 2*time.Second)
-		_, err := ledger.FinishTask(db, run, answer, failed, r.Policy)
+		_, err := ledger.FinishTask(db, run, evidence, failed, r.Policy)
 		stop()
 		if err != nil {
 			r.Log.Warn("task checkpoint failed", "code", "database_unavailable")
@@ -228,10 +319,14 @@ func (r Runtime) routeLoop(ctx context.Context, ledger *store.QQStore) {
 			continue
 		}
 		d := task.Decision{Kind: "chat"}
-		if r.Lookup != nil && !run.Exhausted && r.Policy.CanSend(run.Message.Kind, run.Message.Group) &&
+		active := func(ctx context.Context) bool {
+			ok, err := ledger.ReplyAllowed(ctx, run.Message.Kind, run.Message.Actor, run.Message.Group, r.AdminID, redline.Clear)
+			return err == nil && ok
+		}
+		if r.Lookup != nil && !run.Exhausted && active(ctx) && r.Policy.CanSend(run.Message.Kind, run.Message.Group) &&
 			(run.Message.Kind != "group" || time.Since(run.Received) < 60*time.Second) {
 			call, stop := context.WithTimeout(ctx, 10*time.Second)
-			result, err := r.Chat.Route(call, run.Event, run.Message.Text)
+			result, err := r.Chat.Route(call, run.Event, run.Message.Text, active)
 			stop()
 			if err == nil {
 				d = result
@@ -248,11 +343,12 @@ func (r Runtime) routeLoop(ctx context.Context, ledger *store.QQStore) {
 	}
 }
 
-func (r Runtime) chatLoop(ctx context.Context, ledger *store.QQStore) {
+func (r Runtime) chatLoop(ctx context.Context, ledger *store.QQStore, allowProactive bool) {
 	worker := "chat:" + rand.Text()
+	generator := chat.Worker{Gateway: r.Chat, Policy: r.Policy, Friends: r.Client.FriendIDs, Log: r.Log}
 	for ctx.Err() == nil {
 		db, cancel := context.WithTimeout(ctx, 3*time.Second)
-		turn, err := ledger.ClaimTurn(db, worker)
+		turn, err := ledger.ClaimTurn(db, worker, allowProactive)
 		cancel()
 		if err != nil {
 			r.Log.Warn("chat claim failed", "code", "database_unavailable")
@@ -267,64 +363,10 @@ func (r Runtime) chatLoop(ctx context.Context, ledger *store.QQStore) {
 			}
 			continue
 		}
-		r.runTurn(ctx, ledger, turn)
+		generator.Run(ctx, ledger, turn)
 	}
 }
-func (r Runtime) runTurn(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
-	run, stop := context.WithTimeout(ctx, 50*time.Second)
-	if t.Deadline != nil {
-		withDeadline, cancelDeadline := context.WithDeadline(run, *t.Deadline)
-		defer cancelDeadline()
-		run = withDeadline
-	}
-	defer stop()
-	db, cancel := context.WithTimeout(run, 2*time.Second)
-	input, err := ledger.PrepareContext(db, t)
-	cancel()
-	active := func(ctx context.Context) bool {
-		db, cancel := context.WithTimeout(ctx, time.Second)
-		defer cancel()
-		return ledger.TurnRunning(db, t) && (t.MemoryEpoch == 0 || ledger.MemoryCurrent(db, t.MemoryEpoch))
-	}
-	watchDone := make(chan struct{})
-	go func() {
-		defer close(watchDone)
-		for pause(run, 300*time.Millisecond) {
-			if !active(run) {
-				stop()
-				return
-			}
-		}
-	}()
-	text, code := "", ""
-	switch {
-	case !r.Policy.CanSend(t.Message.Kind, t.Message.Group):
-		code = "policy_revoked"
-	case err != nil:
-		code = "history_unavailable"
-	case len(input) == 0:
-		code = "empty_input"
-	default:
-		text, err = r.Chat.Chat(run, t.ID, input, active)
-		code = model.Code(err)
-	}
-	if code != "" && code != "cancelled" && code != "disabled" && run.Err() == nil {
-		text = "这次没能生成回复，可以稍后再试。"
-	}
-	if run.Err() != nil {
-		text = ""
-		if code == "" {
-			code = model.Code(run.Err())
-		}
-	}
-	stop()
-	<-watchDone
-	db, cancel = context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	defer cancel()
-	if err = ledger.FinishTurn(db, t, text, code, r.Policy); err != nil {
-		r.Log.Warn("chat completion failed", "code", "database_unavailable")
-	}
-}
+
 func (r Runtime) sendLoop(ctx context.Context, ledger *store.QQStore) {
 	worker := "qq:" + rand.Text()
 	for ctx.Err() == nil {
@@ -360,16 +402,39 @@ func (r Runtime) sendLoop(ctx context.Context, ledger *store.QQStore) {
 		decoder := json.NewDecoder(strings.NewReader(string(delivery.Payload)))
 		decoder.UseNumber()
 		state, code, receipt := "not_sent", "invalid_payload", ""
+		friend := true
+		if delivery.Proactive == "dm" && delivery.ExpiresAt != nil && time.Now().Before(*delivery.ExpiresAt) {
+			read, cancel := context.WithTimeout(ctx, 3*time.Second)
+			ids, err := r.Client.FriendIDs(read)
+			cancel()
+			friend = err == nil && slices.Contains(ids, delivery.Owner)
+		}
 		activeCtx, stop := context.WithTimeout(ctx, time.Second)
 		active, activeErr := ledger.TaskDeliveryActive(activeCtx, delivery)
+		if active && activeErr == nil {
+			active, activeErr = ledger.ReplyAllowed(activeCtx, delivery.Kind, delivery.Owner, delivery.Group, r.AdminID, r.Policy.CheckText(delivery.Text))
+		}
+		if active && activeErr == nil {
+			active, activeErr = ledger.DeliveryParticipationActive(activeCtx, delivery, r.Policy)
+		}
 		stop()
 		if delivery.ExpiresAt == nil || !time.Now().Before(*delivery.ExpiresAt) {
 			code = "delivery_expired"
+		} else if !friend {
+			code = "friendship_unverified"
 		} else if activeErr != nil {
 			code = "task_permission_unavailable"
 		} else if !active {
 			code = "task_revision_revoked"
 		} else if decoder.Decode(&params) == nil {
+			if segments, ok := params["message"].([]any); ok && delivery.MediaID != 0 {
+				media, cancel := context.WithTimeout(ctx, time.Second)
+				segment, err := ledger.StickerSegment(media, delivery, r.Policy)
+				cancel()
+				if err == nil && len(segment) != 0 {
+					params["message"] = append(segments, segment)
+				}
+			}
 			send, cancel := context.WithDeadline(ctx, *delivery.ExpiresAt)
 			response, attempted, err := r.Client.Send(send, delivery.Operation, params, "action:"+delivery.ActionID)
 			cancel()

@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"lunarvow/internal/qq"
+	"lunarvow/internal/redline"
 	"lunarvow/internal/task"
 )
 
@@ -18,13 +19,23 @@ type RouteRun struct {
 	Message                  qq.Message
 }
 
+// An earlier unresolved route may become either a lookup or a normal chat.
+// Workers must observe that decision before advancing the same conversation.
+const unresolvedLookup = `(EXISTS(SELECT 1 FROM jobs j WHERE j.owner_id=prior.id AND j.kind='chat_lookup_route'
+    AND j.status IN ('queued','running')) OR EXISTS(SELECT 1 FROM tickets k WHERE k.origin_event_id=prior.id
+    AND k.workflow='chat.lookup.v1' AND k.state IN ('queued','running') AND k.deadline_at>now()) OR (prior.chat_pending AND EXISTS(SELECT FROM event_assignments a WHERE a.event_id=prior.id AND a.ticket_id IS NOT NULL)))`
+
 func (s *QQStore) ClaimRoute(ctx context.Context, owner string) (*RouteRun, error) {
 	r := &RouteRun{Owner: owner}
 	err := s.Pool.QueryRow(ctx, `WITH candidate AS (
       SELECT j.id FROM jobs j JOIN events e ON e.id=j.owner_id JOIN sources s ON s.id=e.source_id
+      JOIN threads t ON t.id=e.thread_id
       WHERE j.kind='chat_lookup_route' AND e.source_id=$1 AND s.enabled AND
        (j.status='queued' OR j.status='running' AND j.lease_until<=now())
-      ORDER BY j.created_at,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+      AND NOT EXISTS(SELECT 1 FROM turns tr WHERE tr.thread_id=t.id AND tr.status IN ('queued','running'))
+      AND NOT EXISTS(SELECT 1 FROM events prior WHERE prior.thread_id=t.id AND prior.seq<e.seq
+        AND ((prior.chat_pending AND NOT prior.qq_observed) OR `+unresolvedLookup+`))
+      ORDER BY j.created_at,j.id LIMIT 1 FOR UPDATE OF j,t SKIP LOCKED
     ), claimed AS (
       UPDATE jobs j SET status='running',lease_owner=$2,lease_until=now()+interval '25 seconds',
         fence=fence+1,attempt=LEAST(attempt+1,max_attempts)
@@ -58,7 +69,11 @@ func (s *QQStore) FinishRoute(ctx context.Context, r *RouteRun, d task.Decision,
 	if err = tx.QueryRow(ctx, `SELECT enabled FROM sources WHERE id=$1 FOR SHARE`, s.SourceID).Scan(&enabled); err != nil {
 		return err
 	}
-	if !enabled || !p.CanSend(r.Message.Kind, r.Message.Group) || (r.Message.Kind == "group" && time.Since(r.Received) >= 60*time.Second) {
+	allowed, err := s.replyAllowed(ctx, tx, r.Message.Kind, r.Message.Actor, r.Message.Group, p.AdminID, redline.Clear)
+	if err != nil {
+		return err
+	}
+	if !enabled || !allowed || !p.CanSend(r.Message.Kind, r.Message.Group) || (r.Message.Kind == "group" && time.Since(r.Received) >= 60*time.Second) {
 		if err = assign(ctx, tx, r.Event, r.Message.Actor, "clarification", 0); err != nil {
 			return err
 		}

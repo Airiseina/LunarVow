@@ -1,4 +1,4 @@
-package onebot
+package napcat
 
 import (
 	"context"
@@ -42,6 +42,8 @@ func TestWebSocketMatchesConcurrentReceiptsAndDoesNotRetryUncertainSend(t *testi
 				data = map[string]any{"user_id": 10001}
 			case "get_status":
 				data = map[string]any{"online": true}
+			case "get_friend_list":
+				data = []map[string]any{{"user_id": int64(9007199254740993), "nickname": "test"}, {"user_id": "20001"}, {"user_id": 10001}}
 			default:
 				sends.Add(1)
 				if req.Echo == "never-reply" {
@@ -76,6 +78,10 @@ func TestWebSocketMatchesConcurrentReceiptsAndDoesNotRetryUncertainSend(t *testi
 	}
 	if !c.Ready() {
 		t.Fatal("did not connect")
+	}
+	friends, err := c.FriendIDs(ctx)
+	if err != nil || len(friends) != 2 || friends[0] != "9007199254740993" || friends[1] != "20001" {
+		t.Fatalf("verified friend IDs: %v, %v", friends, err)
 	}
 	results := make(chan Response, 2)
 	for _, echo := range []string{"one", "two"} {

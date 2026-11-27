@@ -1,0 +1,77 @@
+// Package router owns the QQ event path. Scheduled work enters through its own workers.
+package router
+
+import (
+	"context"
+	"encoding/json"
+	"reflect"
+	"time"
+
+	"trpc.group/trpc-go/trpc-agent-go/graph"
+
+	"lunarvow/internal/napcat"
+	"lunarvow/internal/qq"
+	"lunarvow/internal/store"
+	"lunarvow/internal/workflow"
+)
+
+type envelope struct {
+	Message qq.Message `json:"-"`
+	Filter  string
+}
+
+type Ingress struct{ executor *graph.Executor }
+
+func (i *Ingress) Invoke(ctx context.Context, raw json.RawMessage) (bool, error) {
+	return workflow.Invoke[json.RawMessage, bool](ctx, i.executor, raw)
+}
+
+// NewIngress compiles the local routing graph once for a connected account.
+// The store chooses direct, queued or silent under the same lock as the score.
+func NewIngress(ctx context.Context, ledger *store.QQStore, client *napcat.Client, policy qq.Policy, chat, lookup bool) (*Ingress, error) {
+	normalize := func(ctx context.Context, _ graph.State) (any, error) {
+		m, reason := policy.Normalize(workflow.Current[json.RawMessage, bool](ctx).Input)
+		return graph.State{"envelope": envelope{Message: m, Filter: reason}}, nil
+	}
+	branch := graph.ConditionalFunc(func(_ context.Context, state graph.State) (string, error) {
+		if state["envelope"].(envelope).Filter != "" {
+			return "filtered", nil
+		}
+		return "conversation", nil
+	})
+	filtered := func(ctx context.Context, state graph.State) (any, error) {
+		err := ledger.Filter(ctx, state["envelope"].(envelope).Filter)
+		return workflow.Current[json.RawMessage, bool](ctx).Finish(false, err)
+	}
+	conversation := func(ctx context.Context, state graph.State) (any, error) {
+		call := workflow.Current[json.RawMessage, bool](ctx)
+		m := state["envelope"].(envelope).Message
+		if !chat {
+			return call.Finish(ledger.Accept(ctx, m, policy))
+		}
+		in := store.ChatIngress{LookupEnabled: lookup, AdminID: policy.AdminID}
+		if m.Kind == "group" && !m.Anonymous {
+			allowed, seed, err := ledger.GroupRosterRequest(ctx, m)
+			if err != nil {
+				return call.Finish(false, err)
+			}
+			if allowed {
+				read, stop := context.WithTimeout(ctx, time.Second)
+				in.Roster = client.GroupRoster(read, m.Group, m.Actor, seed)
+				stop()
+			}
+		}
+		return call.Finish(ledger.AcceptChat(ctx, m, policy, in))
+	}
+	schema := graph.NewStateSchema().AddField("envelope", graph.StateField{Type: reflect.TypeFor[envelope]()})
+	g := graph.NewStateGraph(schema)
+	g.AddNode("normalize", normalize).AddNode("filtered", filtered).AddNode("conversation", conversation)
+	g.SetEntryPoint("normalize")
+	g.AddConditionalEdges("normalize", branch, map[string]string{"filtered": "filtered", "conversation": "conversation"})
+	g.SetFinishPoint("filtered").SetFinishPoint("conversation")
+	executor, err := workflow.Compile(ctx, g)
+	if err != nil {
+		return nil, err
+	}
+	return &Ingress{executor: executor}, nil
+}

@@ -8,6 +8,7 @@ x-log: &log
 
 services:
   bot:
+    mem_limit: 512m
     image: ${LUNARVOW_BOT_IMAGE:-lunarvow/bot:a2-env}
     build: .
     pull_policy: missing
@@ -37,12 +38,16 @@ services:
     logging: *log
 
   postgres:
-    image: postgres:17.11-bookworm
+    mem_limit: 1200m
+    image: ${LUNARVOW_POSTGRES_IMAGE:-lunarvow/postgres:17-memory}
+    build:
+      context: ./deployment
+      dockerfile: postgres.Dockerfile
     environment:
       POSTGRES_DB: lunarvow
       POSTGRES_PASSWORD: "${LUNARVOW_POSTGRES_ADMIN_PASSWORD:?Set it in .env}"
       LUNARVOW_DB_PASSWORD: "${LUNARVOW_DB_PASSWORD:?Set it in .env}"
-    command: ["postgres", "-c", "shared_buffers=128MB", "-c", "work_mem=4MB", "-c", "max_connections=24"]
+    command: ["postgres", "-c", "shared_buffers=512MB", "-c", "work_mem=8MB", "-c", "max_connections=24", "-c", "shared_preload_libraries=pg_textsearch", "-c", "pg_textsearch.memory_limit=64MB"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lunarvow"]
       interval: 5s
@@ -51,12 +56,14 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./deployment/postgres-init.sql:/docker-entrypoint-initdb.d/01-lunarvow.sql:ro
+      - ./deployment/memory-extensions.sql:/docker-entrypoint-initdb.d/02-memory-extensions.sql:ro
     networks: [database]
     restart: unless-stopped
     stop_grace_period: 30s
     logging: *log
 
   napcat:
+    mem_limit: 1g
     image: mlikiowa/napcat-docker:v4.18.42
     environment:
       WEBUI_TOKEN: "${LUNARVOW_NAPCAT_WEBUI_TOKEN:?Set it in .env}"

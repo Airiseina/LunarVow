@@ -43,6 +43,10 @@ func TestA6GroupTopicsAndContext(t *testing.T) {
 	policy := qq.NewPolicy("19601", nil)
 	const group = "19602"
 	const actor = "19603"
+	scores := store.Relations{Pool: pool, Account: policy.Account}
+	if err := scores.SetScore(ctx, "friend", actor, 60, "fixture"); err != nil {
+		t.Fatal(err)
+	}
 	message := func(group, id, ref, body string) qq.Message {
 		t.Helper()
 		segments := []qq.Segment{
@@ -69,7 +73,7 @@ func TestA6GroupTopicsAndContext(t *testing.T) {
 	put := func(group, id, ref, text string) qq.Message {
 		t.Helper()
 		m := message(group, id, ref, text)
-		if ok, err := ledger.AcceptChat(ctx, m, policy, store.ChatIngress{}); !ok || err != nil {
+		if ok, err := ledger.AcceptChat(ctx, m, policy, store.ChatIngress{Roster: qq.GroupRoster{SenderIsFriend: true}}); !ok || err != nil {
 			t.Fatalf("accept %s: %v", id, err)
 		}
 		return m

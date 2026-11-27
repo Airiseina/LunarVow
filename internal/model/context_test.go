@@ -1,0 +1,97 @@
+package model
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+type roleLedger struct {
+	revision Revision
+	calls    []Call
+}
+
+func (l *roleLedger) Active(context.Context) (Revision, error) { return l.revision, nil }
+func (l *roleLedger) StartCall(_ context.Context, c Call) (int64, error) {
+	l.calls = append(l.calls, c)
+	return int64(len(l.calls)), nil
+}
+func (*roleLedger) FinishCall(context.Context, int64, string, *Usage) error { return nil }
+
+func TestNamedVisionAndNaturalExtraction(t *testing.T) {
+	const statement = "周末总会打开黑神话悟空，已经玩了207小时。"
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model    string
+			Messages []struct{ Content json.RawMessage }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		reply := "庆祝"
+		switch req.Model {
+		case "extract":
+			if r.Header.Get("Authorization") != "Bearer notes-key" || !strings.Contains(string(req.Messages[len(req.Messages)-1].Content), statement) {
+				t.Error("extractor lost speaker's original statement or selected the wrong provider")
+			}
+			reply = `{"keep":true,"key":"常玩游戏","value":"周末常玩黑神话悟空","visibility":"chat_shareable"}`
+		case "image":
+			if r.Header.Get("Authorization") != "Bearer vision-key" || !strings.Contains(string(req.Messages[0].Content), "image_url") {
+				t.Error("wrong vision credentials or image input")
+			}
+		default:
+			t.Error("unexpected model", req.Model)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"index": 0, "message": map[string]string{"role": "assistant", "content": reply}, "finish_reason": "stop"}}})
+	}))
+	defer server.Close()
+	legacy := Uniform(Target{"notes", "extract"})
+	defaults := Uniform(Target{"notes", "extract"})
+	defaults["vision"] = Target{"pictures", "image"}
+	l := &roleLedger{revision: Revision{ID: 8, Bindings: legacy}}
+	g := New(l, TRPC{Client: server.Client(), Providers: map[string]Provider{"notes": {server.URL, "notes-key"}, "pictures": {server.URL, "vision-key"}}}, defaults, map[string]bool{"notes": true, "pictures": true})
+	ctx := context.Background()
+	allowed := func(context.Context) bool { return true }
+	if !g.Validate(legacy) {
+		t.Fatal("existing four-role revision rejected")
+	}
+	n, keep, err := g.ExtractNote(ctx, "event", statement, allowed)
+	if err != nil || !keep || !n.Public || n.Body != "周末常玩黑神话悟空" {
+		t.Fatal("remote classifier", n, keep, err)
+	}
+	label, err := g.StickerTag(ctx, "data:image/png;base64,c3ludGhldGlj", allowed)
+	if err != nil || label != "庆祝" || len(l.calls) != 2 || l.calls[0].Purpose != "memory" || l.calls[1].Target.Provider != "pictures" {
+		t.Fatal("independent vision binding", label, l.calls, err)
+	}
+	if _, modified := legacy["vision"]; modified {
+		t.Fatal("fallback mutated a published revision")
+	}
+	_, keep, err = g.ExtractNote(ctx, "private", "只存本地："+statement, allowed)
+	if keep || err != nil || len(l.calls) != 2 {
+		t.Fatal("local-only content contacted a model")
+	}
+}
+
+func TestGroupSpeakerNamesReachProvider(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct{ Role, Name, Content string }
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Messages) != 3 || req.Messages[0].Name != "" || req.Messages[1].Name != "member_a" || req.Messages[2].Name != "member_b" || req.Messages[2].Content != "我也喜欢这个游戏" {
+			t.Errorf("speaker metadata: %+v", req.Messages)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":"听起来不错"},"finish_reason":"stop"}]}`))
+	}))
+	defer server.Close()
+	a := TRPC{Client: server.Client(), Providers: map[string]Provider{"test": {server.URL, "local"}}}
+	_, err := a.Generate(context.Background(), Target{"test", "chat"}, []Message{{Role: "system", Text: "群聊"}, {Role: "user", Text: "刚开始玩", Speaker: "member_a"}, {Role: "user", Text: "我也喜欢这个游戏", Speaker: "member_b"}}, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+}

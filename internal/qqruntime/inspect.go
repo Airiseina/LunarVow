@@ -10,13 +10,13 @@ import (
 	"sync"
 	"time"
 
-	"lunarvow/internal/onebot"
+	"lunarvow/internal/napcat"
 	"lunarvow/internal/qq"
 )
 
 // Inspect emits sanitized JSON lines for a dedicated test account for two minutes.
 // It neither downloads files nor sends messages.
-func Inspect(ctx context.Context, c *onebot.Client, p qq.Policy, out io.Writer) error {
+func Inspect(ctx context.Context, c *napcat.Client, p qq.Policy, out io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	var mu sync.Mutex
@@ -66,7 +66,7 @@ func Inspect(ctx context.Context, c *onebot.Client, p qq.Policy, out io.Writer) 
 	}()
 	c.Run(ctx, func(_ context.Context, raw json.RawMessage) error {
 		m, reason := p.Normalize(raw)
-		if reason != "" {
+		if reason != "" || m.Observed {
 			return nil
 		}
 		parts := make([]qq.Segment, 0, len(m.Segments))

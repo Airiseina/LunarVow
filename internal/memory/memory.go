@@ -10,37 +10,51 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
-type Intent struct {
-	Kind, Key, Value, Group string
-	External                bool
-}
+type Intent struct{ Kind, Key, Value string }
 
 func Normalize(s string) string { return strings.ToLower(strings.TrimSpace(norm.NFKC.String(s))) }
+
+func Greeting(s string) bool {
+	switch strings.Trim(Normalize(s), " !！。.,，~～") {
+	case "你好", "你好呀", "嗨", "哈喽", "在吗", "早", "早安", "早上好", "上午好", "下午好", "晚上好", "晚安", "晚安啦", "谢谢", "谢谢你", "收到", "哈哈", "哈哈哈", "hi", "hello", "hey":
+		return true
+	}
+	return false
+}
 func Parse(s string) (Intent, bool) {
 	s = strings.TrimSpace(s)
-	for _, p := range []struct {
-		Prefix, Kind string
-		External     bool
-	}{
-		{"允许模型记住", "put", true}, {"允许模型提炼", "extract", true}, {"记住", "put", false}, {"更正记忆", "correct", false}, {"忘记", "forget", false},
-		{"分享记忆", "share", false}, {"撤回分享", "unshare", false}, {"查看记忆", "read_fact", false}, {"临时资料", "file", false}, {"查看资料", "read", false}, {"保留资料", "keep", false}, {"删除资料", "delete", false},
+	if text, ok := strings.CutPrefix(strings.TrimRight(s, "。！"), "我的"); ok {
+		for _, v := range []struct{ suffix, kind string }{{"只在私聊提", "private"}, {"不要在群里提", "private"}, {"也可以在群里提", "resume"}} {
+			if key, ok := strings.CutSuffix(text, v.suffix); ok {
+				return Intent{Kind: v.kind, Key: Normalize(strings.Trim(key, " 「」“”"))}, true
+			}
+		}
+	}
+	for _, phrase := range []struct{ prefix, kind string }{{"别在群里提我的", "private"}, {"只在私聊提我的", "private"}, {"可以在群里提我的", "resume"}, {"别在群里提", "private"}, {"不要在群里提", "private"}, {"只在私聊提", "private"}, {"可以在群里提", "resume"}} {
+		if key, ok := strings.CutPrefix(s, phrase.prefix); ok {
+			return Intent{Kind: phrase.kind, Key: Normalize(strings.Trim(key, " 「」。“”！"))}, true
+		}
+	}
+	for _, p := range []struct{ prefix, kind string }{
+		{"记住", "put"}, {"更正记忆", "correct"}, {"忘记", "forget"}, {"查看记忆", "read_fact"},
+		{"临时资料", "file"}, {"查看资料", "read"}, {"保留资料", "keep"}, {"删除资料", "delete"},
 	} {
-		if !strings.HasPrefix(s, p.Prefix+"：") && !strings.HasPrefix(s, p.Prefix+":") {
+		tail, ok := strings.CutPrefix(s, p.prefix+"：")
+		if !ok {
+			tail, ok = strings.CutPrefix(s, p.prefix+":")
+		}
+		if !ok {
 			continue
 		}
-		tail := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(s, p.Prefix), "："), ":"))
-		key, value, _ := strings.Cut(tail, "=")
-		i := Intent{Kind: p.Kind, Key: Normalize(key), Value: strings.TrimSpace(value), External: p.External}
-		if p.Kind == "share" {
-			i.Group = i.Value
+		tail = strings.TrimSpace(tail)
+		key, value, named := strings.Cut(tail, "=")
+		if !named && p.kind == "put" {
+			return Intent{Kind: "extract", Value: tail}, true
 		}
-		if p.Kind == "file" {
-			i.Key = strings.TrimSpace(key)
+		if p.kind == "file" {
+			return Intent{Kind: p.kind, Key: strings.TrimSpace(key), Value: strings.TrimSpace(value)}, true
 		}
-		if p.Kind == "extract" {
-			i.Value = tail
-		}
-		return i, true
+		return Intent{Kind: p.kind, Key: Normalize(key), Value: strings.TrimSpace(value)}, true
 	}
 	return Intent{}, false
 }
@@ -163,7 +177,7 @@ func Bound(s string, n int) string {
 	return s[:n]
 }
 
-// Extract only first-person, explicit preferences. These candidates remain local-only.
+// Extract is the deterministic fallback for direct first-person preferences.
 func Extract(s string) (string, string, bool) {
 	s = strings.TrimSpace(s)
 	if strings.ContainsAny(s, "?？") || strings.Contains(s, "什么") {
@@ -177,8 +191,8 @@ func Extract(s string) (string, string, bool) {
 		return "", "", false
 	}
 	value := strings.Trim(strings.TrimSpace(strings.TrimPrefix(s, prefix)), "。！!?？")
-	if len([]rune(value)) < 2 || len([]rune(value)) > 24 ||
-		strings.ContainsAny(value, "：:，,。！？?\n\r@0123456789/") {
+	if len([]rune(value)) < 2 || len([]rune(value)) > 100 ||
+		strings.ContainsAny(value, "！？?\n\r@") {
 		return "", "", false
 	}
 	if prefix == "我不喜欢" {

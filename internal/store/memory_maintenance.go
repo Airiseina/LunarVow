@@ -29,11 +29,12 @@ func (s *QQStore) MaintainMemory(ctx context.Context) error {
 	rows, err := tx.Query(ctx, `SELECT e.id::text,e.thread_id::text,e.actor_id,t.kind,q.text_body,e.memory_order
      FROM events e JOIN qq_messages q ON q.event_id=e.id JOIN threads t ON t.id=e.thread_id
      WHERE e.source_id=$1 AND t.kind IN ('dm','group') AND NOT q.anonymous
+       AND `+eligibleMemoryEvent+`
        AND NOT EXISTS(SELECT 1 FROM memory_processed p WHERE p.event_id=e.id)
        AND NOT EXISTS(SELECT 1 FROM memory_hidden_events h WHERE h.event_id=e.id)
        AND (EXISTS(SELECT 1 FROM turns x WHERE x.thread_id=e.thread_id AND x.status='completed'
                   AND e.seq BETWEEN (SELECT seq FROM events WHERE id=x.input_event_id) AND x.input_watermark)
-         OR EXISTS(SELECT 1 FROM tickets k WHERE k.origin_event_id=e.id AND k.state='succeeded' AND k.workflow='chat.lookup.v1'))
+         OR (e.qq_observed AND q.text_body<>''))
      ORDER BY e.memory_order LIMIT 20`, s.SourceID)
 	if err != nil {
 		return err
@@ -59,19 +60,13 @@ func (s *QQStore) MaintainMemory(ctx context.Context) error {
 	var latest int64
 	for _, c := range all {
 		latest = c.order
-		if key, value, ok := memory.Extract(c.body); ok {
-			visibility := "PRIVATE"
-			if c.a.Kind == "group" {
-				visibility = "GROUP_ONLY"
-			}
-			var blocked bool
-			err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM memory_suppressions WHERE source_id=$1 AND thread_id=$2 AND subject=$3 AND fact_key=$4)
-        OR (SELECT count(*) FROM memories WHERE source_id=$1 AND thread_id=$2 AND subject=$3 AND active)>=80`, s.SourceID, c.a.Thread, c.a.Actor, key).Scan(&blocked)
-			if err != nil {
-				return err
-			}
-			if !blocked {
-				if err = insertMemory(ctx, tx, c.a, visibility, key, value, c.event, epoch, false); err != nil {
+		if _, command := memory.Parse(c.body); !command && memory.CanClassify(c.body) {
+			if s.Memory.ClassifyConversations {
+				if err = queueExtraction(ctx, tx, c.event, ""); err != nil {
+					return err
+				}
+			} else if note, ok := memory.NaturalNote(c.body, c.event); ok {
+				if err = saveExtractedNote(ctx, tx, c.a, note, c.event, epoch, ""); err != nil {
 					return err
 				}
 			}
@@ -85,7 +80,18 @@ func (s *QQStore) MaintainMemory(ctx context.Context) error {
 			return err
 		}
 	}
+	// Unpublished library entries are controlled by the administrator.
+	if _, err = tx.Exec(ctx, `UPDATE user_memories SET trajectory_state='cold' WHERE id IN
+		(SELECT id FROM user_memories WHERE source_id=$1 AND visibility='BOT_PUBLIC' AND active AND NOT external_allowed
+		 AND trajectory_state IS DISTINCT FROM 'cold' ORDER BY id LIMIT 40)`, s.SourceID); err != nil {
+		return err
+	}
 	if !time.Now().Before(next) {
+		if _, err = tx.Exec(ctx, `UPDATE qq_messages SET text_body='',segments='[]'::jsonb WHERE event_id IN (
+          SELECT e.id FROM events e JOIN qq_messages q ON q.event_id=e.id WHERE e.source_id=$1 AND e.qq_observed AND NOT q.memory_eligible
+          AND e.received_at<now()-interval '14 days' AND (q.text_body<>'' OR q.segments<>'[]'::jsonb) ORDER BY e.received_at LIMIT 200)`, s.SourceID); err != nil {
+			return err
+		}
 		// Expired artifacts are filtered on every read; this pass bounds disk use.
 		files, err := tx.Exec(ctx, `DELETE FROM memory_artifacts WHERE id IN (
      SELECT d.id FROM memory_artifacts d JOIN memory_collections c ON c.id=d.collection_id

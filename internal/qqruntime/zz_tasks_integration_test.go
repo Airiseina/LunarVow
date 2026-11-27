@@ -20,7 +20,7 @@ import (
 	"lunarvow/internal/config"
 	"lunarvow/internal/diagnostics"
 	"lunarvow/internal/model"
-	"lunarvow/internal/onebot"
+	"lunarvow/internal/napcat"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/qqruntime"
 	"lunarvow/internal/store"
@@ -63,6 +63,25 @@ func verifyLegacyLookupUpgrade(t *testing.T, ctx context.Context, pool *pgxpool.
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err = p.UpTo(ctx, 9); err != nil {
+		t.Fatal(err)
+	}
+	_, err = pool.Exec(ctx, `WITH origin AS (
+        SELECT id,source_id,thread_id,actor_id FROM events WHERE dedup_key='legacy-a4'
+      ), relation AS (
+        INSERT INTO qq_relations(source_id,actor_id,score) SELECT source_id,actor_id,60 FROM origin RETURNING source_id
+      ), followup AS (
+        INSERT INTO qq_followups(event_id,source_id,actor_id,body,expires_at,state)
+        SELECT e.id,e.source_id,e.actor_id,'legacy reminder',now()+interval '1 day','queued'
+        FROM origin e JOIN relation r ON r.source_id=e.source_id
+      ), reminder AS (
+        INSERT INTO actions(source_id,event_id,thread_id,actor_account,operation,destination,payload_hash,idempotency_key,policy_revision,status,qq_proactive)
+        SELECT source_id,id,thread_id,'19991','send_private_msg','qq:19991:dm:19992','test','qq:followup:'||id,0,'authorized','dm'
+        FROM origin RETURNING id
+      ) INSERT INTO outbox(action_id,payload_ref,status) SELECT id,'legacy-reminder','pending' FROM reminder`)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err = p.Up(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -74,6 +93,13 @@ func verifyLegacyLookupUpgrade(t *testing.T, ctx context.Context, pool *pgxpool.
 	if err != nil || !ok {
 		t.Fatal("version 4 work or delivery did not retire", err)
 	}
+	err = pool.QueryRow(ctx, `SELECT f.state='cancelled' AND a.status='rejected' AND o.status='cancelled'
+      AND o.outcome_code='legacy_followup_retired' AND r.score=60
+      FROM qq_followups f JOIN actions a ON a.idempotency_key='qq:followup:'||f.event_id
+      JOIN outbox o ON o.action_id=a.id JOIN qq_relations r ON r.source_id=f.source_id AND r.actor_id=f.actor_id`).Scan(&ok)
+	if err != nil || !ok {
+		t.Fatal("legacy followup was not retired independently of score activation", err)
+	}
 }
 
 type lookupModel struct{}
@@ -84,11 +110,21 @@ func (lookupModel) Generate(_ context.Context, _ model.Target, in []model.Messag
 		switch text {
 		case "周末有哪些公开展览？", "公开展览还有哪些？":
 			return model.Result{Text: `{"kind":"lookup","query":"本周公开展览"}`}, nil
-		case "把结果发到隔壁群":
+		case "联网查一下公开展览，把结果发到隔壁群":
 			return model.Result{Text: `{"kind":"lookup","query":"公开展览","group":"30101"}`}, nil
 		default:
 			return model.Result{Text: `{"kind":"chat"}`}, nil
 		}
+	}
+	if text == "周末有哪些公开展览？" {
+		for _, msg := range in {
+			if strings.Contains(msg.Text, "公开展览资讯") {
+				return model.Result{Text: "查到适合你周末去的展览甲"}, nil
+			}
+		}
+	}
+	if text == "排队的普通对话" {
+		return model.Result{Text: "排队对话已回答"}, nil
 	}
 	return model.Result{Text: "正常聊天"}, nil
 }
@@ -145,7 +181,7 @@ func TestA4ConversationalLookupAndManagementBoundary(t *testing.T) {
 		run, cancel := context.WithCancel(ctx)
 		stop = cancel
 		done = make(chan struct{})
-		wire := onebot.New("ws"+strings.TrimPrefix(f.server.URL, "http"), "test-token", "10001", 250*time.Millisecond, hc)
+		wire := napcat.New("ws"+strings.TrimPrefix(f.server.URL, "http"), "test-token", "10001", 250*time.Millisecond, hc)
 		go func() {
 			defer close(done)
 			qqruntime.Runtime{Client: wire, Pool: pool, Policy: qq.NewPolicy("10001", nil), Log: log, Chat: g, Lookup: search, AdminID: "25001"}.Run(run)
@@ -207,15 +243,23 @@ func TestA4ConversationalLookupAndManagementBoundary(t *testing.T) {
 	case <-time.After(7 * time.Second):
 		t.Fatal("natural chat did not select the lookup tool")
 	}
+	push(8510, 30902, 25002, "排队的普通对话")
 	push(8503, 30903, 25003, "你好")
 	reply("30903", "正常聊天")
+	if count(`SELECT count(*) FROM turns tr JOIN qq_messages q ON q.event_id=tr.input_event_id
+	  WHERE q.platform_message_id='8510'`) != 0 || count(`SELECT count(*) FROM jobs j JOIN qq_messages q ON q.event_id=j.owner_id
+	  WHERE q.platform_message_id='8503' AND j.kind='chat_lookup_route'`) != 0 {
+		t.Fatal("same-thread chat overtook an active search, or greeting went through lookup routing")
+	}
 	shutdown()
 	if _, err = pool.Exec(ctx, `UPDATE worker_states SET lease_until=now()-interval '1 second' WHERE ticket_id IN
         (SELECT id FROM tickets WHERE workflow='chat.lookup.v1' AND state='running')`); err != nil {
 		t.Fatal(err)
 	}
 	start(fake)
+	reply("30902", "查到适合你周末去的展览甲")
 	reply("30902", "https://example.invalid/exhibit")
+	reply("30902", "排队对话已回答")
 	eventually(t, "lookup acknowledgement", func() bool {
 		return count(`SELECT count(*) FROM message_anchors WHERE ticket_id IS NOT NULL AND reply_kind='task_result'`) == 1
 	})
@@ -223,7 +267,7 @@ func TestA4ConversationalLookupAndManagementBoundary(t *testing.T) {
 		t.Fatal("lookup not recovered in the originating conversation")
 	}
 	push(8502, 30902, 25002, "周末有哪些公开展览？")
-	push(8504, 30904, 25002, "把结果发到隔壁群")
+	push(8504, 30904, 25002, "联网查一下公开展览，把结果发到隔壁群")
 	reply("30904", "正常聊天")
 	push(8505, 30902, 25002, "/task new 继续查询")
 	push(8506, 0, 25001, "/task list")
