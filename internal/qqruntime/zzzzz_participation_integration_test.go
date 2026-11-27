@@ -407,8 +407,8 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 	accept(makeMessage(user, secondGroup, "好消息，我通过了考试", "", true), true)
 	finish(turn(false, true), "恭喜你！")
 	d = claim()
-	if d.MediaID == 0 {
-		t.Fatal("ready sticker was not reused in a send-enabled conversation")
+	if d.MediaID != 0 {
+		t.Fatal("a conversation's collected sticker escaped into a different group")
 	}
 	confirm(d)
 	accept(makeMessage(user, group, "好消息，我通过了考试", "", true), true)

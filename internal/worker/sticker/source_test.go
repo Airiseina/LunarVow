@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -15,6 +16,16 @@ type imageTransport func(*http.Request) (*http.Response, error)
 func (f imageTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestScopedQQImageReferences(t *testing.T) {
+	for _, host := range []string{"multimedia.nt.qq.com", "p.qpic.cn", "img.qq.com.cn", "pic.gtimg.cn"} {
+		if key, _ := Reference(qq.Segment{Type: "image", Data: map[string]string{"url": "https://" + host + "/a"}}); key == "" {
+			t.Fatal("official subdomain rejected", host)
+		}
+	}
+	for _, address := range []string{"127.0.0.1", "10.0.0.1", "169.254.169.254", "::1", "::ffff:127.0.0.1"} {
+		if publicIP(netip.MustParseAddr(address).Unmap()) {
+			t.Fatal("private destination accepted", address)
+		}
+	}
 	for _, raw := range []string{"file:///tmp/private.png", "https://gchat.qpic.cn.example.org/x", "https://user@gchat.qpic.cn/x", "https://127.0.0.1/x"} {
 		if k, _ := Reference(qq.Segment{Type: "image", Data: map[string]string{"url": raw}}); k != "" {
 			t.Fatalf("accepted %s", raw)

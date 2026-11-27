@@ -87,7 +87,7 @@ func (s *QQStore) FinishRoute(ctx context.Context, r *RouteRun, d task.Decision,
 		if active < 2 {
 			var id int64
 			if err = tx.QueryRow(ctx, `INSERT INTO tickets(source_id,thread_id,origin_event_id,requester,workflow,goal,state,deadline_at)
-                VALUES($1,$2,$3,$4,'chat.lookup.v1',$5,'queued',$6) RETURNING id`, s.SourceID, r.Thread, r.Event, r.Message.Actor, d.Query, r.Received.Add(60*time.Second)).Scan(&id); err != nil {
+                VALUES($1,$2,$3,$4,'chat.lookup.v1',$5,'queued',$6) RETURNING id`, s.SourceID, r.Thread, r.Event, r.Message.Actor, d.Query, r.Received.Add(180*time.Second)).Scan(&id); err != nil {
 				return err
 			}
 			if _, err = tx.Exec(ctx, `INSERT INTO mandates(ticket_id,requester,thread_id,capability,registry_revision) VALUES($1,$2,$3,'chat.lookup',2)`,

@@ -229,8 +229,8 @@ func (c Config) ServeSecrets() (s ServiceSecrets, err error) {
 			return s, invalid("choose either qq.reverse_ws or qq.websocket_url")
 		}
 		u, parseErr := url.Parse(c.QQ.WebSocketURL)
-		if parseErr != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(c.QQ.WebSocketURL, "#") || (u.Scheme != "ws" && u.Scheme != "wss") || (u.Path != "" && u.Path != "/") {
-			return s, invalid("qq.websocket_url must be a WS(S) combined endpoint '/' without credentials, query, or fragment")
+		if parseErr != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" || (u.Scheme != "ws" && u.Scheme != "wss") {
+			return s, invalid("qq.websocket_url must be a WS(S) URL without embedded credentials or fragment")
 		}
 	}
 	if (c.QQ.WebSocketURL != "" || c.QQ.ReverseWS) && !qqID(c.QQ.AccountID) {

@@ -67,6 +67,7 @@ func TestMemoryChangesOnlyInvalidateTheirAudience(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.receive(5, actor, "", "别在群里提我的偏好", false, qq.GroupRoster{}, true)
+	f.finish(f.turn(false, true), "只在我们私聊说。")
 	if f.s.MemoryCurrent(f.ctx, a.Thread, actor, a.MemoryEpoch) {
 		t.Fatal("affected prompt remained usable")
 	}

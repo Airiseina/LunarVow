@@ -126,19 +126,15 @@ func TestAdminMemoryAndGroupPrivacy(t *testing.T) {
 		t.Fatal("another speaker obtained the admin's DM interest", got)
 	}
 	f.receive(5, f.admin, "", "别在群里提我喜欢赛博朋克2077", false, qq.GroupRoster{}, true)
+	f.finish(f.turn(false, true), "这件事只在私聊说。")
 	f.confirm()
 	if got := contextFor(6, f.admin); strings.Contains(got, "赛博朋克2077") {
 		t.Fatal("oral withdrawal by content did not apply", got)
 	}
 	f.receive(7, f.admin, "", "记住：称呼=青禾", false, qq.GroupRoster{}, true)
 	f.confirm()
-	x, err = f.s.ClaimExtraction(f.ctx, "classifier")
-	if err != nil || x == nil || x.Text != "记住：称呼=青禾" {
-		t.Fatal("missing proposed name", err)
-	}
-	x.Note = memory.Describe("称呼", "青禾", x.Event)
-	if err = f.s.CompleteExtraction(f.ctx, x, true, nil); err != nil {
-		t.Fatal(err)
+	if f.n(`SELECT count(*) FROM user_memories WHERE source_id=$1 AND fact_key='称呼' AND body='青禾' AND active`, f.s.SourceID) != 1 {
+		t.Fatal("explicitly named memory was deferred to model approval", err)
 	}
 	f.receive(8, f.admin, "", "早安", false, qq.GroupRoster{}, true)
 	greeting := f.turn(false, true)
@@ -149,7 +145,7 @@ func TestAdminMemoryAndGroupPrivacy(t *testing.T) {
 	f.finish(greeting, "")
 }
 
-func TestBotDecidesWhetherToKeepOrMentionAProposal(t *testing.T) {
+func TestExplicitMemoryWritesSurviveClassifierRejection(t *testing.T) {
 	f := phaseOneDB(t, "24951")
 	const actor = "24952"
 	f.set("friend", actor, 70)
@@ -159,99 +155,50 @@ func TestBotDecidesWhetherToKeepOrMentionAProposal(t *testing.T) {
 		f.receive(id, actor, "", body, false, qq.GroupRoster{}, true)
 		f.confirm()
 	}
-	claim := func(want string) *store.Extraction {
-		t.Helper()
-		x, err := f.s.ClaimExtraction(f.ctx, "classifier")
-		if err != nil || x == nil || x.Text != want {
-			t.Fatal("missing proposed fact", want, x, err)
-		}
-		return x
+	command(1, "记住：暗号=旧值")
+	command(2, "更正记忆：暗号=地振高冈")
+	if f.n(`SELECT count(*) FROM memory_fact_contents WHERE source_id=$1 AND fact_key='暗号' AND full_body='地振高冈' AND active`, f.s.SourceID) != 1 {
+		t.Fatal("explicit correction did not atomically replace the old value")
 	}
-	finish := func(x *store.Extraction, raw string) {
-		t.Helper()
-		n, keep, err := memory.Classified(raw, x.Text, x.Event)
-		if err != nil {
-			t.Fatal(err)
-		}
-		x.Note = n
-		if err = f.s.CompleteExtraction(f.ctx, x, keep, nil); err != nil {
-			t.Fatal(err)
-		}
+	if pending, err := f.s.ClaimExtraction(f.ctx, "classifier"); err != nil || pending != nil {
+		t.Fatal("explicit write required model approval", err)
 	}
-	assertVisible := func(level string, count int) {
-		t.Helper()
-		if n := f.n(`SELECT count(*) FROM user_memories WHERE source_id=$1 AND subject=$2 AND active AND visibility_level=$3`, f.s.SourceID, actor, level); n != count {
-			t.Fatalf("got %d %s facts, want %d", n, level, count)
-		}
-	}
-	command(1, "记住：琐事=我刚才随手把杯子放回桌面")
-	assertVisible("private_only", 0)
-	finish(claim("记住：琐事=我刚才随手把杯子放回桌面"), `{"keep":false}`)
-	assertVisible("private_only", 0)
-
-	command(2, "记住：偏好=周末玩星露谷")
-	x := claim("记住：偏好=周末玩星露谷")
-	command(3, "别在群里提我的偏好")
-	if !f.s.ExtractionActive(f.ctx, x) {
-		t.Fatal("a group privacy request cancelled private classification")
-	}
-	finish(x, `{"keep":true,"key":"爱好","value":"玩星露谷","visibility":"chat_shareable"}`)
-	assertVisible("private_only", 1)
-	assertVisible("chat_shareable", 0)
-	command(4, "可以在群里提我的偏好")
-	assertVisible("chat_shareable", 1)
-
-	const other = "24953"
-	const pottery = "最近每周末都跟朋友一起做陶器。"
-	f.set("friend", other, 75)
-	f.receive(20, other, "", pottery, false, qq.GroupRoster{}, true)
+	f.receive(3, actor, "", "我喜欢露营。", false, qq.GroupRoster{}, true)
 	f.finish(f.turn(false, true), "")
-	if err := f.s.MaintainMemory(f.ctx); err != nil {
+	stale, err := f.s.ClaimExtraction(f.ctx, "classifier")
+	if err != nil || stale == nil {
+		t.Fatal("missing natural candidate", err)
+	}
+	command(4, "记住：偏好=章鱼烧")
+	stale.Note = memory.Describe("偏好", "露营", stale.Event)
+	if err = f.s.CompleteExtraction(f.ctx, stale, true, nil); err != nil {
 		t.Fatal(err)
 	}
-	pending := claim(pottery)
-	command(5, "更正记忆：偏好=周日常去的私密地点")
-	finish(claim("更正记忆：偏好=周日常去的私密地点"), `{"keep":true,"key":"偏好","value":"周日常去的私密地点","visibility":"private_only"}`)
-	if !f.s.ExtractionActive(f.ctx, pending) {
-		t.Fatal("another friend's correction cancelled this extraction")
+	if f.n(`SELECT count(*) FROM user_memories WHERE source_id=$1 AND fact_key='偏好' AND body='章鱼烧' AND active`, f.s.SourceID) != 1 {
+		t.Fatal("an older natural extraction overwrote the explicit correction")
 	}
-	finish(pending, `{"keep":true,"key":"爱好","value":"周末和朋友做陶器","visibility":"chat_shareable"}`)
-	if f.n(`SELECT count(*) FROM user_memories WHERE source_id=$1 AND subject=$2 AND active AND source_event_id=$3`, f.s.SourceID, other, pending.Event) != 1 {
-		t.Fatal("the other friend's fact lost its source or was discarded")
-	}
-	command(6, "别在群里提我的偏好")
-	command(7, "可以在群里提我的偏好")
-	assertVisible("private_only", 1)
-	assertVisible("chat_shareable", 0)
-
 	const chatter = "下课铃刚好响了两声，我正从走廊经过。"
-	f.receive(8, actor, "", chatter, false, qq.GroupRoster{}, true)
+	f.receive(5, actor, "", chatter, false, qq.GroupRoster{}, true)
 	f.finish(f.turn(false, true), "")
-	if err := f.s.MaintainMemory(f.ctx); err != nil {
+	x, err := f.s.ClaimExtraction(f.ctx, "classifier")
+	if err != nil || x == nil {
 		t.Fatal(err)
 	}
-	x = claim(chatter)
-	finish(x, `{"keep":false}`)
+	if err = f.s.CompleteExtraction(f.ctx, x, false, nil); err != nil {
+		t.Fatal(err)
+	}
 	f.sql(`UPDATE events SET received_at=now()-interval '2 days' WHERE id=$1`, x.Event)
-	today := time.Now().UTC()
-	night := time.Date(today.Year(), today.Month(), today.Day(), 19, 30, 0, 0, time.UTC)
-	if _, err := f.s.RunMemoryBatch(f.ctx, night); err != nil {
+	if err = f.s.MaintainMemory(f.ctx); err != nil {
 		t.Fatal(err)
 	}
-	if f.n(`SELECT count(*) FROM qq_messages WHERE event_id=$1 AND night_staged`, x.Event) != 1 ||
-		f.n(`SELECT count(*) FROM user_memories WHERE source_event_id=$1`, x.Event) != 0 {
-		t.Fatal("nightly processing promoted a statement the bot chose to skip")
+	now := time.Now().UTC()
+	night := time.Date(now.Year(), now.Month(), now.Day(), 19, 30, 0, 0, time.UTC)
+	if _, err = f.s.RunMemoryBatch(f.ctx, night); err != nil {
+		t.Fatal(err)
 	}
-	for i, text := range []string{"允许模型使用：偏好", "分享记忆：偏好=34951"} {
-		f.receive(9+i, actor, "", text, false, qq.GroupRoster{}, true)
-		f.finish(f.turn(false, true), "")
-		if err := f.s.MaintainMemory(f.ctx); err != nil {
-			t.Fatal(err)
-		}
-		finish(claim(text), `{"keep":false}`)
+	if f.n(`SELECT count(*) FROM user_memories WHERE source_event_id=$1`, x.Event) != 0 {
+		t.Fatal("night processing resurrected rejected chatter")
 	}
-	assertVisible("private_only", 1)
-	assertVisible("chat_shareable", 0)
 }
 
 func TestRepeatedStrangerViolationAndLiveGroupTopic(t *testing.T) {

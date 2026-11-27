@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5"
 	"lunarvow/internal/qq"
@@ -63,7 +64,7 @@ func (s *QQStore) participationIntent(ctx context.Context, tx pgx.Tx, m qq.Messa
 		if _, err := tx.Exec(ctx, `UPDATE qq_relations SET media_optout=$3 WHERE source_id=$1 AND actor_id=$2`, s.SourceID, m.Actor, optOut); err != nil {
 			return true, err
 		}
-		reply := "已允许在会话授权时使用配图。"
+		reply := "已恢复给你的自动配图。"
 		if optOut {
 			reply = "已关闭给你的自动配图。"
 		}
@@ -137,15 +138,16 @@ func (s *QQStore) adminParticipation(ctx context.Context, tx pgx.Tx, m qq.Messag
 	case "todo":
 		return true, s.adminTodo(ctx, tx, m, event, thread, words)
 	case "interest":
-		if len(words) != 4 || (words[2] != "add" && words[2] != "remove") || len(words[3]) > 120 ||
-			strings.ContainsAny(words[3], ":/\\@<>") {
+		label := strings.Join(words[min(3, len(words)):], " ")
+		if len(words) < 4 || (words[2] != "add" && words[2] != "remove") || len(label) > 120 ||
+			strings.ContainsFunc(text, unicode.IsControl) {
 			return true, s.participationReply(ctx, tx, m, event, thread, "格式为 /bot interest add 兴趣名 或 /bot interest remove 兴趣名。")
 		}
 		tag, err := tx.Exec(ctx, `INSERT INTO qq_interests(source_id,label,source_event_id,active)
           SELECT $1::uuid,$2,$3::uuid,$4 WHERE (SELECT count(*) FROM qq_interests WHERE source_id=$1 AND active)<24
           OR EXISTS(SELECT 1 FROM qq_interests WHERE source_id=$1 AND label=$2)
           ON CONFLICT(source_id,label) DO UPDATE SET source_event_id=EXCLUDED.source_event_id,active=EXCLUDED.active,
-          revision=qq_interests.revision+1`, s.SourceID, words[3], event, words[2] == "add")
+          revision=qq_interests.revision+1`, s.SourceID, label, event, words[2] == "add")
 		if err != nil {
 			return true, err
 		}
@@ -290,11 +292,13 @@ func (s *QQStore) scheduleGroup(ctx context.Context, tx pgx.Tx, group string) er
       LEFT JOIN qq_topic_members m ON m.event_id=e.id
       WHERE e.source_id=$1 AND e.thread_id=$2 AND e.qq_observed AND e.seq>$3 AND e.seq<=$4
       AND e.received_at BETWEEN now()-interval '30 minutes' AND now()-interval '3 seconds'
-      AND COALESCE(r.score,5)>=0 AND octet_length(q.text_body)<=1200 AND length(btrim(q.text_body))>=3
-      AND q.text_body !~ '^(哈+|呵+|嗯+|哦+|[[:punct:][:space:]0-9]+)$'
+      AND COALESCE(r.score,5)>=0 AND octet_length(q.text_body)<=1200
+      AND (q.segments @> '[{"type":"image"}]' OR
+        (length(btrim(q.text_body))>=3 AND q.text_body !~ '^(哈+|呵+|嗯+|哦+|[[:punct:][:space:]0-9]+)$'))
       AND (q.text_body ~ $5 OR NOT EXISTS(SELECT FROM qq_messages asked WHERE asked.event_id=m.quoted_event_id AND asked.text_body ~ $5))
       AND NOT EXISTS(SELECT 1 FROM qq_group_queue dup JOIN qq_messages prior ON prior.event_id=dup.event_id
-        WHERE dup.thread_id=e.thread_id AND dup.seq<e.seq AND prior.text_body=q.text_body)
+        WHERE dup.thread_id=e.thread_id AND dup.seq<e.seq AND
+          ((q.text_body<>'' AND prior.text_body=q.text_body) OR (q.text_body='' AND prior.segments=q.segments)))
       AND q.text_body !~ '(^[[:space:]]*[/／]|身份证)'
       AND NOT EXISTS(SELECT 1 FROM memory_hidden_events h WHERE h.event_id=e.id)
       AND (q.text_body !~ $5 OR NOT `+groupQuestionAnswered+`)

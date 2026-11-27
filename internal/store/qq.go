@@ -209,7 +209,13 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 			}
 		}
 		if m.Observed && strings.TrimSpace(m.Text) == "" {
-			return true, tx.Commit(ctx)
+			hasImage := false
+			for _, segment := range m.Segments {
+				hasImage = hasImage || segment.Type == "image"
+			}
+			if !hasImage {
+				return true, tx.Commit(ctx)
+			}
 		}
 		if m.Observed {
 			err = s.assignTopic(ctx, tx, m, event, thread)
@@ -271,7 +277,7 @@ func (s *QQStore) enqueue(ctx context.Context, tx pgx.Tx, m qq.Message, event, t
 	}
 	lifetime := 600
 	if m.Kind == "group" {
-		lifetime = 60
+		lifetime = 180
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO outbox(action_id,payload_ref,payload,expires_at,status,memory_epoch)
 	  VALUES($1,$2,$3,LEAST(now()+$4*interval '1 second',$5::timestamptz),'pending',NULLIF($6::bigint,0))`, action, "inline:qq:"+action, payload, lifetime, deadline, meta.MemoryEpoch)
@@ -460,6 +466,20 @@ func (s *QQStore) Finish(ctx context.Context, action string, fence int64, state,
 	}
 	if current != "sending" && state == "unknown" {
 		return nil
+	}
+	if current == "sending" && state == "not_sent" && code == "not_submitted" {
+		tag, err := tx.Exec(ctx, `UPDATE outbox SET status='pending',retry_count=retry_count+1,
+			next_attempt_at=now()+power(2,retry_count)*interval '1 second',outcome_code='retry_not_submitted',
+			lease_owner=NULL,lease_until=NULL WHERE action_id=$1 AND retry_count<2 AND expires_at>now()`, action)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() > 0 {
+			if _, err = tx.Exec(ctx, `UPDATE actions SET status='authorized' WHERE id=$1`, action); err != nil {
+				return err
+			}
+			return tx.Commit(ctx)
+		}
 	}
 	if _, err = tx.Exec(ctx, `UPDATE outbox SET status=$2,outcome_code=$3,platform_message_id=NULLIF($4,''),lease_owner=NULL,lease_until=NULL WHERE action_id=$1`, action, state, code, messageID); err != nil {
 		return err

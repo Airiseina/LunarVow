@@ -35,15 +35,6 @@ const authorizedFacts = `WITH permitted AS MATERIALIZED (
 ) `
 
 func scopeArgs(a AccessScope, query string) []any {
-	kind := ""
-	switch {
-	case hasPhrase(query, "程序性记忆", "交流习惯"):
-		kind = "procedural"
-	case hasPhrase(query, "情景记忆"):
-		kind = "episodic"
-	case hasPhrase(query, "语义记忆"):
-		kind = "semantic"
-	}
 	days := 0
 	switch {
 	case hasPhrase(query, "过去一周", "最近七天", "近七天"):
@@ -53,7 +44,7 @@ func scopeArgs(a AccessScope, query string) []any {
 	case hasPhrase(query, "过去一年", "近一年"):
 		days = 365
 	}
-	return []any{a.Source, a.Thread, a.Actor, a.Kind, a.Group, kind, days}
+	return []any{a.Source, a.Thread, a.Actor, a.Kind, a.Group, "", days}
 }
 
 func (s *QQStore) recall(ctx context.Context, a AccessScope, query string, epoch int64) ([]memory.Fact, []string, error) {
@@ -325,14 +316,14 @@ func (s *QQStore) memoryNavigation(ctx context.Context, args []any, query string
 			return nil, err
 		}
 	}
-	if s.Memory.Raptor && len(vec) > 0 && hasPhrase(query, "总结", "概括", "比较", "回顾", "变化", "详细", "下钻", "长期", "几个月", "对比") {
+	if s.Memory.Raptor && len(vec) > 0 && !memory.Greeting(query) {
 		nodes, err := s.treeRecall(ctx, args, vec)
 		if err != nil {
 			return nil, err
 		}
 		trees = nodes
 	}
-	if s.Memory.Graph && hasPhrase(query, "关系", "关联", "认识", "联系", "之间", "通过", "有关") {
+	if s.Memory.Graph && !memory.Greeting(query) {
 		// Traverse edges in either direction, retain the relation in its original direction.
 		const paths = `, edges AS MATERIALIZED (SELECT d.head,d.relation,d.tail FROM memory_graph_edges d` + validProduct + `),
 		seeds AS (SELECT v FROM (SELECT head v FROM edges UNION SELECT tail FROM edges) e

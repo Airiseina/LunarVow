@@ -227,16 +227,17 @@ func Graph(ctx context.Context, leaves []Node, analyze Analyze) ([]Edge, error) 
 		if err != nil {
 			return nil, err
 		}
-		var triples []struct{ Head, Relation, Tail string }
-		if strings.TrimSpace(raw) == "null" || json.Unmarshal([]byte(raw), &triples) != nil || len(triples) > 16 {
+		var triples []json.RawMessage
+		if strings.TrimSpace(raw) == "null" || json.Unmarshal([]byte(raw), &triples) != nil {
 			return nil, errors.New("invalid memory relation list")
 		}
-		for _, t := range triples {
+		for _, raw := range triples[:min(16, len(triples))] {
+			var t struct{ Head, Relation, Tail string }
+			if json.Unmarshal(raw, &t) != nil {
+				continue
+			}
 			h, r, v := strings.TrimSpace(t.Head), strings.TrimSpace(t.Relation), strings.TrimSpace(t.Tail)
 			if h == "" || r == "" || v == "" || h == v || len(h) > 96 || len(v) > 96 || len(r) > 64 {
-				return nil, errors.New("invalid memory relation")
-			}
-			if !strings.Contains(n.Body, h) || !strings.Contains(n.Body, v) {
 				continue
 			}
 			out = append(out, Edge{h, r, v, n.Evidence})

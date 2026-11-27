@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"lunarvow/internal/memory"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
 )
@@ -24,7 +25,13 @@ func TestPhaseTwoRevocationDuringCompression(t *testing.T) {
 	f := phaseOneDB(t, "24701")
 	const actor = "24702"
 	f.set("friend", actor, 72)
-	command := func(id int, body string) { f.receive(id, actor, "", body, false, qq.GroupRoster{}, true); f.confirm() }
+	command := func(id int, body string) {
+		f.receive(id, actor, "", body, false, qq.GroupRoster{}, true)
+		if _, explicit := memory.Parse(body); !explicit && !memory.LocalOnly(body) {
+			f.finish(f.turn(false, true), "我记得这件事。")
+		}
+		f.confirm()
+	}
 	command(1, "记住：偏好=玩星露谷")
 	m := &memoryModels{calls: map[string]int{}}
 	now := time.Now().UTC()
@@ -149,7 +156,13 @@ func TestPhaseTwoNightIndexAndAudience(t *testing.T) {
 	f.s.Memory = store.MemoryServices{Encoder: m, Reranker: m, Transform: m.transform}
 	id := 0
 	send := func(person, room, body string) { id++; f.receive(id, person, room, body, room != "", roster, true) }
-	command := func(body string) { send(actor, "", body); f.confirm() }
+	command := func(body string) {
+		send(actor, "", body)
+		if _, explicit := memory.Parse(body); !explicit && !memory.LocalOnly(body) {
+			f.finish(f.turn(false, true), "这件事我记下了。")
+		}
+		f.confirm()
+	}
 	ask := func(person, room, body string) string {
 		t.Helper()
 		send(person, room, body)
@@ -260,7 +273,7 @@ func TestPhaseTwoNightIndexAndAudience(t *testing.T) {
 	if m.calls["graph"] == 0 || m.calls["raptor"] != 0 {
 		t.Fatal("graph did not backfill independently")
 	}
-	relations := ask(actor, "", "小林通过什么关系与星河有关？")
+	relations := ask(actor, "", "小林最近在做什么？")
 	if !strings.Contains(relations, "小林 —认识→ 阿青；阿青 —参加→ 星河") || strings.Contains(relations, "LOCAL_ONLY_SENTINEL") {
 		t.Fatal("two-hop relation missing or private evidence escaped", relations)
 	}

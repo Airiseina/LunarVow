@@ -68,7 +68,7 @@ func (s *QQStore) dispatch(ctx context.Context, tx pgx.Tx, m qq.Message, event, 
 		}
 		return s.enqueue(ctx, tx, m, event, thread, "", "这句话只留在本地对话记录里。", nil)
 	}
-	if isMemory {
+	if isMemory && i.Kind != "extract" {
 		if err := assign(ctx, tx, event, m.Actor, "clarification", 0); err != nil {
 			return err
 		}
@@ -85,6 +85,9 @@ func (s *QQStore) dispatch(ctx context.Context, tx pgx.Tx, m qq.Message, event, 
 			return err
 		}
 		return s.enqueue(ctx, tx, m, event, thread, "", reply, nil, taskReply{MemoryEpoch: epoch})
+	}
+	if err := s.observeMemory(ctx, tx, s.scope(thread, m), event, text); err != nil {
+		return err
 	}
 	word := strings.Fields(text)[0]
 	if word == "/bot" || word == "/task" || word == "/status" || word == "/cancel" || word == "/memory" {

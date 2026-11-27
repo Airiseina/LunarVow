@@ -128,10 +128,16 @@ func TestQQConnectionValidation(t *testing.T) {
 	c.Admin.PasswordFile = admin
 	c.QQ.TokenFile = token
 	c.QQ.AccountID = "10001"
-	for _, url := range []string{"ws://localhost:3001/api", "ws://localhost:3001/?access_token=secret", "ws://user:secret@localhost/", "https://localhost/"} {
+	for _, url := range []string{"ws://user:secret@localhost/", "https://localhost/", "ws://localhost/ws#fragment"} {
 		c.QQ.WebSocketURL = url
 		if _, err := c.ServeSecrets(); err == nil || strings.Contains(err.Error(), "secret@") {
 			t.Fatal("unsafe WS config accepted or echoed")
+		}
+	}
+	for _, endpoint := range []string{"ws://localhost:3001/ws", "ws://localhost:3001/onebot/v11/ws?access_token=test"} {
+		c.QQ.WebSocketURL = endpoint
+		if _, err := c.ServeSecrets(); err != nil {
+			t.Fatal("valid path or query rejected", err)
 		}
 	}
 	c.QQ.WebSocketURL = "ws://localhost:3001/"

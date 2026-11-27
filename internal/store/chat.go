@@ -85,7 +85,7 @@ func (s *QQStore) ClaimTurn(ctx context.Context, worker string, allowProactive .
 	}
 	if _, err := s.Pool.Exec(ctx, `UPDATE events e SET chat_pending=false FROM threads t
         WHERE t.id=e.thread_id AND t.kind='group' AND e.source_id=$1 AND e.chat_pending
-        AND COALESCE(e.qq_selected_at,e.received_at)+CASE WHEN e.qq_observed THEN interval '120 seconds' ELSE interval '60 seconds' END<=now()`, s.SourceID); err != nil {
+        AND COALESCE(e.qq_selected_at,e.received_at)+CASE WHEN e.qq_observed THEN interval '120 seconds' ELSE interval '180 seconds' END<=now()`, s.SourceID); err != nil {
 		return nil, err
 	}
 	tx, err := s.Pool.Begin(ctx)
@@ -100,7 +100,7 @@ func (s *QQStore) ClaimTurn(ctx context.Context, worker string, allowProactive .
         COALESCE(p.topic_id::text,''),COALESCE(p.quoted_event_id::text,''),COALESCE(p.quoted_action_id::text,''),
         (p.qq_observed OR p.kind='qq_dm_open'), coalesce(k.id,0),coalesce(k.input_revision,0),w.external_result::jsonb,
         CASE WHEN p.kind='qq_dm_open' THEN p.proactive_until WHEN k.id IS NOT NULL THEN k.deadline_at WHEN t.kind='group' THEN COALESCE(p.qq_selected_at,p.received_at)+
-          CASE WHEN p.qq_observed THEN interval '120 seconds' ELSE interval '60 seconds' END END
+          CASE WHEN p.qq_observed THEN interval '120 seconds' ELSE interval '180 seconds' END END
         FROM threads t JOIN LATERAL(
           SELECT e.id,e.actor_id,e.seq,e.received_at,m.topic_id,m.quoted_event_id,m.quoted_action_id,e.qq_observed,e.qq_selected_at,e.kind,e.proactive_until
           FROM events e LEFT JOIN qq_topic_members m ON m.event_id=e.id

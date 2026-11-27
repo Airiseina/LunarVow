@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"lunarvow/internal/memory"
@@ -85,123 +84,45 @@ func (s *QQStore) memoryIntent(ctx context.Context, tx pgx.Tx, m qq.Message, eve
 		}
 		return "记忆「" + i.Key + "」：" + value, err
 	}
-	proposal := i.Kind == "put" || i.Kind == "correct" || i.Kind == "extract"
-	if proposal {
-		if i.Value == "" || len(i.Value) > 1200 {
-			return "请提供一条不超过 1200 字节的陈述。", nil
-		}
-		if !memory.CanClassify(m.Text) {
-			return "这条消息会留在近期对话中。", nil
-		}
-		if s.Memory.ClassifyConversations {
-			var queued int
-			err := tx.QueryRow(ctx, `SELECT count(*) FROM jobs j JOIN events e ON e.id=j.owner_id
-				WHERE e.thread_id=$1 AND j.kind='a5_extract' AND j.status IN ('queued','running')
-				AND ($2='' OR e.actor_id<>$3 OR j.memory_key IS DISTINCT FROM $2)`, thread, i.Key, a.Actor).Scan(&queued)
-			if err != nil {
-				return "", err
-			}
-			if queued >= 4 {
-				return "当前会话的记忆提炼已在排队，请稍后再试。", nil
-			}
-		}
-	}
-	auditKey := a.Source + ":" + a.Actor
-	var recent int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE object_kind='memory_settings'
-	  AND object_key=$1 AND created_at>now()-interval '1 minute'`, auditKey).Scan(&recent); err != nil {
-		return "", err
-	}
-	if recent >= 8 {
-		return "记忆修改太频繁，请稍后再试。", nil
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO audit_log(actor_id,operation,object_kind,object_key,reason)
-	 VALUES($1,$2,'memory_settings',$3,'explicit memory request')`, "qq:"+a.Actor, i.Kind, auditKey); err != nil {
-		return "", err
-	}
-	if i.Kind == "private" || i.Kind == "resume" {
-		return correctGroupPrivacy(ctx, tx, a, i)
-	}
-	if i.Key != "" {
-		// A later named request supersedes an earlier queued or in-flight proposal.
-		if _, err := tx.Exec(ctx, `UPDATE jobs j SET status='cancelled',lease_owner=NULL,lease_until=NULL FROM events e
-			WHERE j.owner_id=e.id AND e.thread_id=$1 AND e.actor_id=$2 AND j.kind='a5_extract'
-			AND j.memory_key=$3 AND j.status IN ('queued','running')`, thread, a.Actor, i.Key); err != nil {
-			return "", err
-		}
-	}
-	if i.Kind == "forget" || i.Kind == "correct" {
+	if i.Kind == "forget" {
 		if err := retireMemoryFact(ctx, tx, a, i.Key); err != nil {
 			return "", err
 		}
-	}
-	if i.Kind == "forget" {
-		_, err := tx.Exec(ctx, `INSERT INTO memory_suppressions(source_id,thread_id,subject,fact_key,restriction) VALUES($1,$2,$3,$4,'forget')
-			ON CONFLICT(source_id,thread_id,subject,fact_key) DO UPDATE SET restriction='forget'`, a.Source, a.Thread, a.Actor, i.Key)
-		return "已忘记这条记忆。", err
-	}
-	if s.Memory.ClassifyConversations {
-		return "我会看看这件事是否值得记下来。", queueExtraction(ctx, tx, event, i.Key)
-	}
-	note, keep := memory.LocalNote(m.Text, event)
-	if !keep {
-		return "这句话先留在这次聊天里。", nil
-	}
-	return "记下了。", saveExtractedNote(ctx, tx, a, note, event, i.Key)
-}
-
-// A request for privacy can narrow the bot's decision. Withdrawing that request
-// can only restore the classification the bot made for the current fact.
-func correctGroupPrivacy(ctx context.Context, tx pgx.Tx, a AccessScope, i memory.Intent) (string, error) {
-	needle := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(i.Key, "我喜欢"), "我的"))
-	if needle == "" {
-		return "请说出记忆的名称或具体内容。", nil
-	}
-	var keys []string
-	err := tx.QueryRow(ctx, `WITH facts AS (
-		SELECT fact_key,full_body AS body FROM memory_fact_contents WHERE source_id=$1 AND thread_id=$2 AND subject=$3 AND visibility='PRIVATE' AND active
-		UNION ALL SELECT j.memory_key,q.text_body FROM jobs j JOIN events e ON e.id=j.owner_id JOIN qq_messages q ON q.event_id=e.id
-		WHERE e.source_id=$1 AND e.thread_id=$2 AND e.actor_id=$3 AND j.kind='a5_extract' AND j.status IN ('queued','running') AND j.memory_key IS NOT NULL
-	), choices AS (SELECT fact_key,min(CASE WHEN fact_key=$4 THEN 0 WHEN lower(body)=$5 THEN 1 ELSE 2 END) AS rank FROM facts
-		WHERE fact_key=$4 OR strpos(lower(body),$5)>0 OR strpos(fact_key,$5)>0 GROUP BY fact_key)
-		SELECT coalesce(array_agg(fact_key ORDER BY fact_key),'{}') FROM choices WHERE rank=(SELECT min(rank) FROM choices)`,
-		a.Source, a.Thread, a.Actor, i.Key, needle).Scan(&keys)
-	if err != nil {
-		return "", err
-	}
-	if len(keys) == 0 {
-		return "没有找到自己的这条私聊记忆。", nil
-	}
-	if i.Kind == "resume" && len(keys) > 1 {
-		return "匹配到多条记忆，请指定名称，例如「" + keys[0] + "」。", nil
-	}
-	const resumeReply = "我会按这件事本身判断是否适合在群里提。"
-	if i.Kind == "resume" {
-		var restricted bool
-		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM memory_suppressions WHERE source_id=$1 AND thread_id=$2 AND subject=$3
-			AND fact_key=$4 AND restriction='private')`, a.Source, a.Thread, a.Actor, keys[0]).Scan(&restricted)
-		if err != nil || !restricted {
-			return resumeReply, err
-		}
-	}
-	if i.Kind == "private" {
-		if _, err = tx.Exec(ctx, `INSERT INTO memory_suppressions(source_id,thread_id,subject,fact_key,restriction)
-			SELECT $1,$2,$3,k,'private' FROM unnest($4::text[]) k ON CONFLICT DO NOTHING`, a.Source, a.Thread, a.Actor, keys); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO memory_suppressions(source_id,thread_id,subject,fact_key,restriction) VALUES($1,$2,$3,$4,'forget')
+            ON CONFLICT(source_id,thread_id,subject,fact_key) DO UPDATE SET restriction='forget'`, a.Source, a.Thread, a.Actor, i.Key); err != nil {
 			return "", err
 		}
-		_, err = tx.Exec(ctx, `UPDATE user_memories SET visibility_level='private_only' WHERE source_id=$1 AND thread_id=$2
-			AND subject=$3 AND fact_key=ANY($4::text[]) AND visibility='PRIVATE' AND active AND visibility_level='chat_shareable'`, a.Source, a.Thread, a.Actor, keys)
-		return "以后只在私聊提这件事。", err
+		return "已忘记这条记忆。", recordMemoryCommand(ctx, tx, event, i.Key)
 	}
-	_, err = tx.Exec(ctx, `WITH lifted AS (DELETE FROM memory_suppressions WHERE source_id=$1 AND thread_id=$2 AND subject=$3
-		AND fact_key=$4 AND restriction='private' RETURNING fact_key)
-		UPDATE user_memories SET visibility_level='chat_shareable' FROM lifted WHERE source_id=$1 AND thread_id=$2 AND subject=$3
-		AND user_memories.fact_key=lifted.fact_key AND visibility='PRIVATE' AND active AND bot_shareable AND visibility_level='private_only'`,
-		a.Source, a.Thread, a.Actor, keys[0])
-	return resumeReply, err
+	if i.Value == "" || len(i.Value) > 1200 {
+		return "请提供不超过 1200 字节的记忆内容。", nil
+	}
+	if _, err := tx.Exec(ctx, `UPDATE jobs j SET status='cancelled',lease_owner=NULL,lease_until=NULL FROM events e
+        WHERE j.owner_id=e.id AND e.thread_id=$1 AND e.actor_id=$2 AND j.kind='a5_extract'
+        AND j.memory_key=$3 AND j.status IN ('queued','running')`, a.Thread, a.Actor, i.Key); err != nil {
+		return "", err
+	}
+	note := memory.Describe(i.Key, i.Value, event)
+	if local, keep := memory.LocalNote(m.Text, event); keep {
+		note = local
+	}
+	if err := saveExtractedNote(ctx, tx, a, note, event, i.Key); err != nil {
+		return "", err
+	}
+	if memory.PrivateRequest(i.Value) {
+		if err := setMemoryVisibility(ctx, tx, a, 0, i.Key, "private_only"); err != nil {
+			return "", err
+		}
+	}
+	return "记下了。", recordMemoryCommand(ctx, tx, event, i.Key)
 }
 
 func retireMemoryFact(ctx context.Context, tx pgx.Tx, a AccessScope, key string) error {
+	if _, err := tx.Exec(ctx, `UPDATE jobs j SET status='cancelled',lease_owner=NULL,lease_until=NULL FROM events e
+		WHERE j.owner_id=e.id AND e.source_id=$1 AND e.thread_id=$2 AND e.actor_id=$3 AND j.kind='a5_extract'
+		AND j.memory_key=$4 AND j.status IN ('queued','running')`, a.Source, a.Thread, a.Actor, key); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `INSERT INTO memory_hidden_events
 		SELECT DISTINCT me.event_id FROM memory_evidence me JOIN user_memories m ON m.id=me.memory_id
 		WHERE m.source_id=$1 AND m.thread_id=$2 AND m.subject=$3 AND m.fact_key=$4 AND m.active ON CONFLICT DO NOTHING`, a.Source, a.Thread, a.Actor, key); err != nil {

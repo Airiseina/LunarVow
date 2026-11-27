@@ -13,6 +13,8 @@ type Extraction struct {
 	Scope              AccessScope
 	Text               string
 	Note               memory.Note
+	Input              memory.Input
+	Decision           memory.Decision
 	requestedKey       string
 	Fence              int64
 }
@@ -26,8 +28,32 @@ func (s *QQStore) ExtractionActive(ctx context.Context, x *Extraction) bool {
 }
 
 func (s *QQStore) ClaimExtraction(ctx context.Context, owner string) (*Extraction, error) {
-	// An uncertain model attempt is not automatically resent.
-	if _, err := s.Pool.Exec(ctx, `UPDATE jobs j SET status='failed',lease_owner=NULL,lease_until=NULL
+	return s.claimExtraction(ctx, owner, "")
+}
+func (s *QQStore) ClaimTurnExtraction(ctx context.Context, owner string, t *Turn) (*Extraction, error) {
+	var event string
+	err := s.Pool.QueryRow(ctx, `SELECT e.id::text FROM jobs j JOIN events e ON e.id=j.owner_id
+		WHERE e.source_id=$1 AND e.thread_id=$2 AND e.actor_id=$3 AND j.kind='a5_extract'
+		AND (j.status='queued' OR (j.status='running' AND j.lease_until<=now()))
+		AND e.seq BETWEEN (SELECT seq FROM events WHERE id=$4) AND $5 ORDER BY e.seq LIMIT 1`,
+		s.SourceID, t.Thread, t.Message.Actor, t.Event, t.Watermark).Scan(&event)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.claimExtraction(ctx, owner, event)
+}
+func (s *QQStore) TurnExtractionRunning(ctx context.Context, t *Turn) bool {
+	var running bool
+	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM jobs j JOIN events e ON e.id=j.owner_id
+		WHERE e.source_id=$1 AND e.thread_id=$2 AND e.actor_id=$3 AND j.kind='a5_extract' AND j.status='running'
+		AND e.seq BETWEEN (SELECT seq FROM events WHERE id=$4) AND $5)`, s.SourceID, t.Thread, t.Message.Actor, t.Event, t.Watermark).Scan(&running)
+	return err == nil && running
+}
+func (s *QQStore) claimExtraction(ctx context.Context, owner, event string) (*Extraction, error) {
+	if _, err := s.Pool.Exec(ctx, `UPDATE jobs j SET status=CASE WHEN attempt<max_attempts THEN 'queued' ELSE 'failed' END,lease_owner=NULL,lease_until=NULL
  WHERE j.kind='a5_extract' AND j.status='running' AND j.lease_until<=now()
  AND EXISTS(SELECT 1 FROM events e WHERE e.id=j.owner_id AND e.source_id=$1)`, s.SourceID); err != nil {
 		return nil, err
@@ -37,13 +63,17 @@ func (s *QQStore) ClaimExtraction(ctx context.Context, owner string) (*Extractio
    SELECT j.id FROM jobs j JOIN events e ON e.id=j.owner_id JOIN sources s ON s.id=e.source_id
    WHERE j.kind='a5_extract' AND j.status='queued' AND j.run_after<=now() AND e.source_id=$1 AND s.enabled
      AND `+eligibleMemoryEvent+`
+     AND ($3::uuid IS NULL OR e.id=$3)
+     AND ($3::uuid IS NOT NULL OR (NOT e.chat_pending AND NOT EXISTS(
+       SELECT FROM turns tr JOIN events first ON first.id=tr.input_event_id WHERE tr.thread_id=e.thread_id
+       AND tr.status='running' AND e.seq BETWEEN first.seq AND tr.input_watermark)))
    ORDER BY j.created_at,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
  ), claimed AS (
    UPDATE jobs j SET status='running',lease_owner=$2,lease_until=now()+interval '16 seconds',
    fence=fence+1,attempt=attempt+1 FROM pick p WHERE j.id=p.id RETURNING j.id,j.owner_id,j.fence,j.memory_key
  ) SELECT j.id::text,e.id::text,e.thread_id::text,e.actor_id,t.kind,coalesce(c.text_body,q.text_body),j.fence,coalesce(j.memory_key,'')
   FROM claimed j JOIN events e ON e.id=j.owner_id JOIN threads t ON t.id=e.thread_id
-  JOIN qq_messages q ON q.event_id=e.id LEFT JOIN conversation_messages_cold c ON c.event_id=e.id`, s.SourceID, owner).
+  JOIN qq_messages q ON q.event_id=e.id LEFT JOIN conversation_messages_cold c ON c.event_id=e.id`, s.SourceID, owner, emptyUUID(event)).
 		Scan(&x.Job, &x.Event, &x.Scope.Thread, &x.Scope.Actor, &x.Scope.Kind, &x.Text, &x.Fence, &x.requestedKey)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -51,7 +81,8 @@ func (s *QQStore) ClaimExtraction(ctx context.Context, owner string) (*Extractio
 	if err != nil {
 		return nil, err
 	}
-	return x, nil
+	x.Input, err = memoryInput(ctx, s.Pool, x.Scope, x.Event, x.Text)
+	return x, err
 }
 func (s *QQStore) CompleteExtraction(ctx context.Context, x *Extraction, accept bool, modelErr error) error {
 	tx, err := s.Pool.Begin(ctx)
@@ -66,12 +97,22 @@ func (s *QQStore) CompleteExtraction(ctx context.Context, x *Extraction, accept 
 	if modelErr != nil {
 		status, accept = "failed", false
 	}
+	key := x.Decision.Key
+	if x.Decision.MemoryID != 0 {
+		for _, fact := range x.Input.Facts {
+			if fact.ID == x.Decision.MemoryID {
+				key = fact.Key
+				break
+			}
+		}
+	}
 	tag, err := tx.Exec(ctx, `UPDATE jobs SET status=$4,lease_owner=NULL,lease_until=NULL
-    WHERE id=$1 AND lease_owner=$2 AND fence=$3 AND status='running' AND lease_until>clock_timestamp()`, x.Job, x.Worker, x.Fence, status)
+	,memory_key=coalesce(nullif($5,''),memory_key)
+    WHERE id=$1 AND lease_owner=$2 AND fence=$3 AND status='running' AND lease_until>clock_timestamp()`, x.Job, x.Worker, x.Fence, status, key)
 	if err != nil || tag.RowsAffected() == 0 {
 		return err
 	}
-	if !accept || x.Note.Key == "" {
+	if !accept {
 		return tx.Commit(ctx)
 	}
 	if _, err = currentMemory(ctx, tx, x.Scope, true); err != nil {
@@ -84,7 +125,12 @@ func (s *QQStore) CompleteExtraction(ctx context.Context, x *Extraction, accept 
 		return err
 	}
 	if eligible {
-		if err = saveExtractedNote(ctx, tx, x.Scope, x.Note, x.Event, x.requestedKey); err != nil {
+		if x.Decision.Action != "" {
+			err = applyMemoryDecision(ctx, tx, x.Scope, x.Event, x.Decision, x.Input)
+		} else if x.Note.Key != "" {
+			err = saveExtractedNote(ctx, tx, x.Scope, x.Note, x.Event, x.requestedKey)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -92,8 +138,15 @@ func (s *QQStore) CompleteExtraction(ctx context.Context, x *Extraction, accept 
 }
 func queueExtraction(ctx context.Context, tx pgx.Tx, event, key string) error {
 	_, err := tx.Exec(ctx, `INSERT INTO jobs(kind,owner_kind,owner_id,status,max_attempts,dedup_key,memory_key)
-		VALUES('a5_extract','event',$1,'queued',1,$2,nullif($3,'')) ON CONFLICT(dedup_key) DO NOTHING`, event, "memory-extract:"+event, key)
+		VALUES('a5_extract','event',$1,'queued',2,$2,nullif($3,'')) ON CONFLICT(dedup_key) DO NOTHING`, event, "memory-extract:"+event, key)
 	return err
+}
+
+func emptyUUID(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
 }
 
 func saveExtractedNote(ctx context.Context, tx pgx.Tx, a AccessScope, n memory.Note, event, requestedKey string) error {

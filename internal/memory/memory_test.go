@@ -14,8 +14,8 @@ func TestMemoryCommandsDoNotGrantAccess(t *testing.T) {
 			t.Errorf("%q created a fact in the mock classifier", text)
 		}
 	}
-	if _, keep := LocalNote("记住：便签=早安", "event"); keep {
-		t.Fatal("a name alone forced the fallback classifier to keep a greeting")
+	if n, keep := LocalNote("记住：便签=早安", "event"); !keep || n.Body != "早安" {
+		t.Fatal("an explicitly named fact was rejected")
 	}
 }
 

@@ -23,18 +23,6 @@ func Greeting(s string) bool {
 }
 func Parse(s string) (Intent, bool) {
 	s = strings.TrimSpace(s)
-	if text, ok := strings.CutPrefix(strings.TrimRight(s, "。！"), "我的"); ok {
-		for _, v := range []struct{ suffix, kind string }{{"只在私聊提", "private"}, {"不要在群里提", "private"}, {"也可以在群里提", "resume"}} {
-			if key, ok := strings.CutSuffix(text, v.suffix); ok {
-				return Intent{Kind: v.kind, Key: Normalize(strings.Trim(key, " 「」“”"))}, true
-			}
-		}
-	}
-	for _, phrase := range []struct{ prefix, kind string }{{"别在群里提我的", "private"}, {"只在私聊提我的", "private"}, {"可以在群里提我的", "resume"}, {"别在群里提", "private"}, {"不要在群里提", "private"}, {"只在私聊提", "private"}, {"可以在群里提", "resume"}} {
-		if key, ok := strings.CutPrefix(s, phrase.prefix); ok {
-			return Intent{Kind: phrase.kind, Key: Normalize(strings.Trim(key, " 「」。“”！"))}, true
-		}
-	}
 	for _, p := range []struct{ prefix, kind string }{
 		{"记住", "put"}, {"更正记忆", "correct"}, {"忘记", "forget"}, {"查看记忆", "read_fact"},
 		{"临时资料", "file"}, {"查看资料", "read"}, {"保留资料", "keep"}, {"删除资料", "delete"},

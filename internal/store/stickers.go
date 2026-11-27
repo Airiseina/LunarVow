@@ -14,6 +14,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"net/http"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"lunarvow/internal/qq"
@@ -32,8 +33,10 @@ type Sticker struct {
 }
 
 func validStickerTag(tag string) bool {
-	return tag == "庆祝" || tag == "安慰" || tag == "无语"
+	return sticker.ValidTag(tag)
 }
+
+var StickerTags = sticker.Tags
 
 func (l Library) stickerScope(ctx context.Context, tx pgx.Tx, kind, target string) (source, thread string, err error) {
 	if err = tx.QueryRow(ctx, `SELECT id::text FROM sources WHERE kind='qq_onebot11' AND account_id=$1 AND enabled`, l.Account).Scan(&source); err != nil {
@@ -313,7 +316,7 @@ func (s *QQStore) saveStickerReference(ctx context.Context, tx pgx.Tx, event, th
 func (s *QQStore) bookmarkSticker(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread, tag string) error {
 	reply := func(body string) error { return s.participationReply(ctx, tx, m, event, thread, body) }
 	if !validStickerTag(tag) || m.ReplyID == "" {
-		return reply("请引用同会话的表情或图片，并使用「庆祝」「安慰」或「无语」标签。")
+		return reply("请引用同会话的表情或图片，并指定标签：" + strings.Join(sticker.Tags, "、") + "。")
 	}
 	var origin string
 	var raw []byte
@@ -369,8 +372,9 @@ func (s *QQStore) chooseSticker(ctx context.Context, tx pgx.Tx, t *Turn, reply s
 	if err = tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1,603))`, s.SourceID).Scan(&lock); err != nil || !lock {
 		return
 	}
-	err = tx.QueryRow(ctx, `SELECT m.id,m.revision FROM qq_media_items m JOIN qq_media_scopes scope ON scope.thread_id=$2 AND scope.send
-      WHERE m.source_id=$1 AND m.state='ready' AND m.tag=$4 AND coalesce(m.platform_ref->>'type','')<>'image'
+	err = tx.QueryRow(ctx, `SELECT m.id,m.revision FROM qq_media_items m
+      WHERE m.source_id=$1 AND (m.thread_id IS NULL OR m.thread_id=$2) AND m.state='ready' AND m.tag=$4 AND coalesce(m.platform_ref->>'type','')<>'image'
+      AND NOT EXISTS(SELECT FROM qq_media_scopes scope WHERE scope.thread_id=$2 AND NOT scope.send)
       AND NOT EXISTS(SELECT 1 FROM qq_relations r WHERE r.source_id=$1 AND r.actor_id=$3 AND r.media_optout)
       AND (m.asset_key LIKE 'sha:%' OR EXISTS(SELECT 1 FROM qq_media_origins r WHERE r.media_id=m.id
         AND NOT EXISTS(SELECT 1 FROM memory_hidden_events h WHERE h.event_id=r.event_id)))
@@ -379,7 +383,7 @@ func (s *QQStore) chooseSticker(ctx context.Context, tx pgx.Tx, t *Turn, reply s
         AND (a.created_at>now()-interval '2 minutes' OR (a.qq_media_id=m.id AND a.created_at>now()-interval '30 minutes')))
       AND (SELECT count(*) FROM actions a JOIN outbox o ON o.action_id=a.id WHERE a.source_id=$1 AND a.qq_media_id IS NOT NULL
         AND a.created_at>now()-interval '10 minutes' AND o.status IN ('pending','sending','confirmed','unknown','needs_attention'))<10
-      ORDER BY (m.thread_id=$2) DESC NULLS LAST,m.id LIMIT 1`, s.SourceID, t.Thread, t.Message.Actor, tag).Scan(&id, &version)
+      ORDER BY (m.thread_id=$2) DESC NULLS LAST,random() LIMIT 1`, s.SourceID, t.Thread, t.Message.Actor, tag).Scan(&id, &version)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = nil
 	}
@@ -395,9 +399,9 @@ func (s *QQStore) StickerSegment(ctx context.Context, d *QQDelivery, p qq.Policy
 	var raw, platform []byte
 	var face, hash string
 	err := s.Pool.QueryRow(ctx, `SELECT b.body,COALESCE(m.face_id,''),COALESCE(b.sha256,''),m.platform_ref FROM qq_media_items m
-      JOIN qq_media_scopes scope ON scope.thread_id=$3 AND scope.send
       LEFT JOIN qq_media_blobs b ON b.sha256=m.blob_sha
-      WHERE m.id=$1 AND m.revision=$2 AND m.source_id=$4 AND m.state='ready'
+      WHERE m.id=$1 AND m.revision=$2 AND m.source_id=$4 AND m.state='ready' AND (m.thread_id IS NULL OR m.thread_id=$3)
+      AND NOT EXISTS(SELECT FROM qq_media_scopes scope WHERE scope.thread_id=$3 AND NOT scope.send)
       AND NOT EXISTS(SELECT 1 FROM events e JOIN qq_relations r ON r.source_id=e.source_id AND r.actor_id=e.actor_id
         WHERE e.id=$5 AND r.media_optout)
       AND (m.asset_key LIKE 'sha:%' OR EXISTS(SELECT 1 FROM qq_media_origins r WHERE r.media_id=m.id

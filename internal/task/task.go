@@ -44,6 +44,23 @@ func MayNeedLookup(text string) bool {
 			}
 		}
 	}
+	question := false
+	for _, cue := range []string{"?", "？", "吗", "么", "谁", "什么", "哪", "几", "多少", "如何", "怎样", "怎么", "是否"} {
+		question = question || strings.Contains(text, cue)
+	}
+	if !question {
+		return false
+	}
+	for _, subjective := range []string{"你喜欢", "你今年喜欢", "你觉得", "你开心", "让你开心", "要不要一起", "什么时候再聊", "你最近怎么样", "你最近好吗", "你最近在忙什么"} {
+		if strings.Contains(text, subjective) {
+			return false
+		}
+	}
+	for _, cue := range []string{"最近", "近期", "今天", "这周", "本周", "今年", "现在", "当前", "新版", "版本", "更新", "发布", "上映", "获奖", "奖项", "比赛", "赛事", "新闻", "消息", "进展"} {
+		if strings.Contains(text, cue) {
+			return true
+		}
+	}
 	return false
 }
 

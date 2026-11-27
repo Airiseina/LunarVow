@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -28,9 +30,15 @@ func cdn(raw string) string {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" || u.Path == "" {
 		return ""
 	}
-	switch u.Host {
-	case "multimedia.nt.qq.com.cn", "gchat.qpic.cn", "c2cpicdw.qpic.cn", "gxh.vip.qq.com":
-	default:
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	official := false
+	for _, domain := range []string{"qq.com", "qq.com.cn", "qpic.cn", "gtimg.cn"} {
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			official = true
+			break
+		}
+	}
+	if !official {
 		return ""
 	}
 	u.Scheme = "https"
@@ -98,6 +106,41 @@ func Download(ctx context.Context, client *http.Client, ref qq.Segment, resolve 
 	// Never forward a signed QQ URL to a redirect target.
 	c := *client
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	transport, ok := c.Transport.(*http.Transport)
+	if c.Transport == nil {
+		transport = http.DefaultTransport.(*http.Transport)
+		ok = true
+	}
+	if ok {
+		safe := transport.Clone()
+		safe.Proxy = nil
+		safe.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil {
+				return nil, err
+			}
+			for _, ip := range addresses {
+				ip = ip.Unmap()
+				if !publicIP(ip) {
+					return nil, errors.New("non-public QQ image address")
+				}
+			}
+			dialer := net.Dialer{}
+			for _, ip := range addresses {
+				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+			}
+			return nil, errors.New("QQ image host unavailable")
+		}
+		c.Transport = safe
+		defer safe.CloseIdleConnections()
+	}
 	res, err := c.Do(req)
 	if err != nil {
 		return nil, errors.New("QQ image unavailable")
@@ -111,4 +154,9 @@ func Download(ctx context.Context, client *http.Client, ref qq.Segment, resolve 
 		return nil, errors.New("invalid QQ image size")
 	}
 	return body, nil
+}
+
+func publicIP(ip netip.Addr) bool {
+	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() &&
+		!netip.MustParsePrefix("100.64.0.0/10").Contains(ip.Unmap())
 }

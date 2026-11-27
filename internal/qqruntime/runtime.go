@@ -207,14 +207,13 @@ func (r Runtime) extractLoop(ctx context.Context, ledger *store.QQStore) {
 		}
 		active := func(ctx context.Context) bool { return ledger.ExtractionActive(ctx, x) }
 		call, stop := context.WithTimeout(ctx, 10*time.Second)
-		var keep bool
-		x.Note, keep, err = r.Chat.ExtractNote(call, x.Event, x.Text, active)
+		x.Decision, err = r.Chat.AnalyzeMemory(call, x.Event, x.Input, active)
 		stop()
 		if err != nil {
 			r.Log.Warn("memory extraction failed", "code", model.Code(err))
 		}
 		db, cancel = context.WithTimeout(ctx, 2*time.Second)
-		if finishErr := ledger.CompleteExtraction(db, x, keep, err); finishErr != nil && ctx.Err() == nil {
+		if finishErr := ledger.CompleteExtraction(db, x, err == nil, err); finishErr != nil && ctx.Err() == nil {
 			r.Log.Warn("cannot finish memory extraction", "code", "database_unavailable")
 		}
 		cancel()

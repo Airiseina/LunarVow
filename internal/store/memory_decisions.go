@@ -1,0 +1,194 @@
+package store
+
+import (
+	"context"
+	"errors"
+
+	"github.com/jackc/pgx/v5"
+	"lunarvow/internal/memory"
+)
+
+type memoryReader interface {
+	taskQuery
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}
+
+func memoryInput(ctx context.Context, q memoryReader, a AccessScope, event, text string) (memory.Input, error) {
+	in := memory.Input{Text: text}
+	rows, err := q.Query(ctx, `SELECT e.id::text,c.role,left(c.text_body,800) FROM conversation_messages c JOIN events e ON e.id=c.event_id
+		WHERE e.source_id=$1 AND e.thread_id=$2 AND e.actor_id=$3 AND c.seq<(SELECT seq FROM events WHERE id=$4)
+		AND `+eligibleMemoryEvent+` AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id)
+		ORDER BY c.seq DESC,(c.role='assistant') DESC LIMIT 8`, a.Source, a.Thread, a.Actor, event)
+	if err != nil {
+		return in, err
+	}
+	for rows.Next() {
+		var v memory.Statement
+		if err = rows.Scan(&v.Event, &v.Role, &v.Text); err != nil {
+			rows.Close()
+			return in, err
+		}
+		in.History = append(in.History, v)
+	}
+	rows.Close()
+	if rows.Err() != nil {
+		return in, rows.Err()
+	}
+	for i, j := 0, len(in.History)-1; i < j; i, j = i+1, j-1 {
+		in.History[i], in.History[j] = in.History[j], in.History[i]
+	}
+	rows, err = q.Query(ctx, `SELECT m.id,m.revision,m.fact_key,left(m.full_body,240) FROM memory_fact_contents m
+		WHERE source_id=$1 AND thread_id=$2 AND subject=$3 AND active AND `+admittedMemoryFact+`
+		AND (($4='dm' AND visibility='PRIVATE') OR ($4='group' AND visibility='GROUP_ONLY' AND visibility_level='chat_shareable'))
+		ORDER BY valid_from DESC,id DESC LIMIT 80`, a.Source, a.Thread, a.Actor, a.Kind)
+	if err != nil {
+		return in, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var v memory.KnownFact
+		if err = rows.Scan(&v.ID, &v.Revision, &v.Key, &v.Body); err != nil {
+			return in, err
+		}
+		in.Facts = append(in.Facts, v)
+	}
+	return in, rows.Err()
+}
+
+func recordMemoryCommand(ctx context.Context, tx pgx.Tx, event, key string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO jobs(kind,owner_kind,owner_id,status,max_attempts,dedup_key,memory_key)
+		VALUES('a5_extract','event',$1,'completed',2,$2,nullif($3,'')) ON CONFLICT(dedup_key) DO NOTHING`, event, "memory-extract:"+event, key)
+	return err
+}
+
+// Called by ingress while its short transaction holds the conversation lock.
+func (s *QQStore) observeMemory(ctx context.Context, tx pgx.Tx, a AccessScope, event, text string) error {
+	if !memory.CanClassify(text) {
+		return nil
+	}
+	eligible, err := s.memoryEligible(ctx, tx, event)
+	if err != nil || !eligible {
+		return err
+	}
+	in, err := memoryInput(ctx, tx, a, event, text)
+	if err != nil {
+		return err
+	}
+	d := memory.LocalDecision(in)
+	if !s.Memory.ClassifyConversations || memory.PrivateRequest(text) || memory.ShareRequest(text) {
+		if d.Action != "none" {
+			if err = applyMemoryDecision(ctx, tx, a, event, d, in); err != nil {
+				return err
+			}
+			return recordMemoryCommand(ctx, tx, event, d.Key)
+		}
+		if !s.Memory.ClassifyConversations {
+			return recordMemoryCommand(ctx, tx, event, "")
+		}
+	}
+	return queueExtraction(ctx, tx, event, "")
+}
+
+func setMemoryVisibility(ctx context.Context, tx pgx.Tx, a AccessScope, id int64, key, level string) error {
+	if a.Kind != "dm" {
+		return nil
+	}
+	var body string
+	err := tx.QueryRow(ctx, `SELECT m.id,m.fact_key,m.full_body FROM memory_fact_contents m
+		WHERE source_id=$1 AND thread_id=$2 AND subject=$3 AND visibility='PRIVATE' AND active AND `+admittedMemoryFact+`
+		AND (($4::bigint>0 AND id=$4) OR ($4=0 AND fact_key=$5)) ORDER BY id DESC LIMIT 1`,
+		a.Source, a.Thread, a.Actor, id, key).Scan(&id, &key, &body)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if memory.HardSensitive(key + "=" + body) {
+		level = "private_only"
+	}
+	if level == "private_only" {
+		_, err = tx.Exec(ctx, `INSERT INTO memory_suppressions(source_id,thread_id,subject,fact_key,restriction)
+			VALUES($1,$2,$3,$4,'private') ON CONFLICT(source_id,thread_id,subject,fact_key)
+			DO UPDATE SET restriction='private'`, a.Source, a.Thread, a.Actor, key)
+	} else {
+		_, err = tx.Exec(ctx, `DELETE FROM memory_suppressions WHERE source_id=$1 AND thread_id=$2 AND subject=$3 AND fact_key=$4 AND restriction='private'`, a.Source, a.Thread, a.Actor, key)
+	}
+	if err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `UPDATE user_memories SET visibility_level=$2 WHERE id=$1 AND visibility_level<>$2`, id, level)
+	if err == nil && tag.RowsAffected() == 0 {
+		_, err = tx.Exec(ctx, `SELECT bump_memory_scope($1,'subject:'||$2::text)`, a.Source, a.Actor)
+	}
+	return err
+}
+
+func applyMemoryDecision(ctx context.Context, tx pgx.Tx, a AccessScope, event string, d memory.Decision, in memory.Input) error {
+	if d.Action == "none" {
+		return nil
+	}
+	if d.MemoryID != 0 {
+		var found bool
+		for _, fact := range in.Facts {
+			if fact.ID == d.MemoryID {
+				var current bool
+				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM user_memories WHERE id=$1 AND revision=$2 AND active)`, fact.ID, fact.Revision).Scan(&current); err != nil {
+					return err
+				}
+				if !current {
+					return nil
+				}
+				d.Key = fact.Key
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil
+		}
+	}
+	var superseded bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM jobs j JOIN events newer ON newer.id=j.owner_id
+		JOIN events original ON original.id=$4 WHERE newer.source_id=$1 AND newer.thread_id=$2 AND newer.actor_id=$3
+		AND newer.seq>original.seq AND j.kind='a5_extract' AND j.memory_key=$5 AND j.status='completed')`,
+		a.Source, a.Thread, a.Actor, event, d.Key).Scan(&superseded); err != nil {
+		return err
+	}
+	if superseded {
+		return nil
+	}
+	switch d.Action {
+	case "set_visibility":
+		return setMemoryVisibility(ctx, tx, a, d.MemoryID, d.Key, d.Visibility)
+	case "forget":
+		if err := retireMemoryFact(ctx, tx, a, d.Key); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO memory_suppressions(source_id,thread_id,subject,fact_key,restriction)
+			VALUES($1,$2,$3,$4,'forget') ON CONFLICT(source_id,thread_id,subject,fact_key) DO UPDATE SET restriction='forget'`, a.Source, a.Thread, a.Actor, d.Key)
+		return err
+	case "upsert":
+		n := memory.Describe(d.Key, d.Value, event)
+		n.Public = d.Visibility == "chat_shareable" && !memory.HardSensitive(d.Key+"="+d.Value)
+		if d.Private {
+			if _, err := tx.Exec(ctx, `INSERT INTO memory_suppressions(source_id,thread_id,subject,fact_key,restriction)
+				VALUES($1,$2,$3,$4,'private') ON CONFLICT DO NOTHING`, a.Source, a.Thread, a.Actor, d.Key); err != nil {
+				return err
+			}
+		}
+		requested := ""
+		if d.MemoryID != 0 {
+			requested = d.Key
+		}
+		if err := saveExtractedNote(ctx, tx, a, n, event, requested); err != nil {
+			return err
+		}
+		if d.Private {
+			_, err := tx.Exec(ctx, `SELECT bump_memory_scope($1,'subject:'||$2::text)`, a.Source, a.Actor)
+			return err
+		}
+		return nil
+	}
+	return nil
+}

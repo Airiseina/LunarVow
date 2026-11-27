@@ -25,7 +25,7 @@ var stickersPage = template.Must(template.New("stickers").Parse(`<!doctype html>
 <label>会话 <select name="kind"><option value="group">群聊</option><option value="dm">私聊</option></select></label>
 <label>群号或好友 QQ <input name="target" required inputmode="numeric"></label>
 <label><input type="checkbox" name="collect" value="yes">收录本会话的表情和图片候选</label>
-<label><input type="checkbox" name="send" value="yes">发送应景表情</label>
+<label><input type="checkbox" name="send" value="yes" checked>发送应景表情</label>
 <button>保存会话设置</button>
 </form>
 <h2>上传素材</h2>
@@ -34,7 +34,7 @@ var stickersPage = template.Must(template.New("stickers").Parse(`<!doctype html>
 <label>素材 <input type="file" name="file" accept="image/png,image/jpeg,image/gif" required></label>
 <label>来源 <select name="kind"><option value="dm">好友私聊</option><option value="group">群聊</option><option value="public">通用素材</option></select></label>
 <label>群号或好友 QQ（公开留空） <input name="target" inputmode="numeric"></label>
-<label>标签 <select name="tag"><option>庆祝</option><option>安慰</option><option>无语</option></select></label>
+<label>标签 <select name="tag">{{range .Tags}}<option>{{.}}</option>{{end}}</select></label>
 <button>上传</button>
 </form>
 <h2>素材记录</h2>
@@ -43,7 +43,7 @@ var stickersPage = template.Must(template.New("stickers").Parse(`<!doctype html>
 {{if .VisionState}} · 视觉 {{.VisionState}}{{if .Suggestion}} · 建议 {{.Suggestion}}{{end}}{{end}}
 {{if ne .State "revoked"}}<form method="post" action="/stickers/update">
 <input type="hidden" name="csrf" value="{{$.Token}}"><input type="hidden" name="id" value="{{.ID}}">
-<label>标签 <select name="tag"><option>庆祝</option><option>安慰</option><option>无语</option></select></label>
+<label>标签 <select name="tag">{{range $.Tags}}<option>{{.}}</option>{{end}}</select></label>
 <button name="command" value="tag">更新标签</button><button name="command" value="revoke">撤回素材</button>
 </form>{{end}}</li>{{else}}<li>暂无素材</li>{{end}}</ul></html>`))
 
@@ -62,7 +62,8 @@ func registerStickers(admin *gin.RouterGroup, library *store.Library) {
 		_ = stickersPage.Execute(c.Writer, struct {
 			Token string
 			Rows  []store.Sticker
-		}{token, rows})
+			Tags  []string
+		}{token, rows, store.StickerTags})
 	})
 	admin.GET("/stickers/:id/image", func(c *gin.Context) {
 		id, err := strconv.ParseInt(c.Param("id"), 10, 64)

@@ -42,6 +42,9 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 	}
 	var input []model.Message
 	if err == nil && permitted {
+		cancel()
+		w.analyzeMemory(run, ledger, t)
+		db, cancel = context.WithTimeout(run, 5*time.Second)
 		input, err = ledger.PrepareContext(db, t)
 		if len(input) > 0 && t.Proactive && t.Message.Kind == "group" {
 			input = append([]model.Message{{Role: "system", Text: "这是一次可选的群聊插话。结合当前发言者和话题判断是否值得接话。如果已经有人回答、涉及隐私或没有合适回应，只输出「保持沉默」。"}}, input...)
@@ -89,9 +92,7 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 	case len(input) == 0:
 		code = "empty_input"
 	default:
-		if !t.Proactive {
-			input = w.withImages(run, ledger, t, input, active)
-		}
+		input = w.withImages(run, ledger, t, input, active)
 		text, err = w.Gateway.Chat(run, t.ID, input, active)
 		code = model.Code(err)
 	}
@@ -113,6 +114,40 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 	defer cancel()
 	if err = ledger.FinishTurn(db, t, text, code, w.Policy); err != nil {
 		w.Log.Warn("chat completion failed", "code", "database_unavailable")
+	}
+}
+
+func (w Worker) analyzeMemory(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
+	for ctx.Err() == nil {
+		call, stop := context.WithTimeout(ctx, 12*time.Second)
+		x, err := ledger.ClaimTurnExtraction(call, "chat-memory:"+t.ID, t)
+		if err != nil {
+			stop()
+			return
+		}
+		if x == nil {
+			running := ledger.TurnExtractionRunning(call, t)
+			stop()
+			if !running {
+				return
+			}
+			timer := time.NewTimer(100 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			continue
+		}
+		x.Decision, err = w.Gateway.AnalyzeMemory(call, x.Event, x.Input, func(c context.Context) bool { return ledger.ExtractionActive(c, x) })
+		stop()
+		db, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		err = ledger.CompleteExtraction(db, x, err == nil, err)
+		cancel()
+		if err != nil {
+			return
+		}
 	}
 }
 

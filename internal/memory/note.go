@@ -83,7 +83,7 @@ func LocalNote(text, event string) (Note, bool) {
 		return NaturalNote(i.Value, event)
 	}
 	if (i.Kind != "put" && i.Kind != "correct") || i.Key == "" || utf8.RuneCountInString(i.Key) > 50 ||
-		i.Value == "" || len(i.Value) > 1200 || Greeting(i.Value) || LocalOnly(i.Value) {
+		i.Value == "" || len(i.Value) > 1200 || LocalOnly(i.Value) {
 		return Note{}, false
 	}
 	n := Describe(i.Key, i.Value, event)
@@ -175,18 +175,14 @@ func LocalOnly(text string) bool {
 }
 
 var privateIdentifier = regexp.MustCompile(`(^|[^0-9])([1-9][0-9]{5}(18|19|20)[0-9]{2}(0[1-9]|1[0-2])([0-2][0-9]|3[01])[0-9]{3}[0-9Xx]|1[3-9][0-9]{9})([^0-9]|$)`)
-var secretValue = regexp.MustCompile(`(?i)(密码|口令|password|api[_ -]?key|token)\s*[:：=]\s*[^\s，。]+`)
+var secretValue = regexp.MustCompile(`(?i)(密码|口令|password|api[_ -]?key|token)\s*([:：=]|是|为)\s*[^\s，。]+`)
+var phoneNumber = regexp.MustCompile(`(^|[^0-9])(\+?86[ -]?)?1[3-9][0-9][ -]?[0-9]{4}[ -]?[0-9]{4}([^0-9]|$)`)
 
 // Only concrete identifiers, labeled credentials and direct privacy requests
 // override the model's visibility decision.
 func Sensitive(text string) bool {
-	if privateIdentifier.MatchString(text) || secretValue.MatchString(text) {
-		return true
-	}
-	for _, request := range []string{"替我保密", "帮我保密", "别在群里说", "不要在群里说", "别在群里提", "不要在群里提", "别告诉别人", "不要告诉别人"} {
-		if strings.Contains(text, request) {
-			return true
-		}
-	}
-	return false
+	return HardSensitive(text) || PrivateRequest(text)
+}
+func HardSensitive(text string) bool {
+	return privateIdentifier.MatchString(text) || phoneNumber.MatchString(text) || secretValue.MatchString(text)
 }

@@ -142,23 +142,36 @@ func TestA5MemoryScopesRevocationAndSummary(t *testing.T) {
 	finish(x, "未共享")
 	drain()
 
-	// Relaxing a personal preference cannot turn a bot-classified private fact into a public one.
+	// The friend can make an ordinary personal fact shareable in their own DM.
 	put(actor, "", "可以在群里提我的偏好")
+	x, _ = turn()
+	finish(x, "可以在聊到这件事时提起。")
+	drain()
 	put(actor, "39401", "我喜欢什么？")
 	x, msg = turn()
-	contextCheck(msg, "", "火锅旧事实")
+	contextCheck(msg, "火锅旧事实", "LOCAL_ONLY_NAME")
 	finish(x, "")
+	put(actor, "", "别在群里提我的偏好")
+	x, _ = turn()
+	finish(x, "只在我们私聊提。")
+	drain()
 	put(actor, "39401", "查看记忆：偏好")
 	if intQuery(`SELECT count(*) FROM outbox o JOIN actions a ON a.id=o.action_id JOIN threads t ON t.id=a.thread_id
 	    WHERE a.source_id=$1 AND t.group_id='39401' AND o.payload::text LIKE '%火锅旧事实%'`, ledger.SourceID) != 0 {
 		t.Fatal("direct memory read bypassed private_only in a group")
 	}
 	put(actor, "", "更正记忆：偏好=玩星露谷物语")
+	put(actor, "", "可以在群里提我的偏好")
+	x, _ = turn()
+	finish(x, "这件事可以聊。")
+	drain()
 	put(actor, "39401", "我喜欢什么？")
 	x, msg = turn()
 	contextCheck(msg, "星露谷物语", "LOCAL_ONLY_NAME")
 	// A different scope mutation must invalidate an already constructed prompt and result.
 	put(actor, "", "别在群里提我的偏好")
+	privateTurn, _ := turn()
+	finish(privateTurn, "")
 	finish(x, "WITHDRAWN_LATE")
 	if intQuery(`SELECT count(*) FROM turns WHERE id=$1 AND outcome_code='memory_scope_changed'`, x.ID) != 1 {
 		t.Fatal("in-flight generation was not invalidated")
@@ -244,9 +257,12 @@ func TestA5MemoryScopesRevocationAndSummary(t *testing.T) {
 		t.Fatal("forgotten memory returned from maintenance")
 	}
 	ledger.Memory.ClassifyConversations = true
-	put("29407", "", "记住：偏好=章鱼烧")
+	put("29407", "", "我喜欢章鱼烧。")
+	natural, _ := turn()
+	finish(natural, "")
+	drain()
 	job, err := ledger.ClaimExtraction(ctx, "extractor")
-	if err != nil || job == nil || job.Text != "记住：偏好=章鱼烧" {
+	if err != nil || job == nil || job.Text != "我喜欢章鱼烧。" {
 		t.Fatal("failed to claim a named proposal", err)
 	}
 	job.Note = memory.Describe("偏好", "章鱼烧", job.Event)
