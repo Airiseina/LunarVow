@@ -11,7 +11,39 @@ import (
 
 type Models struct{ Pool *pgxpool.Pool }
 
-var ErrModelRevision = errors.New("model revision unavailable or not probed")
+var ErrModelRevision = errors.New("model revision unavailable")
+
+// SaveAndActivate publishes a complete binding revision in one short transaction.
+func (s Models) SaveAndActivate(ctx context.Context, b model.Bindings, actor string) (int64, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	var previous, id int64
+	if err = tx.QueryRow(ctx, `SELECT COALESCE(revision_id,0) FROM model_active FOR UPDATE`).Scan(&previous); err != nil {
+		return 0, err
+	}
+	if err = tx.QueryRow(ctx, `INSERT INTO config_revisions(object_kind,object_key,previous_revision_id,actor_id,reason)
+		VALUES('model','bindings',NULLIF($1,0),$2,'save and activate') RETURNING id`, previous, actor).Scan(&id); err != nil {
+		return 0, err
+	}
+	data, err := json.Marshal(b)
+	if err != nil {
+		return 0, err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO model_revisions(id,bindings) VALUES($1,$2)`, id, data); err != nil {
+		return 0, err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE model_active SET revision_id=$1`, id); err != nil {
+		return 0, err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO audit_log(actor_id,operation,object_kind,object_key,before_revision_id,after_revision_id,reason)
+		VALUES($1,'activate','model','bindings',NULLIF($2,0),$3,'save and activate')`, actor, previous, id); err != nil {
+		return 0, err
+	}
+	return id, tx.Commit(ctx)
+}
 
 func (s Models) Active(ctx context.Context) (model.Revision, error) {
 	var rev model.Revision
@@ -75,7 +107,7 @@ func (s Models) Activate(ctx context.Context, id int64, actor string) error {
 	}
 	if id != 0 {
 		var tested bool
-		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM model_revisions WHERE id=$1 AND probed_at IS NOT NULL)`, id).Scan(&tested); err != nil {
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM model_revisions WHERE id=$1)`, id).Scan(&tested); err != nil {
 			return err
 		}
 		if !tested {

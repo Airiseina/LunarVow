@@ -83,7 +83,7 @@ func LocalNote(text, event string) (Note, bool) {
 		return NaturalNote(i.Value, event)
 	}
 	if (i.Kind != "put" && i.Kind != "correct") || i.Key == "" || utf8.RuneCountInString(i.Key) > 50 ||
-		i.Value == "" || len(i.Value) > 1200 || LocalOnly(i.Value) {
+		i.Value == "" || len(i.Value) > 1200 {
 		return Note{}, false
 	}
 	n := Describe(i.Key, i.Value, event)
@@ -157,21 +157,12 @@ func Classified(raw, source, event string) (Note, bool, error) {
 
 func CanClassify(line string) bool {
 	line = strings.TrimSpace(line)
-	return utf8.RuneCountInString(line) >= 3 && len(line) <= 1800 && !strings.HasPrefix(line, "/") && !Greeting(line) && !LocalOnly(line)
+	return utf8.RuneCountInString(line) >= 3 && len(line) <= 1800 && !strings.HasPrefix(line, "/") && !Greeting(line)
 }
 
 func NightWindow(now time.Time) (time.Time, bool) {
 	local := now.In(time.FixedZone("Asia/Shanghai", 8*60*60))
 	return time.Date(local.Year(), local.Month(), local.Day(), 5, 0, 0, 0, local.Location()), local.Hour() >= 3 && local.Hour() < 5
-}
-func LocalOnly(text string) bool {
-	text = strings.TrimSpace(text)
-	for _, prefix := range []string{"仅本地记住：", "仅本地记住:", "仅本地更正：", "仅本地更正:"} {
-		if strings.HasPrefix(text, prefix) {
-			return true
-		}
-	}
-	return false
 }
 
 var privateIdentifier = regexp.MustCompile(`(^|[^0-9])([1-9][0-9]{5}(18|19|20)[0-9]{2}(0[1-9]|1[0-2])([0-2][0-9]|3[01])[0-9]{3}[0-9Xx]|1[3-9][0-9]{9})([^0-9]|$)`)

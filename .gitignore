@@ -5,4 +5,8 @@
 /reports/
 /config.local.json
 /vendor/
+/web/admin/node_modules/
+/web/admin/*.tsbuildinfo
+/web/dist/assets/
+/web/dist/app.html
 /.agents/

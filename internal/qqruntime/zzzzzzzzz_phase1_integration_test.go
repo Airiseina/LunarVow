@@ -277,8 +277,9 @@ func TestPhaseOneRedlineAndMemoryGate(t *testing.T) {
 	if d, err := f.s.Claim(f.ctx, "phase1", f.p); d != nil || err != nil {
 		t.Fatal("outgoing redline leaked", err)
 	}
-	f.set("friend", stranger, 59)
+	f.set("friend", stranger, 58)
 	f.receive(9, stranger, "", "记住：爱好=旧偏好", false, qq.GroupRoster{}, true)
+	f.replyNaturally()
 	f.confirm()
 	f.receive(10, stranger, "", "我喜欢芒果。", false, qq.GroupRoster{}, true)
 	f.finish(f.turn(false, true), "")
@@ -290,6 +291,7 @@ func TestPhaseOneRedlineAndMemoryGate(t *testing.T) {
 		t.Fatal("low-score events were promoted after reaching 60")
 	}
 	f.receive(11, stranger, "", "记住：爱好=新偏好", false, qq.GroupRoster{}, true)
+	f.replyNaturally()
 	f.confirm()
 	f.receive(12, stranger, "", "我喜欢什么？", false, qq.GroupRoster{}, true)
 	x := f.turn(false, true)

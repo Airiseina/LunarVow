@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LunarVow 回复质量</title>
+<style>body{font:16px system-ui,sans-serif;margin:2rem auto;padding:0 1rem;max-width:70rem;color:#182230}table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.5rem;border-bottom:1px solid #d8dfe6}input,select,button{font:inherit;padding:.35rem}form{margin:.5rem 0}</style>
+<nav><a href="/">状态页</a> · <a href="/models">模型配置</a></nav>
+<h1>回复质量与相处习惯</h1>
+<p>RSI 总开关：{{if .Settings.Enabled}}开启{{else}}关闭{{end}}。夜间最多评判 20 条，主动发言快评失败时保留原回复。普通私聊和群 @ 不经过快评。</p>
+<form method="post" action="/rsi"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="op" value="settings">
+<p><label>自动应用通用风格（当前 {{.Settings.AutoApplyGlobal}}） <select name="auto"><option value="default" {{if eq .Settings.AutoOverride "default"}}selected{{end}}>跟随部署配置</option><option value="true" {{if eq .Settings.AutoOverride "true"}}selected{{end}}>开启</option><option value="false" {{if eq .Settings.AutoOverride "false"}}selected{{end}}>关闭</option></select></label></p>
+<p><label>主动发言快评（当前 {{.Settings.ProactiveGate}}） <select name="gate"><option value="default" {{if eq .Settings.GateOverride "default"}}selected{{end}}>跟随部署配置</option><option value="true" {{if eq .Settings.GateOverride "true"}}selected{{end}}>开启</option><option value="false" {{if eq .Settings.GateOverride "false"}}selected{{end}}>关闭</option></select></label></p><button>保存运行设置</button></form>
+<h2>通用风格规则</h2><p>至少三个独立源事件支持后可启用。最多五条、共三百字；规则仅影响新发起的回复。</p>
+<table><tr><th>规则</th><th>支持数</th><th>状态</th><th>操作</th></tr>
+{{range .Rules}}<tr><td>{{.Key}}：{{if .Body}}{{.Body}}{{else}}尚无可发布的通用规则{{end}}</td><td>{{.Support}}</td><td>{{.State}}</td><td><form method="post" action="/rsi"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="key" value="{{.Key}}">{{if and (ge .Support 3) .Body}}<button name="op" value="active">启用</button>{{end}} <button name="op" value="disabled">停用</button></form></td></tr>{{else}}<tr><td colspan="4">暂无规则。</td></tr>{{end}}</table>
+<h2>风格版本回滚</h2><form method="post" action="/rsi"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="op" value="rollback"><select name="revision"><option value="0">基础人设（无风格补丁）</option>{{range .Revisions}}<option value="{{.}}">#{{.}}</option>{{end}}</select> <button>恢复此版本</button></form>
+<h2>近期评判</h2><table><tr><th>时间 / 样本</th><th>反馈</th><th>自然 / 分寸 / 贴合 / 节奏</th><th>结论与经验</th></tr>
+{{range .Evaluations}}<tr><td>{{.Created}} / {{.ID}}</td><td>{{.Signal}} {{.Error}}</td><td>{{.Card.Naturalness}} / {{.Card.SocialTiming}} / {{.Card.Grounding}} / {{.Card.Rhythm}}</td><td>{{.Card.Verdict}} / {{.Card.Scope}}：{{.Card.LessonBody}}</td></tr>{{else}}<tr><td colspan="4">暂无评判。</td></tr>{{end}}</table>
+</html>

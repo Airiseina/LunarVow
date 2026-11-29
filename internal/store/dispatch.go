@@ -2,10 +2,10 @@ package store
 
 import (
 	"context"
+	"log/slog"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
-	"lunarvow/internal/memory"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/task"
 )
@@ -55,59 +55,20 @@ func (s *QQStore) dispatch(ctx context.Context, tx pgx.Tx, m qq.Message, event, 
 		}
 	}
 	if strings.HasPrefix(text, "收藏表情：") && !m.Anonymous && in.AdminID != "" && m.Actor == in.AdminID &&
-		(m.Kind == "dm" || m.Kind == "group" && m.Mentioned) {
+		m.Kind == "dm" {
 		return s.bookmarkSticker(ctx, tx, m, event, thread, strings.TrimSpace(strings.TrimPrefix(text, "收藏表情：")))
 	}
-	if handled, err := s.participationIntent(ctx, tx, m, event, thread, text); handled || err != nil {
+	if _, err := s.participationIntent(ctx, tx, m, event, thread, text); err != nil {
 		return err
-	}
-	i, isMemory := memory.Parse(text)
-	if memory.LocalOnly(text) {
-		if err := assign(ctx, tx, event, m.Actor, "clarification", 0); err != nil {
-			return err
-		}
-		return s.enqueue(ctx, tx, m, event, thread, "", "这句话只留在本地对话记录里。", nil)
-	}
-	if isMemory && i.Kind != "extract" {
-		if err := assign(ctx, tx, event, m.Actor, "clarification", 0); err != nil {
-			return err
-		}
-		var epoch int64
-		var err error
-		if i.Kind == "read" || i.Kind == "read_fact" {
-			epoch, err = currentMemory(ctx, tx, s.scope(thread, m), true)
-			if err != nil {
-				return err
-			}
-		}
-		reply, err := s.memoryIntent(ctx, tx, m, event, thread, i)
-		if err != nil {
-			return err
-		}
-		return s.enqueue(ctx, tx, m, event, thread, "", reply, nil, taskReply{MemoryEpoch: epoch})
 	}
 	if err := s.observeMemory(ctx, tx, s.scope(thread, m), event, text); err != nil {
 		return err
 	}
-	word := strings.Fields(text)[0]
-	if word == "/bot" || word == "/task" || word == "/status" || word == "/cancel" || word == "/memory" {
-		// No user-facing task commands. Identity comes from the OneBot envelope.
-		if text == "/bot status" && in.AdminID != "" && m.Actor == in.AdminID && m.Kind == "dm" && !m.Anonymous {
-			status := "服务正常。联网查询未启用。"
-			if in.LookupEnabled {
-				status = "服务正常。联网查询已启用。"
-			}
-			return s.enqueue(ctx, tx, m, event, thread, "", status, nil)
-		}
-		return assign(ctx, tx, event, m.Actor, "clarification", 0)
+	if err := s.assignTopic(ctx, tx, m, event, thread); err != nil {
+		return err
 	}
-	control := text == "停止回复" || text == "回复进度"
-	if !control {
-		if err := s.assignTopic(ctx, tx, m, event, thread); err != nil {
-			return err
-		}
-	}
-	if !in.LookupEnabled || m.Anonymous || control || !task.MayNeedLookup(text) {
+	slog.InfoContext(ctx, "对话分流与话题已确定", "event", event, "thread", thread, "lookup_enabled", in.LookupEnabled)
+	if !in.LookupEnabled || m.Anonymous || !task.MayNeedLookup(text) {
 		if err := assign(ctx, tx, event, m.Actor, "chat", 0); err != nil {
 			return err
 		}

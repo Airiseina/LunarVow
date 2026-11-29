@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -50,6 +51,9 @@ func logAffinity(ctx context.Context, tx pgx.Tx, source, thread, rawID, kind, ta
 	tag, err := tx.Exec(ctx, `INSERT INTO affinity_ledger(source_id,thread_id,raw_message_id,target_type,target_id,change_reason,delta,interaction_at)
 	    VALUES($1,NULLIF($2,'')::uuid,COALESCE(NULLIF($3,''),gen_random_uuid()::text),$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING`,
 		source, thread, rawID, kind, target, reason, delta, interactionAt)
+	if err == nil && tag.RowsAffected() == 1 {
+		slog.InfoContext(ctx, "好感度流水已写入", "target_type", kind, "target", target, "reason", reason, "delta", delta, "message_id", rawID)
+	}
 	return tag.RowsAffected() == 1, err
 }
 

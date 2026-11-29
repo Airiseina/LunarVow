@@ -25,19 +25,21 @@ import (
 	"lunarvow/internal/pluginhost"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/qqruntime"
+	"lunarvow/internal/scheduler"
 	"lunarvow/internal/store"
 	"lunarvow/internal/task"
+	"lunarvow/internal/trace"
 	"lunarvow/internal/transport"
 	"lunarvow/internal/worker/search"
 )
 
 func main() {
-	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	log := trace.New(os.Stderr, "info", "text", nil)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Args[1:], log); err != nil {
 		code, detail := fault.Public(err)
-		log.Error("bot command failed", "code", code, "detail", detail)
+		log.Error("服务命令执行失败", "code", code, "detail", detail)
 		os.Exit(1)
 	}
 }
@@ -80,6 +82,9 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	ring := trace.NewRing()
+	log = trace.New(os.Stderr, cfg.Log.Level, cfg.Log.Format, ring)
+	slog.SetDefault(log)
 	var dbPassword string
 	if commands[0] != "qq-inspect" {
 		dbPassword, err = cfg.DatabasePassword()
@@ -96,12 +101,21 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	secretValues := []string{dbPassword, secrets.AdminPassword, secrets.QQToken, secrets.ModelAPIKey}
+	for _, entry := range os.Environ() {
+		key, value, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "LUNARVOW_") && (strings.HasSuffix(key, "_API_KEY") || strings.HasSuffix(key, "_TOKEN") || strings.HasSuffix(key, "_PASSWORD")) {
+			secretValues = append(secretValues, value)
+		}
+	}
+	log = trace.New(os.Stderr, cfg.Log.Level, cfg.Log.Format, ring, secretValues...)
+	slog.SetDefault(log)
 	providers, defaults, err := modelSettings(cfg, secrets)
 	if err != nil {
 		return err
 	}
 	if commands[0] == "check-config" {
-		log.Info("configuration valid")
+		log.Info("配置校验通过")
 		return nil
 	}
 	if commands[0] == "qq-inspect" {
@@ -132,6 +146,8 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	sort.Strings(names)
 	modelStore := store.Models{Pool: pool}
 	gateway := model.New(modelStore, model.TRPC{Providers: providers, Client: client}, defaults, available)
+	rsiService := &store.RSI{Pool: pool, Defaults: cfg.RSI, CheckModel: gateway.CheckCriticModel, Evaluate: gateway.EvaluateReply, Generalize: gateway.GeneralizeStyle}
+	gateway.Styles = rsiService
 	plugins, err := pluginhost.New(store.Plugins{Pool: pool}, gateway)
 	if err != nil {
 		return fault.New(fault.Config, "built-in plugin registration failed: "+err.Error())
@@ -157,16 +173,28 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		QQ:       diagnostics.QQ(client, cfg.QQ.StatusURL, secrets.QQToken),
 		Model:    modelStatus,
 	}
+	mem := store.MemoryServices{Raptor: cfg.Memory.StructuredIndex.Raptor, Graph: cfg.Memory.StructuredIndex.Graph,
+		Transform: gateway.TransformMemory, CheckModel: gateway.CheckMemoryModel}
+	if cfg.Memory.Embedding.URL != "" {
+		mem.Encoder = retriever.Remote{Endpoint: cfg.Memory.Embedding, Client: client, Key: os.Getenv("LUNARVOW_MEMORY_EMBEDDING_API_KEY")}
+	}
+	if cfg.Memory.Reranker.URL != "" {
+		mem.Reranker = retriever.Remote{Endpoint: cfg.Memory.Reranker, Client: client, Key: os.Getenv("LUNARVOW_MEMORY_RERANKER_API_KEY")}
+	}
+
 	options := transport.Options{
 		Models:    &transport.ModelAdmin{Store: modelStore, Gateway: gateway, Providers: names},
 		Tasks:     &store.Tasks{Pool: pool},
 		Library:   &store.Library{Pool: pool, Account: cfg.QQ.AccountID},
 		Relations: &store.Relations{Pool: pool, Account: cfg.QQ.AccountID, QQAdminID: cfg.QQ.AdminID},
 		Plugins:   plugins,
+		RSI:       rsiService,
+		Trace:     ring,
+		Console:   &store.Console{Pool: pool, Account: cfg.QQ.AccountID, RSI: rsiService, Memory: mem},
 	}
 	srv := &http.Server{
 		ReadHeaderTimeout: 3 * time.Second,
-		WriteTimeout:      20 * time.Second,
+		WriteTimeout:      30 * time.Second,
 		ReadTimeout:       5 * time.Second,
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    16 << 10,
@@ -192,35 +220,52 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		if key := os.Getenv("LUNARVOW_SEARCH_API_KEY"); key != "" {
 			lookup = search.Brave{Client: client, Key: key}
 		}
-		mem := store.MemoryServices{Raptor: cfg.Memory.StructuredIndex.Raptor, Graph: cfg.Memory.StructuredIndex.Graph,
-			Transform: gateway.TransformMemory, CheckModel: gateway.CheckMemoryModel}
-		if cfg.Memory.Embedding.URL != "" {
-			mem.Encoder = retriever.Remote{Endpoint: cfg.Memory.Embedding, Client: client, Key: os.Getenv("LUNARVOW_MEMORY_EMBEDDING_API_KEY")}
-		}
-		if cfg.Memory.Reranker.URL != "" {
-			mem.Reranker = retriever.Remote{Endpoint: cfg.Memory.Reranker, Client: client, Key: os.Getenv("LUNARVOW_MEMORY_RERANKER_API_KEY")}
-		}
+		options.Console.Memory = mem
 		qqDone := make(chan struct{})
 		go func() {
 			defer close(qqDone)
 			qqruntime.Runtime{
 				Client: qqClient, Pool: pool, Policy: policy, Log: log, Chat: gateway, Lookup: lookup, Memory: mem,
-				AdminID: cfg.QQ.AdminID,
+				AdminID: cfg.QQ.AdminID, RSI: rsiService,
 			}.Run(qqCtx)
 		}()
 		defer func() { stopQQ(); <-qqDone }()
+	} else if cfg.QQ.AccountID != "" {
+		// An offline QQ transport does not prevent panel-only memory validation.
+		work, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for work.Err() == nil {
+				db, cancel := context.WithTimeout(work, 2*time.Second)
+				ledger, err := options.Console.Ledger(db)
+				cancel()
+				if err == nil {
+					policy := qq.NewPolicy(cfg.QQ.AccountID, cfg.QQ.DisabledGroups)
+					policy.ProactiveDM = cfg.QQ.ProactiveDM
+					scheduler.RunAdminTriggers(work, ledger, policy, nil, log)
+					return
+				}
+				select {
+				case <-work.Done():
+					return
+				case <-time.After(time.Second):
+				}
+			}
+		}()
+		defer func() { stop(); <-done }()
 	}
 	srv.Handler = transport.NewHTTP(status, cfg.Admin.Username, secrets.AdminPassword, log, options)
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(listener) }()
-	log.Info("bot started", "component", "http")
+	log.Info("服务已启动", "component", "http")
 	select {
 	case err := <-served:
 		if !errors.Is(err, http.ErrServerClosed) {
 			return fault.New(fault.HTTP, "HTTP server stopped unexpectedly")
 		}
 	case <-ctx.Done():
-		log.Info("bot stopping")
+		log.Info("服务正在停止")
 		shutdown, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(shutdown); err != nil {
@@ -229,7 +274,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		}
 		<-served
 	}
-	log.Info("bot stopped")
+	log.Info("服务已停止")
 	return nil
 }
 
@@ -258,6 +303,17 @@ func modelSettings(cfg config.Config, secrets config.ServiceSecrets) (map[string
 		providers[id] = p
 	}
 	bindings := model.Uniform(target)
+	bindings["critic"] = model.Target{Provider: "disabled"}
+	if cfg.RSI.CriticModel != "" && cfg.RSI.CriticProvider != "disabled" {
+		source := cfg.RSI.CriticProvider
+		if source == "" {
+			source = "default"
+		}
+		if _, ok := providers[source]; !ok && source != "mock" {
+			return nil, nil, fault.New(fault.Config, "critic provider is not configured")
+		}
+		bindings["critic"] = model.Target{Provider: source, Model: cfg.RSI.CriticModel}
+	}
 	if cfg.QQ.VisionModel != "" {
 		source := cfg.QQ.VisionProvider
 		if source == "" {

@@ -14,8 +14,8 @@ input,select,button{font:inherit;padding:.35rem}table{border-collapse:collapse;w
 <form method="post" action="/models">
 <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="op" value="draft">
 {{range .Roles}}{{$role := .}}{{$target := index $.Active.Bindings $role}}
-<p><label>{{$role}} 供应商 <select name="{{$role}}_provider">{{if eq $role "vision"}}<option value="disabled" {{if not $target.Model}}selected{{end}}>停用</option>{{end}}{{range $.Providers}}<option {{if eq . $target.Provider}}selected{{end}}>{{.}}</option>{{end}}</select></label>
-<label>模型 <input {{if ne $role "vision"}}required{{end}} name="{{$role}}_model" maxlength="128" value="{{$target.Model}}"></label></p>
+<p><label>{{$role}} 供应商 <select name="{{$role}}_provider">{{if or (eq $role "vision") (eq $role "critic")}}<option value="disabled" {{if not $target.Model}}selected{{end}}>停用</option>{{end}}{{range $.Providers}}<option {{if eq . $target.Provider}}selected{{end}}>{{.}}</option>{{end}}</select></label>
+<label>模型 <input {{if and (ne $role "vision") (ne $role "critic")}}required{{end}} name="{{$role}}_model" maxlength="128" value="{{$target.Model}}"></label></p>
 {{end}}<button>保存草稿</button>
 </form>
 <h2>配置版本</h2>
@@ -31,5 +31,5 @@ input,select,button{font:inherit;padding:.35rem}table{border-collapse:collapse;w
 {{else}}<p>暂无数据库配置版本。</p>{{end}}
 <h2>最近模型调用</h2>
 <table><thead><tr><th>用途</th><th>模型</th><th>版本</th><th>状态</th><th>用量（入 / 出 / 总）</th></tr></thead>
-<tbody>{{range .Calls}}<tr><td>{{.Purpose}} / {{.Role}}（{{.Attempt}}）</td><td>{{.Target.Provider}} / {{.Target.Model}}</td><td>{{.Revision}}</td><td>{{.State}} {{.Code}}</td><td>{{with .Usage}}{{.Input}} / {{.Output}} / {{.Total}}{{else}}未知{{end}}</td></tr>{{else}}<tr><td colspan="5">暂无调用。</td></tr>{{end}}</tbody></table>
+<tbody>{{range .Calls}}<tr><td>{{.Purpose}} / {{.Role}}（{{.Attempt}}）</td><td>{{.Target.Provider}} / {{.Target.Model}}</td><td>{{.Revision}} {{.Personality}}</td><td>{{.State}} {{.Code}}</td><td>{{with .Usage}}{{.Input}} / {{.Output}} / {{.Total}}{{else}}未知{{end}}</td></tr>{{else}}<tr><td colspan="5">暂无调用。</td></tr>{{end}}</tbody></table>
 </html>

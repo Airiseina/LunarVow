@@ -3,12 +3,12 @@ package store
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"strconv"
+	"log/slog"
 
 	"github.com/jackc/pgx/v5"
 	"lunarvow/internal/memory"
 	"lunarvow/internal/qq"
+	"lunarvow/internal/trace"
 )
 
 type AccessScope struct{ Source, Thread, Actor, Kind, Group string }
@@ -21,7 +21,7 @@ const eligibleMemoryEvent = `EXISTS(SELECT 1 FROM qq_messages admitted
     AND NOT EXISTS(SELECT 1 FROM qq_group_activity g WHERE g.thread_id=e.thread_id AND g.score<0))`
 
 // A newly eligible turn cannot authorize historical personal facts with no admission evidence.
-const admittedMemoryFact = `(m.visibility='BOT_PUBLIC' OR m.visibility IN ('PRIVATE','GROUP_ONLY') AND EXISTS(
+const admittedMemoryFact = `(m.admin_curated OR m.visibility='BOT_PUBLIC' OR m.visibility IN ('PRIVATE','GROUP_ONLY') AND EXISTS(
     SELECT FROM events origin JOIN qq_messages q ON q.event_id=origin.id
     WHERE origin.id=m.source_event_id AND origin.source_id=m.source_id AND origin.actor_id=m.subject
       AND q.memory_eligible AND q.sender_is_friend AND NOT q.anonymous))`
@@ -48,75 +48,6 @@ func currentMemory(ctx context.Context, q taskQuery, a AccessScope, lock bool) (
 	err := q.QueryRow(ctx, "SELECT memory_epoch($1,NULLIF($2,'')::uuid,$3)", args...).Scan(&epoch)
 	return epoch, err
 }
-func (s *QQStore) memoryIntent(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread string, i memory.Intent) (string, error) {
-	if m.Anonymous {
-		return "匿名消息不能管理记忆或资料。", nil
-	}
-	a := s.scope(thread, m)
-	switch i.Kind {
-	case "put", "correct", "extract", "resume", "read_fact", "keep":
-		ok, err := s.memoryEligible(ctx, tx, event)
-		if err != nil {
-			return "", err
-		}
-		if !ok {
-			return "这次对话只保留近期上下文，好感度达到 60 分后可以使用长期记忆。", nil
-		}
-	}
-	if i.Kind == "file" || i.Kind == "read" || i.Kind == "keep" || i.Kind == "delete" {
-		return editArtifact(ctx, tx, a, event, i)
-	}
-	if i.Kind != "extract" && (i.Key == "" || len([]rune(i.Key)) > 50) {
-		return "请填写不超过 50 字的记忆名称。", nil
-	}
-	if (i.Kind == "private" || i.Kind == "resume") && m.Kind != "dm" {
-		return "请私聊告诉我你想调整的那条记忆。", nil
-	}
-	if i.Kind == "read_fact" {
-		var value string
-		err := tx.QueryRow(ctx, `SELECT full_body FROM memory_fact_contents m WHERE source_id=$1 AND subject=$3 AND fact_key=$4 AND active
-      AND `+admittedMemoryFact+`
-      AND ($5='' OR visibility_level='chat_shareable')
-      AND ((thread_id=$2 AND visibility IN ('PRIVATE','GROUP_ONLY')) OR ($5<>'' AND visibility='PRIVATE'))
-      ORDER BY (thread_id=$2) DESC,id DESC LIMIT 1`, a.Source, a.Thread, a.Actor, i.Key, a.Group).Scan(&value)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return "本会话没有这条记忆。", nil
-		}
-		return "记忆「" + i.Key + "」：" + value, err
-	}
-	if i.Kind == "forget" {
-		if err := retireMemoryFact(ctx, tx, a, i.Key); err != nil {
-			return "", err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO memory_suppressions(source_id,thread_id,subject,fact_key,restriction) VALUES($1,$2,$3,$4,'forget')
-            ON CONFLICT(source_id,thread_id,subject,fact_key) DO UPDATE SET restriction='forget'`, a.Source, a.Thread, a.Actor, i.Key); err != nil {
-			return "", err
-		}
-		return "已忘记这条记忆。", recordMemoryCommand(ctx, tx, event, i.Key)
-	}
-	if i.Value == "" || len(i.Value) > 1200 {
-		return "请提供不超过 1200 字节的记忆内容。", nil
-	}
-	if _, err := tx.Exec(ctx, `UPDATE jobs j SET status='cancelled',lease_owner=NULL,lease_until=NULL FROM events e
-        WHERE j.owner_id=e.id AND e.thread_id=$1 AND e.actor_id=$2 AND j.kind='a5_extract'
-        AND j.memory_key=$3 AND j.status IN ('queued','running')`, a.Thread, a.Actor, i.Key); err != nil {
-		return "", err
-	}
-	note := memory.Describe(i.Key, i.Value, event)
-	if local, keep := memory.LocalNote(m.Text, event); keep {
-		note = local
-	}
-	if err := saveExtractedNote(ctx, tx, a, note, event, i.Key); err != nil {
-		return "", err
-	}
-	if memory.PrivateRequest(i.Value) {
-		if err := setMemoryVisibility(ctx, tx, a, 0, i.Key, "private_only"); err != nil {
-			return "", err
-		}
-	}
-	return "记下了。", recordMemoryCommand(ctx, tx, event, i.Key)
-}
-
 func retireMemoryFact(ctx context.Context, tx pgx.Tx, a AccessScope, key string) error {
 	if _, err := tx.Exec(ctx, `UPDATE jobs j SET status='cancelled',lease_owner=NULL,lease_until=NULL FROM events e
 		WHERE j.owner_id=e.id AND e.source_id=$1 AND e.thread_id=$2 AND e.actor_id=$3 AND j.kind='a5_extract'
@@ -167,38 +98,10 @@ func insertNote(ctx context.Context, tx pgx.Tx, a AccessScope, visibility string
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO memory_relations(source_id,thread_id,subject) VALUES($1,$2,$3)
    ON CONFLICT(source_id,thread_id,subject) DO UPDATE SET updated_at=now()`, a.Source, a.Thread, a.Actor)
+	if err == nil {
+		level := "private_only"
+		_ = tx.QueryRow(ctx, `SELECT visibility_level FROM user_memories WHERE source_id=$1 AND thread_id=$2 AND subject=$3 AND fact_key=$4 AND active`, a.Source, a.Thread, a.Actor, n.Key).Scan(&level)
+		slog.InfoContext(ctx, "记忆提炼已保存", append(trace.MemoryFields(n.Key, n.Body, n.Format, n.Kind, level), "event", event)...)
+	}
 	return err
-}
-func editArtifact(ctx context.Context, tx pgx.Tx, a AccessScope, event string, i memory.Intent) (string, error) {
-	if i.Kind == "file" {
-		id, err := saveArtifact(ctx, tx, a, i.Key, i.Value, event, false, false)
-		if errors.Is(err, errArtifact) {
-			return "请提供 .txt 或 .md 文件名及不超过 16 KiB 的文本，或先清理旧资料。", nil
-		}
-		return "已保存临时资料 " + strconv.FormatInt(id, 10) + "，可用「查看资料：" + strconv.FormatInt(id, 10) + "」。", err
-	}
-	id, err := strconv.ParseInt(i.Key, 10, 64)
-	if err != nil || id < 1 {
-		return "请填写资料编号。", nil
-	}
-	var body, name string
-	err = tx.QueryRow(ctx, `SELECT d.name,d.body FROM memory_artifacts d JOIN memory_collections c ON c.id=d.collection_id
-    WHERE d.id=$1 AND c.source_id=$2 AND ((c.thread_id=$3 AND c.owner_id=$4) OR ($5 AND c.scope='BOT_PUBLIC'))
-    AND (d.expires_at IS NULL OR d.expires_at>now()) FOR UPDATE OF d`, id, a.Source, a.Thread, a.Actor, i.Kind == "read").Scan(&name, &body)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "当前会话没有这份资料，或资料已到期。", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	switch i.Kind {
-	case "read":
-		return name + "：\n" + memory.Bound(body, 1800), nil
-	case "keep":
-		_, err = tx.Exec(ctx, `UPDATE memory_artifacts SET expires_at=NULL,version=version+1 WHERE id=$1`, id)
-		return "已保存到这个会话。", err
-	default:
-		_, err = tx.Exec(ctx, `DELETE FROM memory_artifacts WHERE id=$1`, id)
-		return "已删除资料。", err
-	}
 }

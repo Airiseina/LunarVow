@@ -82,7 +82,7 @@ func Migrate(ctx context.Context, c config.Database, password, command string, l
 	defer db.Close()
 	db.SetMaxOpenConns(2)
 	if err := db.PingContext(ctx); err != nil {
-		log.Warn("migration database connection failed", "sqlstate", sqlState(err))
+		log.Warn("迁移数据库连接失败", "sqlstate", sqlState(err))
 		return fault.New(fault.Database, "cannot connect to PostgreSQL; check network, settings and password file")
 	}
 	locker, err := lock.NewPostgresSessionLocker()
@@ -97,18 +97,18 @@ func Migrate(ctx context.Context, c config.Database, password, command string, l
 	case "up":
 		rows, err := p.Up(ctx)
 		if err != nil {
-			log.Warn("migration up failed", "sqlstate", sqlState(err))
+			log.Warn("数据库迁移失败", "sqlstate", sqlState(err))
 			return fault.New(fault.Migration, "cannot apply database migrations")
 		}
-		log.Info("migrations complete", "applied", len(rows))
+		log.Info("数据库迁移完成", "applied", len(rows))
 	case "status":
 		rows, err := p.Status(ctx)
 		if err != nil {
-			log.Warn("migration status failed", "sqlstate", sqlState(err))
+			log.Warn("迁移状态读取失败", "sqlstate", sqlState(err))
 			return fault.New(fault.Migration, "cannot read migration status")
 		}
 		for _, row := range rows {
-			log.Info("migration status", "version", row.Source.Version, "state", row.State)
+			log.Info("数据库迁移状态", "version", row.Source.Version, "state", row.State)
 		}
 	}
 	return nil

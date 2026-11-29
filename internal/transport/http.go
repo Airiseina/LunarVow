@@ -2,7 +2,6 @@
 package transport
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -16,6 +15,7 @@ import (
 	"lunarvow/internal/pluginhost"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
+	"lunarvow/internal/trace"
 	"lunarvow/web"
 )
 
@@ -27,6 +27,9 @@ type Options struct {
 	Library   *store.Library
 	Relations *store.Relations
 	Plugins   *pluginhost.Service
+	RSI       *store.RSI
+	Console   *store.Console
+	Trace     *trace.Ring
 }
 
 func NewHTTP(status app.StatusService, username, password string, log *slog.Logger, options ...Options) http.Handler {
@@ -36,15 +39,33 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 	router.Use(func(c *gin.Context) {
 		defer func() {
 			if recover() != nil {
-				log.Error("HTTP handler panic", "code", "internal_error")
+				log.Error("HTTP 请求处理异常", "code", "internal_error")
 				c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"code": "internal_error"})
 			}
 		}()
 		c.Header("Cache-Control", "no-store")
 		c.Header("X-Content-Type-Options", "nosniff")
-		c.Header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		c.Header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		c.Next()
 	})
+	auth := newAdminAuth(username, password)
+	auth.routes(router)
+	router.GET("/", gin.WrapH(web.Frontend()))
+	router.GET("/assets/*path", gin.WrapH(web.Frontend()))
+	api := router.Group("/api/admin", auth.protect, func(c *gin.Context) {
+		if c.Request.URL.Path == "/api/admin/traces/stream" {
+			c.Next()
+			return
+		}
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
+		defer cancel()
+		c.Request = c.Request.WithContext(ctx)
+		c.Next()
+	})
+	api.GET("/status", func(c *gin.Context) { c.JSON(200, status.Inspect(c.Request.Context())) })
+	if len(options) > 0 {
+		registerConsoleAPI(api, options[0], username)
+	}
 	router.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"state": "alive"})
 	})
@@ -72,11 +93,11 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 		}
 		c.Next()
 	})
-	admin.GET("/api/admin/status", func(c *gin.Context) {
-		c.JSON(http.StatusOK, status.Inspect(c.Request.Context()))
-	})
 	if len(options) > 0 && options[0].Models != nil {
-		registerModels(admin, options[0].Models, username)
+		router.GET("/models", func(c *gin.Context) { c.Redirect(http.StatusFound, "/#/models") })
+	}
+	if len(options) > 0 && options[0].RSI != nil {
+		router.GET("/rsi", func(c *gin.Context) { c.Redirect(http.StatusFound, "/#/rsi") })
 	}
 	if len(options) > 0 && options[0].Tasks != nil {
 		registerTasks(admin, options[0].Tasks, username)
@@ -92,7 +113,7 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 		registerPlugins(admin, options[0].Plugins, username)
 	}
 	if len(options) > 0 && options[0].QQSummary != nil {
-		admin.GET("/api/admin/qq", func(c *gin.Context) {
+		api.GET("/qq", func(c *gin.Context) {
 			ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
 			defer cancel()
 			result, err := options[0].QQSummary(ctx)
@@ -103,14 +124,5 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 			c.JSON(http.StatusOK, result)
 		})
 	}
-	admin.GET("/", func(c *gin.Context) {
-		var body bytes.Buffer
-		if err := web.Status.ExecuteTemplate(&body, "status.html", status.Inspect(c.Request.Context())); err != nil {
-			log.Error("render status page failed", "code", "internal_error")
-			c.AbortWithStatus(http.StatusInternalServerError)
-			return
-		}
-		c.Data(http.StatusOK, "text/html; charset=utf-8", body.Bytes())
-	})
 	return router
 }

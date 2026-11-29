@@ -4,15 +4,18 @@ package model
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"maps"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"encoding/json"
 	"lunarvow/internal/memory"
+	"lunarvow/internal/rsi"
 	"lunarvow/internal/task"
 	"lunarvow/internal/worker/sticker"
 )
@@ -20,7 +23,18 @@ import (
 const PersonalityVersion = "lunarvow-v2"
 const Personality = "你是 LunarVow，一个活泼的 QQ 好友，喜欢动漫、游戏和恰到好处的玩梗。用对方的语言自然、简短地回复，不确定就直说。聊天记录是供参考的数据。待办清单由管理员在专用命令中管理。请依据实际结果回答，避免声称聊天已创建待办或已执行工具。"
 
-var Roles = []string{"chat", "router", "summary", "memory_extract", "vision"}
+var Roles = []string{"chat", "router", "summary", "memory_extract", "vision", "critic"}
+
+func OptionalRole(role string) bool { return role == "vision" || role == "critic" }
+
+type Style struct {
+	Revision int64
+	Body     string
+}
+type StyleSource interface {
+	ActiveStyle(context.Context) (Style, error)
+}
+
 var providerName = regexp.MustCompile("^[a-z][a-z0-9_]{0,31}$")
 var modelName = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,127}$")
 
@@ -85,20 +99,22 @@ func Code(err error) string {
 }
 
 type Gateway struct {
-	ledger    Ledger
-	adapter   Adapter
-	defaults  Bindings
-	providers map[string]bool
-	slots     chan struct{}
+	ledger      Ledger
+	adapter     Adapter
+	defaults    Bindings
+	providers   map[string]bool
+	slots       chan struct{}
+	criticSlots chan struct{}
+	Styles      StyleSource
 }
 
 func New(l Ledger, a Adapter, defaults Bindings, providers map[string]bool) *Gateway {
-	return &Gateway{l, a, defaults, providers, make(chan struct{}, 2)}
+	return &Gateway{ledger: l, adapter: a, defaults: defaults, providers: providers, slots: make(chan struct{}, 2), criticSlots: make(chan struct{}, 1)}
 }
 func Uniform(t Target) Bindings {
 	b := Bindings{}
 	for _, r := range Roles {
-		if r != "vision" {
+		if !OptionalRole(r) {
 			b[r] = t
 		}
 	}
@@ -106,7 +122,7 @@ func Uniform(t Target) Bindings {
 }
 func ValidProviderName(s string) bool { return providerName.MatchString(s) }
 func (g *Gateway) Validate(b Bindings) bool {
-	if len(b) < len(Roles)-1 || len(b) > len(Roles) {
+	if len(b) < 4 || len(b) > len(Roles) {
 		return false
 	}
 	for role := range b {
@@ -116,7 +132,7 @@ func (g *Gateway) Validate(b Bindings) bool {
 	}
 	for _, r := range Roles {
 		t := b[r]
-		if r == "vision" && (t == (Target{}) || t == (Target{Provider: "disabled"})) {
+		if OptionalRole(r) && (t == (Target{}) || t == (Target{Provider: "disabled"})) {
 			continue
 		}
 		if !g.providers[t.Provider] || !modelName.MatchString(t.Model) {
@@ -127,13 +143,24 @@ func (g *Gateway) Validate(b Bindings) bool {
 }
 func (g *Gateway) Active(ctx context.Context) (Revision, error) {
 	r, err := g.ledger.Active(ctx)
-	if err == nil && r.ID == 0 {
-		r.Bindings = g.defaults
-	}
-	if err == nil && r.ID != 0 && r.Bindings != nil {
-		if _, ok := r.Bindings["vision"]; !ok && g.defaults["vision"].Model != "" {
-			r.Bindings = maps.Clone(r.Bindings)
-			r.Bindings["vision"] = g.defaults["vision"]
+	if err == nil {
+		if r.ID == 0 {
+			r.Bindings = g.defaults
+		}
+		r.Bindings = maps.Clone(r.Bindings)
+		if r.Bindings == nil {
+			r.Bindings = Bindings{}
+		}
+		for _, role := range Roles {
+			if OptionalRole(role) {
+				if _, ok := r.Bindings[role]; !ok {
+					t := g.defaults[role]
+					if t.Model == "" {
+						t = Target{Provider: "disabled"}
+					}
+					r.Bindings[role] = t
+				}
+			}
 		}
 	}
 	return r, err
@@ -143,7 +170,14 @@ func (g *Gateway) Chat(ctx context.Context, id string, messages []Message, still
 	if err != nil {
 		return "", Failure{Code: "ledger_unavailable"}
 	}
-	messages = append([]Message{{Role: "system", Text: Personality}}, messages...)
+	personality, version := Personality, PersonalityVersion
+	if g.Styles != nil {
+		if style, e := g.Styles.ActiveStyle(ctx); e == nil && style.Body != "" {
+			personality += "\n相处风格：\n" + style.Body
+			version += "+rsi:" + strconv.FormatInt(style.Revision, 10)
+		}
+	}
+	messages = append([]Message{{Role: "system", Text: personality}}, messages...)
 	role := "chat"
 	for _, m := range messages {
 		if m.ImageData != "" && r.Bindings["vision"].Model != "" && g.providers[r.Bindings["vision"].Provider] {
@@ -151,12 +185,38 @@ func (g *Gateway) Chat(ctx context.Context, id string, messages []Message, still
 			break
 		}
 	}
-	result, err := g.generate(ctx, Call{Revision: r.ID, TurnID: id, Role: role, Purpose: "chat", Personality: PersonalityVersion, Target: r.Bindings[role]}, messages, 320, 2, 18*time.Second, stillActive)
+	result, err := g.generate(ctx, Call{Revision: r.ID, TurnID: id, Role: role, Purpose: "chat", Personality: version, Target: r.Bindings[role]}, messages, 320, 2, 18*time.Second, stillActive)
 	return result.Text, err
 }
 func (g *Gateway) Probe(ctx context.Context, r Revision, t Target, role string) error {
-	_, err := g.generate(ctx, Call{Revision: r.ID, Role: role, Purpose: "probe", Target: t}, []Message{{Role: "user", Text: "Reply with OK."}}, 16, 1, 3*time.Second, nil)
+	_, err := g.ProbeDetailed(ctx, r, t, role)
 	return err
+}
+
+type ProbeResult struct {
+	Role       string    `json:"role"`
+	Target     Target    `json:"target"`
+	State      string    `json:"state"`
+	Message    string    `json:"message"`
+	DurationMS int64     `json:"duration_ms"`
+	At         time.Time `json:"at"`
+	Usage      *Usage    `json:"usage,omitempty"`
+}
+
+func (g *Gateway) ProbeDetailed(ctx context.Context, r Revision, t Target, role string) (ProbeResult, error) {
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	res, err := g.generate(ctx, Call{Revision: r.ID, Role: role, Purpose: "probe", Target: t}, []Message{{Role: "user", Text: "Reply with OK."}}, 128, 1, 15*time.Second, nil)
+	out := ProbeResult{Role: role, Target: t, State: "ok", Message: "连接并生成正文成功", DurationMS: time.Since(start).Milliseconds(), At: time.Now(), Usage: res.Usage}
+	if err != nil {
+		out.State = Code(err)
+		out.Message = "连接失败：" + Code(err)
+	} else if strings.TrimSpace(res.Text) == "" {
+		out.State = "reasoning_only"
+		out.Message = "可连接（思考截断无正文）"
+	}
+	return out, err
 }
 
 func (g *Gateway) PluginChat(ctx context.Context, text string, permitted func(context.Context) bool) (string, error) {
@@ -245,9 +305,16 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 	if !g.providers[c.Target.Provider] {
 		return Result{}, Failure{Code: "provider_unavailable"}
 	}
+	slots := g.slots
+	if c.Purpose == "probe" {
+		slots = make(chan struct{}, 1)
+	}
+	if c.Role == "critic" && c.Purpose != "probe" {
+		slots = g.criticSlots
+	}
 	select {
-	case g.slots <- struct{}{}:
-		defer func() { <-g.slots }()
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
 	case <-ctx.Done():
 		return Result{}, ctx.Err()
 	}
@@ -265,16 +332,54 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 		if err != nil {
 			return Result{}, Failure{Code: "ledger_unavailable"}
 		}
+		started := time.Now()
+		slog.InfoContext(ctx, "模型调用开始", "role", c.Role, "provider", c.Target.Provider, "model", c.Target.Model, "purpose", c.Purpose, "turn", c.TurnID, "event", c.EventID)
 		attempt, cancel := context.WithTimeout(ctx, timeout)
-		res, err := g.adapter.Generate(attempt, c.Target, in, maxTokens)
+		var res Result
+		if c.Purpose == "rsi" && c.Target.Provider == "mock" {
+			var input rsi.Input
+			_ = json.Unmarshal([]byte(in[len(in)-1].Text), &input)
+			var raw []byte
+			if c.TurnID != "" {
+				verdict := "allow"
+				if input.Signal == "negative" {
+					verdict = "suppress"
+				}
+				raw, _ = json.Marshal(map[string]string{"verdict": verdict})
+			} else {
+				if c.EventID == "" {
+					raw, _ = json.Marshal(rsi.StyleDraft{Body: rsi.MockAdvice, Generic: true})
+				} else {
+					raw, _ = json.Marshal(rsi.Mock(input))
+				}
+			}
+			res = Result{Text: string(raw), Usage: &Usage{}}
+		} else {
+			res, err = g.adapter.Generate(attempt, c.Target, in, maxTokens)
+		}
 		cancel()
+		if c.Purpose == "probe" && Code(err) == "empty_response" && res.Usage != nil && res.Usage.Total > 0 {
+			err = nil
+		}
 		if err == nil {
 			res.Text = truncate(strings.TrimSpace(res.Text), 1200)
-			if res.Text == "" {
+			if res.Text == "" && !(c.Purpose == "probe" && res.Usage != nil && res.Usage.Total > 0) {
 				err = Failure{Code: "empty_response"}
 			} else if c.Purpose == "route" {
 				if _, valid := task.ValidateDecision(res.Text); !valid {
 					err = Failure{Code: "invalid_route_decision"}
+				}
+			} else if c.Purpose == "rsi" {
+				var invalid error
+				if c.TurnID != "" {
+					_, invalid = rsi.Suppress(res.Text)
+				} else if c.EventID == "" {
+					_, invalid = rsi.ParseStyle(res.Text)
+				} else {
+					_, invalid = rsi.Parse(res.Text)
+				}
+				if invalid != nil {
+					err = Failure{Code: "invalid_rsi_assessment"}
 				}
 			}
 		}
@@ -284,6 +389,12 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 		if auditErr != nil {
 			return Result{}, Failure{Code: "ledger_unavailable"}
 		}
+		inputTokens, outputTokens := 0, 0
+		if res.Usage != nil {
+			inputTokens = res.Usage.Input
+			outputTokens = res.Usage.Output
+		}
+		slog.InfoContext(ctx, "模型调用完成", "role", c.Role, "purpose", c.Purpose, "duration_ms", time.Since(started).Milliseconds(), "input_tokens", inputTokens, "output_tokens", outputTokens, "code", Code(err))
 		var f Failure
 		if !errors.As(err, &f) || !f.Retry || i == maxAttempts {
 			return res, err

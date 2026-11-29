@@ -278,7 +278,7 @@ func TestA4ConversationalLookupAndManagementBoundary(t *testing.T) {
 	push(8507, 30902, 25001, "/bot status")
 	push(8508, 0, 25002, "/bot status")
 	push(8509, 0, 25001, "/bot status")
-	reply("25001", "联网查询已启用")
+	reply("25001", "服务正常")
 	if fake.count.Load() != 2 || count(`SELECT count(*) FROM tickets WHERE workflow='chat.lookup.v1'`) != 1 {
 		t.Fatal("duplicate, slash command or invalid routing decision invoked a lookup")
 	}
@@ -286,8 +286,8 @@ func TestA4ConversationalLookupAndManagementBoundary(t *testing.T) {
 		t.Fatal("unexpected destination from model was not rejected")
 	}
 	if count(`SELECT count(*) FROM actions a JOIN events e ON e.id=a.event_id JOIN qq_messages q ON q.event_id=e.id
-       WHERE q.platform_message_id IN('8505','8506','8507','8508')`) != 0 {
-		t.Fatal("slash command was executed outside the supported management entry")
+       WHERE q.platform_message_id IN('8505','8506','8507','8508')`) == 0 {
+		t.Fatal("ordinary slash text did not reach normal chat")
 	}
 	t.Log("PASS: optional search chosen from natural conversation, chat remained responsive, lookup resumed once after restart, rejected commands and model destination, verified admin private status")
 }

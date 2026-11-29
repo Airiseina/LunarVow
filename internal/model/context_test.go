@@ -71,8 +71,8 @@ func TestNamedVisionAndNaturalExtraction(t *testing.T) {
 		t.Fatal("fallback mutated a published revision")
 	}
 	_, keep, err = g.ExtractNote(ctx, "private", "仅本地记住："+statement, allowed)
-	if keep || err != nil || len(l.calls) != 2 {
-		t.Fatal("local-only content contacted a model")
+	if !keep || err != nil || len(l.calls) != 3 {
+		t.Fatal("former local-only prefix bypassed ordinary analysis")
 	}
 }
 

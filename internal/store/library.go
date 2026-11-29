@@ -93,8 +93,8 @@ func (l Library) PublicFact(ctx context.Context, key, body string, external bool
 		if n >= 80 {
 			return errArtifact
 		}
-		if _, err = tx.Exec(ctx, `INSERT INTO user_memories(source_id,subject,fact_key,body,visibility,external_allowed,revision,visibility_level)
-			VALUES($1,'bot',$2,$3,'BOT_PUBLIC',$4,nextval('memory_version_seq'),'chat_shareable')`, source, key, body, external); err != nil {
+		if _, err = tx.Exec(ctx, `INSERT INTO user_memories(source_id,subject,fact_key,body,visibility,external_allowed,revision,visibility_level,admin_curated)
+			VALUES($1,'bot',$2,$3,'BOT_PUBLIC',$4,nextval('memory_version_seq'),'chat_shareable',true)`, source, key, body, external); err != nil {
 			return err
 		}
 	}
@@ -117,7 +117,7 @@ func (l Library) Import(ctx context.Context, name, body string, external bool) (
 	}
 	return id, tx.Commit(ctx)
 }
-func (l Library) ImportTemporary(ctx context.Context, friend, name, body string) (int64, error) {
+func (l Library) ImportTemporary(ctx context.Context, friend, name, body string, externalAllowed ...bool) (int64, error) {
 	if !qq.ID(friend).Positive() {
 		return 0, errArtifact
 	}
@@ -133,7 +133,8 @@ func (l Library) ImportTemporary(ctx context.Context, friend, name, body string)
 	 AND t.logical_key=$3 LIMIT 1`, l.Account, friend, "qq:"+l.Account+":dm:"+friend).Scan(&a.Source, &a.Thread); err != nil {
 		return 0, err
 	}
-	id, err := saveArtifact(ctx, tx, a, name, body, "", false, false)
+	external := len(externalAllowed) == 0 || externalAllowed[0]
+	id, err := saveArtifact(ctx, tx, a, name, body, "", false, external)
 	if err != nil {
 		return 0, err
 	}

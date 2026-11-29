@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -23,6 +24,7 @@ type QQStore struct {
 	SourceID, Account string
 	AdminID           string
 	Memory            MemoryServices
+	RSI               *RSI
 }
 
 func OpenQQ(ctx context.Context, pool *pgxpool.Pool, account string) (*QQStore, error) {
@@ -32,6 +34,7 @@ func OpenQQ(ctx context.Context, pool *pgxpool.Pool, account string) (*QQStore, 
 	return s, err
 }
 func (s *QQStore) Filter(ctx context.Context, reason string) error {
+	slog.InfoContext(ctx, "入站消息已过滤", "source", s.SourceID, "reason", reason)
 	_, err := s.Pool.Exec(ctx, `INSERT INTO qq_filter_counts(source_id,reason) VALUES($1,$2)
  ON CONFLICT(source_id,day,reason) DO UPDATE SET count=qq_filter_counts.count+1`, s.SourceID, reason)
 	return err
@@ -73,6 +76,7 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 		return false, tx.Commit(ctx)
 	}
 	drop := func(reason string) (bool, error) {
+		slog.InfoContext(ctx, "入站准入未通过", "reason", reason, "actor", m.Actor, "kind", m.Kind, "group", m.Group)
 		_, err := tx.Exec(ctx, `INSERT INTO qq_filter_counts(source_id,reason) VALUES($1,$2)
 		    ON CONFLICT(source_id,day,reason) DO UPDATE SET count=qq_filter_counts.count+1`, s.SourceID, reason)
 		if err != nil {
@@ -237,7 +241,11 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 			return false, err
 		}
 	}
-	return true, tx.Commit(ctx)
+	if err = tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	slog.InfoContext(ctx, "QQ 消息已入库", "event", event, "thread", thread, "actor", m.Actor, "kind", m.Kind, "observed", m.Observed, "seq", seq)
+	return true, nil
 }
 
 func (s *QQStore) enqueue(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread, turn, text string, deadline *time.Time, replies ...taskReply) error {
@@ -435,6 +443,7 @@ func (s *QQStore) TaskDeliveryActive(ctx context.Context, d *QQDelivery) (bool, 
 // Finish is monotonic: a timeout cannot overwrite a confirmed late receipt.
 // A platform receipt may resolve unknown/needs_attention, but never enqueue again.
 func (s *QQStore) Finish(ctx context.Context, action string, fence int64, state, code, messageID string) error {
+	slog.InfoContext(ctx, "QQ 出站回执", "action", action, "state", state, "code", code)
 	switch state {
 	case "confirmed", "unknown", "not_sent":
 	default:

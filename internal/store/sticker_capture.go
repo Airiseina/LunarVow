@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 
 	"github.com/jackc/pgx/v5"
 	"lunarvow/internal/qq"
@@ -62,5 +63,9 @@ func (s *QQStore) CaptureSticker(ctx context.Context, download func(context.Cont
 	if _, err = tx.Exec(ctx, `UPDATE qq_media_items SET blob_sha=$2,platform_ref=NULL,revision=revision+1,vision_state='queued' WHERE id=$1`, id, digest); err != nil {
 		return false, err
 	}
-	return true, tx.Commit(ctx)
+	if err = tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	slog.InfoContext(ctx, "表情图片采集完成", "id", id, "bytes", len(clean))
+	return true, nil
 }

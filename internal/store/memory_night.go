@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -20,11 +21,21 @@ type memoryJob struct {
 
 // RunMemoryBatch processes a bounded slice. The scheduler also supplies a deadline at 05:00.
 // Scope generations track edits and late commits independently of event arrival order.
-func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time) (bool, error) {
-	if _, inside := memory.NightWindow(now); !inside {
+func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time, ignoreWindow ...bool) (bool, error) {
+	manual := len(ignoreWindow) > 0 && ignoreWindow[0]
+	if _, inside := memory.NightWindow(now); !inside && !manual {
 		return false, nil
 	}
+	rsiProgress := false
+	if s.RSI != nil {
+		var err error
+		rsiProgress, err = s.RSI.RunBatch(ctx, s.SourceID, now, manual)
+		if err != nil && ctx.Err() == nil {
+			slog.WarnContext(ctx, "夜间回复评判延后", "code", "rsi_batch_incomplete")
+		}
+	}
 	progress, err := s.stageTrajectories(ctx, now)
+	progress = progress || rsiProgress
 	if err != nil {
 		return false, err
 	}
@@ -76,6 +87,7 @@ func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time) (bool, erro
 			WHERE source_id=$1 AND scope_key=$2 AND fence=$3`, s.SourceID, j.scope, j.fence, j.generation)
 		return progress, err
 	}
+	slog.InfoContext(ctx, "夜间记忆整理完成", "scope", j.scope, "kind", j.kind, "generation", j.generation)
 	return true, nil
 }
 func (s *QQStore) memoryJobActive(ctx context.Context, j memoryJob) bool {
@@ -386,7 +398,7 @@ func (s *QQStore) stageTrajectories(ctx context.Context, now time.Time) (bool, e
 			}
 		}
 		_, command := memory.Parse(v.body)
-		if !known && !command && !memory.LocalOnly(v.body) && !memory.Greeting(v.body) && len([]rune(v.body)) >= 12 && !strings.ContainsAny(v.body, "？?") &&
+		if !known && !command && !memory.Greeting(v.body) && len([]rune(v.body)) >= 12 && !strings.ContainsAny(v.body, "？?") &&
 			compression.Salience(v.body, 0, now.Sub(v.created), 1) >= .4 {
 			var permitted bool
 			key := "对话片段·" + strconv.FormatInt(v.seq, 10)

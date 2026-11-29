@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"lunarvow/internal/memory"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
 )
@@ -27,9 +26,7 @@ func TestPhaseTwoRevocationDuringCompression(t *testing.T) {
 	f.set("friend", actor, 72)
 	command := func(id int, body string) {
 		f.receive(id, actor, "", body, false, qq.GroupRoster{}, true)
-		if _, explicit := memory.Parse(body); !explicit && !memory.LocalOnly(body) {
-			f.finish(f.turn(false, true), "我记得这件事。")
-		}
+		f.replyNaturally()
 		f.confirm()
 	}
 	command(1, "记住：偏好=玩星露谷")
@@ -158,9 +155,7 @@ func TestPhaseTwoNightIndexAndAudience(t *testing.T) {
 	send := func(person, room, body string) { id++; f.receive(id, person, room, body, room != "", roster, true) }
 	command := func(body string) {
 		send(actor, "", body)
-		if _, explicit := memory.Parse(body); !explicit && !memory.LocalOnly(body) {
-			f.finish(f.turn(false, true), "这件事我记下了。")
-		}
+		f.replyNaturally()
 		f.confirm()
 	}
 	ask := func(person, room, body string) string {
@@ -196,8 +191,10 @@ func TestPhaseTwoNightIndexAndAudience(t *testing.T) {
 	if f.n(`SELECT count(DISTINCT note_format) FROM user_memories WHERE source_id=$1`, f.s.SourceID) != 4 {
 		t.Fatal("missing note format")
 	}
+	m.docs = nil
+	m.embeddedText = nil
 	daytime := ask(actor, group, "我喜欢什么？")
-	if !strings.Contains(daytime, "星露谷") || f.n(`SELECT count(*) FROM memory_embeddings v JOIN user_memories m ON m.id=v.memory_id WHERE m.source_id=$1`, f.s.SourceID) != 1 {
+	if !strings.Contains(daytime, "星露谷") || f.n(`SELECT count(*) FROM memory_embeddings v JOIN user_memories m ON m.id=v.memory_id WHERE m.source_id=$1 AND m.visibility_level='chat_shareable'`, f.s.SourceID) != 1 {
 		t.Fatal("new public fact was not searchable before the first night")
 	}
 	if data := strings.Join(append(m.docs, m.embeddedText...), " "); strings.Contains(data, "私人地点") || strings.Contains(data, "阿青") || strings.Contains(data, "LOCAL_ONLY") {

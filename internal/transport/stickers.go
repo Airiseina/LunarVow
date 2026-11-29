@@ -58,7 +58,6 @@ func registerStickers(admin *gin.RouterGroup, library *store.Library) {
 			return
 		}
 		c.Header("Content-Type", "text/html; charset=utf-8")
-		c.Header("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 		_ = stickersPage.Execute(c.Writer, struct {
 			Token string
 			Rows  []store.Sticker

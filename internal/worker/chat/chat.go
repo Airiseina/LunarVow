@@ -20,6 +20,7 @@ type Worker struct {
 	Friends  func(context.Context) ([]string, error)
 	Download func(context.Context, qq.Segment) ([]byte, error)
 	Log      *slog.Logger
+	RSI      *store.RSI
 }
 
 func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
@@ -95,12 +96,21 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 		input = w.withImages(run, ledger, t, input, active)
 		text, err = w.Gateway.Chat(run, t.ID, input, active)
 		code = model.Code(err)
+		if err == nil && text != "" && t.Proactive && w.RSI.ProactiveGate(run) {
+			// Preserve enough of the turn's deadline to send the existing draft
+			// when the optional reviewer times out.
+			if deadline, ok := run.Deadline(); !ok || time.Until(deadline) > 8*time.Second {
+				if suppress, e := w.Gateway.CritiqueProactive(run, t.ID, input, text, active); e == nil && suppress {
+					text = ""
+				}
+			}
+		}
 	}
 	if t.Proactive && (code != "" || text == qq.FixedReply || strings.Contains(text, "保持沉默")) {
 		text = ""
 	}
 	if !t.Proactive && code != "" && code != "cancelled" && code != "disabled" && code != "policy_revoked" && run.Err() == nil {
-		text = "这次没能生成回复，可以稍后再试。"
+		text = "刚刚有点走神，你再说一遍？"
 	}
 	if run.Err() != nil {
 		text = ""
@@ -113,7 +123,7 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 	db, cancel = context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	if err = ledger.FinishTurn(db, t, text, code, w.Policy); err != nil {
-		w.Log.Warn("chat completion failed", "code", "database_unavailable")
+		w.Log.Warn("聊天结果保存失败", "code", "database_unavailable")
 	}
 }
 

@@ -18,17 +18,17 @@ import (
 var libraryPage = template.Must(template.New("library").Parse(`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
  <meta name="viewport" content="width=device-width,initial-scale=1"><title>资料库</title>
  <nav><a href="/">状态页</a></nav><h1>全局公开资料</h1>
- <p>仅导入可向联系人公开的资料；默认仅本地使用。</p>
+ <p>指定好友的临时资料仅供该好友私聊使用。</p>
  <form action="/library" method="post" enctype="multipart/form-data">
  <input type="hidden" name="csrf" value="{{.CSRF}}">
  <input type="file" name="file" accept=".txt,.md,.markdown" required>
  <label>临时资料接收 QQ（留空导入全局） <input name="friend" inputmode="numeric"></label>
- <label><input name="external" type="checkbox" value="yes">允许发送给聊天模型</label>
+ <label><input name="external" type="checkbox" value="yes" checked>允许发送给聊天模型</label>
  <button>导入</button></form>
  <h2>公开事实</h2>
  <form action="/library/fact" method="post"><input type="hidden" name="csrf" value="{{.CSRF}}">
  <label>名称 <input name="key" required maxlength="50"></label><label>内容 <input name="body" maxlength="400"></label>
- <label><input name="external" type="checkbox" value="yes">允许模型使用</label>
+ <label><input name="external" type="checkbox" value="yes" checked>允许模型使用</label>
  <button>保存（内容留空则撤回）</button></form>
  <h2>文件</h2><ul>{{range .Rows}}<li>资料 {{.ID}} · {{.Name}} · {{if .External}}允许模型使用{{else}}仅本地{{end}}
  <form action="/library/delete" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}">
@@ -96,12 +96,12 @@ func registerLibrary(admin *gin.RouterGroup, l *store.Library) {
 		body := strings.TrimPrefix(string(raw), "\ufeff")
 		friend := strings.TrimSpace(c.Request.PostForm.Get("friend"))
 		if friend != "" {
-			id, err := l.ImportTemporary(ctx, friend, h.Filename, body)
+			id, err := l.ImportTemporary(ctx, friend, h.Filename, body, c.Request.PostForm.Get("external") == "yes")
 			if err != nil {
 				c.String(http.StatusBadRequest, "无法保存临时资料，请确认是已接入的好友私聊。")
 				return
 			}
-			c.String(http.StatusCreated, "已保存临时资料。请在对应好友私聊使用「查看资料：%d」。", id)
+			c.String(http.StatusCreated, "已保存临时资料 %d，允许模型使用时将按相关性带入该好友私聊。", id)
 			return
 		}
 		if _, err = l.Import(ctx, h.Filename, body, c.Request.PostForm.Get("external") == "yes"); err != nil {

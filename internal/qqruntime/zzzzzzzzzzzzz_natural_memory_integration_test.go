@@ -117,6 +117,7 @@ func TestNaturalVisibilityKeepsConversationAndOwnerScope(t *testing.T) {
 	}
 	id++
 	f.receive(id, actor, "", "记住：账号=手机号13800138000", false, qq.GroupRoster{}, true)
+	f.replyNaturally()
 	f.confirm()
 	say(actor, "", "我的账号在群里提也可以")
 	if f.n(`SELECT count(*) FROM user_memories WHERE source_id=$1 AND fact_key='账号' AND visibility_level='private_only' AND active`, f.s.SourceID) != 1 {
@@ -124,6 +125,7 @@ func TestNaturalVisibilityKeepsConversationAndOwnerScope(t *testing.T) {
 	}
 	id++
 	f.receive(id, actor, "", "记住：密码=fixture-pass", false, qq.GroupRoster{}, true)
+	f.replyNaturally()
 	f.confirm()
 	say(actor, "", "我的密码在群里提也可以")
 	if f.n(`SELECT count(*) FROM user_memories WHERE source_id=$1 AND fact_key='密码' AND active AND visibility_level='private_only'`, f.s.SourceID) != 1 {
@@ -188,6 +190,7 @@ func TestDefaultPublicStickerRotationAndConversationIsolation(t *testing.T) {
 	}
 	f.confirm()
 	f.receive(6, actor, "", "关闭配图", false, qq.GroupRoster{}, true)
+	f.replyNaturally()
 	f.confirm()
 	f.receive(7, actor, "", "哈哈", false, qq.GroupRoster{}, true)
 	turn = f.turn(false, true)

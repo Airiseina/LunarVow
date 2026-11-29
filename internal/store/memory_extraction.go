@@ -23,7 +23,7 @@ func (s *QQStore) ExtractionActive(ctx context.Context, x *Extraction) bool {
 	var live bool
 	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM jobs j JOIN events e ON e.id=j.owner_id JOIN sources s ON s.id=e.source_id
 		WHERE j.id=$1 AND j.lease_owner=$2 AND j.fence=$3 AND j.status='running' AND j.lease_until>now() AND s.enabled
-		AND `+eligibleMemoryEvent+` AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id))`, x.Job, x.Worker, x.Fence).Scan(&live)
+		AND `+manageableMemoryEvent+` AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id))`, x.Job, x.Worker, x.Fence).Scan(&live)
 	return err == nil && live
 }
 
@@ -62,7 +62,7 @@ func (s *QQStore) claimExtraction(ctx context.Context, owner, event string) (*Ex
 	err := s.Pool.QueryRow(ctx, `WITH pick AS (
    SELECT j.id FROM jobs j JOIN events e ON e.id=j.owner_id JOIN sources s ON s.id=e.source_id
    WHERE j.kind='a5_extract' AND j.status='queued' AND j.run_after<=now() AND e.source_id=$1 AND s.enabled
-     AND `+eligibleMemoryEvent+`
+	     AND `+manageableMemoryEvent+`
      AND ($3::uuid IS NULL OR e.id=$3)
      AND ($3::uuid IS NOT NULL OR (NOT e.chat_pending AND NOT EXISTS(
        SELECT FROM turns tr JOIN events first ON first.id=tr.input_event_id WHERE tr.thread_id=e.thread_id
@@ -120,7 +120,7 @@ func (s *QQStore) CompleteExtraction(ctx context.Context, x *Extraction, accept 
 	}
 	var eligible bool
 	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM events e JOIN sources s ON s.id=e.source_id WHERE e.id=$1
-		AND e.source_id=$2 AND s.enabled AND `+eligibleMemoryEvent+` AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id))`,
+		AND e.source_id=$2 AND s.enabled AND `+manageableMemoryEvent+` AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id))`,
 		x.Event, s.SourceID).Scan(&eligible); err != nil {
 		return err
 	}
@@ -128,7 +128,13 @@ func (s *QQStore) CompleteExtraction(ctx context.Context, x *Extraction, accept 
 		if x.Decision.Action != "" {
 			err = applyMemoryDecision(ctx, tx, x.Scope, x.Event, x.Decision, x.Input)
 		} else if x.Note.Key != "" {
-			err = saveExtractedNote(ctx, tx, x.Scope, x.Note, x.Event, x.requestedKey)
+			canAdd, e := s.memoryEligible(ctx, tx, x.Event)
+			if e != nil {
+				return e
+			}
+			if canAdd {
+				err = saveExtractedNote(ctx, tx, x.Scope, x.Note, x.Event, x.requestedKey)
+			}
 		}
 		if err != nil {
 			return err

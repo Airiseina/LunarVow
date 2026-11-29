@@ -1,0 +1,158 @@
+package model
+
+import (
+	"context"
+	"encoding/json"
+	"lunarvow/internal/rsi"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type rsiAdapter func(context.Context, Target, []Message, int) (Result, error)
+
+func (f rsiAdapter) Generate(c context.Context, t Target, m []Message, n int) (Result, error) {
+	return f(c, t, m, n)
+}
+
+type independentCriticLedger struct{ next atomic.Int64 }
+
+func (*independentCriticLedger) Active(context.Context) (Revision, error) { return Revision{}, nil }
+func (l *independentCriticLedger) StartCall(context.Context, Call) (int64, error) {
+	return l.next.Add(1), nil
+}
+func (*independentCriticLedger) FinishCall(context.Context, int64, string, *Usage) error { return nil }
+
+func TestCriticDoesNotConsumeChatConcurrency(t *testing.T) {
+	ctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stop()
+	criticStarted := make(chan struct{}, 1)
+	chatStarted := make(chan struct{}, 2)
+	release := make(chan struct{})
+	defer close(release)
+	b := Uniform(Target{"fixture", "chat"})
+	b["critic"] = Target{"fixture", "critic"}
+	g := New(&independentCriticLedger{}, rsiAdapter(func(ctx context.Context, target Target, _ []Message, _ int) (Result, error) {
+		if target.Model == "critic" {
+			criticStarted <- struct{}{}
+		} else {
+			chatStarted <- struct{}{}
+		}
+		select {
+		case <-ctx.Done():
+			return Result{}, ctx.Err()
+		case <-release:
+		}
+		if target.Model == "critic" {
+			raw, _ := json.Marshal(rsi.Mock(rsi.Input{}))
+			return Result{Text: string(raw)}, nil
+		}
+		return Result{Text: "好呀"}, nil
+	}), b, map[string]bool{"fixture": true})
+	go func() { _, _ = g.EvaluateReply(ctx, "event", rsi.Input{}, nil) }()
+	select {
+	case <-criticStarted:
+	case <-ctx.Done():
+		t.Fatal("critic did not start")
+	}
+	for range 2 {
+		go func() { _, _ = g.Chat(ctx, "", nil, nil) }()
+	}
+	for range 2 {
+		select {
+		case <-chatStarted:
+		case <-ctx.Done():
+			t.Fatal("critic blocked a chat slot")
+		}
+	}
+}
+func TestOptionalCriticLegacyBindings(t *testing.T) {
+	for _, vision := range []bool{false, true} {
+		b := Uniform(Target{"fixture", "chat"})
+		if len(b) != 4 {
+			t.Fatal("optional role in Uniform")
+		}
+		if vision {
+			b["vision"] = Target{"fixture", "image"}
+		}
+		l := &roleLedger{revision: Revision{ID: 8, Bindings: b}}
+		defaults := Uniform(Target{"fixture", "chat"})
+		defaults["critic"] = Target{"fixture", "judge"}
+		g := New(l, nil, defaults, map[string]bool{"fixture": true})
+		if !g.Validate(b) {
+			t.Fatal("legacy rejected")
+		}
+		r, err := g.Active(context.Background())
+		if err != nil || r.Bindings["critic"].Model != "judge" {
+			t.Fatal(r, err)
+		}
+		if _, ok := b["critic"]; ok {
+			t.Fatal("original map mutated")
+		}
+		r.Bindings["chat"] = Target{}
+		if b["chat"].Model != "chat" {
+			t.Fatal("aliased map")
+		}
+	}
+}
+
+func TestProactiveCriticKeepsDialogueRolesAndExcludesSystemBlocks(t *testing.T) {
+	l := &roleLedger{}
+	b := Uniform(Target{"fixture", "chat"})
+	b["critic"] = Target{"fixture", "critic"}
+	g := New(l, rsiAdapter(func(_ context.Context, _ Target, m []Message, _ int) (Result, error) {
+		var in rsi.Input
+		if err := json.Unmarshal([]byte(m[len(m)-1].Text), &in); err != nil {
+			t.Fatal(err)
+		}
+		if len(in.Context) != 3 || in.Context[0].Role != "user" || in.Context[0].Speaker != "阿川" || in.Context[1].Role != "assistant" || in.Context[2].Speaker != "青禾" {
+			t.Fatal("conversation roles lost", in)
+		}
+		if strings.Contains(m[len(m)-1].Text, "INTERNAL_PERSONA") {
+			t.Fatal("internal instructions became dialogue")
+		}
+		return Result{Text: `{"verdict":"allow"}`}, nil
+	}), b, map[string]bool{"fixture": true})
+	_, err := g.CritiqueProactive(context.Background(), "turn", []Message{{Role: "system", Text: "INTERNAL_PERSONA"}, {Role: "user", Speaker: "阿川", Text: "这个问题怎么解"}, {Role: "assistant", Text: "可以试第一个方法"}, {Role: "system", Text: "INTERNAL_PERSONA"}, {Role: "user", Speaker: "青禾", Text: "我试过了，第二个才对"}}, "那就试试", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+func TestCriticAuditedAndInvalidJSONRecorded(t *testing.T) {
+	l := &roleLedger{}
+	b := Uniform(Target{"mock", "chat"})
+	b["critic"] = Target{"mock", "critic"}
+	g := New(l, nil, b, map[string]bool{"mock": true})
+	card, err := g.EvaluateReply(context.Background(), "event", rsi.Input{Signal: "negative"}, func(context.Context) bool { return true })
+	if err != nil || card.Verdict != "needs_improvement" || len(l.calls) != 1 || l.calls[0].Role != "critic" || l.calls[0].Purpose != "rsi" {
+		t.Fatal(card, l.calls, err)
+	}
+	b["critic"] = Target{"fixture", "critic"}
+	g = New(l, rsiAdapter(func(context.Context, Target, []Message, int) (Result, error) {
+		return Result{Text: `{"naturalness":9}`}, nil
+	}), b, map[string]bool{"fixture": true})
+	if _, err = g.EvaluateReply(context.Background(), "event", rsi.Input{}, nil); Code(err) != "invalid_rsi_assessment" {
+		t.Fatal(err)
+	}
+}
+
+type styleSourceFunc func(context.Context) (Style, error)
+
+func (f styleSourceFunc) ActiveStyle(c context.Context) (Style, error) { return f(c) }
+func TestStyleAppliesAtChatStartWithoutCancellingInFlight(t *testing.T) {
+	l := &roleLedger{}
+	version := int64(7)
+	g := New(l, rsiAdapter(func(_ context.Context, _ Target, m []Message, _ int) (Result, error) {
+		if !strings.HasPrefix(m[0].Text, Personality) || !strings.Contains(m[0].Text, "简短自然") {
+			t.Error("style absent")
+		}
+		version = 8
+		return Result{Text: "好呀"}, nil
+	}), Uniform(Target{"fixture", "chat"}), map[string]bool{"fixture": true})
+	g.Styles = styleSourceFunc(func(context.Context) (Style, error) { return Style{version, "简短自然"}, nil })
+	text, err := g.Chat(context.Background(), "", nil, func(context.Context) bool { return true })
+	if err != nil || text != "好呀" || l.calls[0].Personality != "lunarvow-v2+rsi:7" {
+		t.Fatal(text, l.calls, err)
+	}
+}

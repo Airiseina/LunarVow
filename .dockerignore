@@ -8,7 +8,14 @@
 !internal/**
 !migrations/
 !migrations/**
+!sdk/
+!sdk/**
 !web/
 !web/**
 !vendor/
 !vendor/**
+web/admin/node_modules/
+web/admin/node_modules/**
+web/admin/*.tsbuildinfo
+web/dist/assets/**
+web/dist/app.html

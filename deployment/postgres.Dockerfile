@@ -1,6 +1,11 @@
 FROM postgres:17.11-bookworm AS build
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake git ca-certificates postgresql-server-dev-17 && rm -rf /var/lib/apt/lists/*
+ARG DEBIAN_MIRROR=http://mirrors.aliyun.com
+ARG PGDG_MIRROR=http://mirrors.aliyun.com/postgresql/repos/apt
+RUN if [ -n "$DEBIAN_MIRROR" ]; then sed -i "s|http://deb.debian.org|$DEBIAN_MIRROR|g" /etc/apt/sources.list.d/debian.sources; fi \
+    && if [ -n "$PGDG_MIRROR" ]; then sed -i "s|http://apt.postgresql.org/pub/repos/apt|$PGDG_MIRROR|g" /etc/apt/sources.list.d/pgdg.list; fi \
+    && PG_PKG_VER="$(dpkg-query -W -f='${Version}' postgresql-17)" \
+    && apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake git ca-certificates "postgresql-server-dev-17=${PG_PKG_VER}" && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 ENV PG_CONFIG=/usr/lib/postgresql/17/bin/pg_config
 RUN git clone --depth 1 --branch v0.8.1 https://github.com/pgvector/pgvector.git vector \

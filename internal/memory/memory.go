@@ -48,9 +48,10 @@ func Parse(s string) (Intent, bool) {
 }
 
 type Fact struct {
-	ID, Revision int64
-	Key, Body    string
-	Weight       int
+	ID, Revision             int64
+	Key, Body                string
+	Weight                   int
+	Format, Kind, Visibility string
 }
 type ranked struct {
 	Fact

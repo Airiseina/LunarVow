@@ -19,6 +19,7 @@ func TestLookupKeepsPrivateMemoryAndOriginalQuestion(t *testing.T) {
 	const question = "帮我查一下今天东京天气，适合穿我喜欢的风衣吗？"
 	f.set("friend", actor, 65)
 	f.receive(1, actor, "", "记住：偏好=青色防风风衣", false, qq.GroupRoster{}, true)
+	f.replyNaturally()
 	f.confirm()
 	f.lookup = true
 	f.receive(2, actor, "", question, false, qq.GroupRoster{}, true)
@@ -132,6 +133,7 @@ func TestAdminMemoryAndGroupPrivacy(t *testing.T) {
 		t.Fatal("oral withdrawal by content did not apply", got)
 	}
 	f.receive(7, f.admin, "", "记住：称呼=青禾", false, qq.GroupRoster{}, true)
+	f.replyNaturally()
 	f.confirm()
 	if f.n(`SELECT count(*) FROM user_memories WHERE source_id=$1 AND fact_key='称呼' AND body='青禾' AND active`, f.s.SourceID) != 1 {
 		t.Fatal("explicitly named memory was deferred to model approval", err)
@@ -145,7 +147,7 @@ func TestAdminMemoryAndGroupPrivacy(t *testing.T) {
 	f.finish(greeting, "")
 }
 
-func TestExplicitMemoryWritesSurviveClassifierRejection(t *testing.T) {
+func TestMemoryPhrasesUseSemanticChatBeforeReply(t *testing.T) {
 	f := phaseOneDB(t, "24951")
 	const actor = "24952"
 	f.set("friend", actor, 70)
@@ -153,6 +155,7 @@ func TestExplicitMemoryWritesSurviveClassifierRejection(t *testing.T) {
 	command := func(id int, body string) {
 		t.Helper()
 		f.receive(id, actor, "", body, false, qq.GroupRoster{}, true)
+		f.replyNaturally()
 		f.confirm()
 	}
 	command(1, "记住：暗号=旧值")
@@ -256,6 +259,7 @@ func TestMemoryQuotaAndColdOriginal(t *testing.T) {
 	command := func(id int, body string) {
 		t.Helper()
 		f.receive(id, actor, "", body, false, qq.GroupRoster{}, true)
+		f.replyNaturally()
 		f.confirm()
 	}
 	command(2, "记住：新偏好=我喜欢吃火锅")
@@ -283,7 +287,15 @@ func TestMemoryQuotaAndColdOriginal(t *testing.T) {
 	if f.n(`SELECT count(*) FROM memory_fact_contents WHERE source_id=$1 AND fact_key='笔记1' AND trajectory_state='consolidated' AND length(body)<length(full_body) AND full_card->>'value'='原始卡片'`, f.s.SourceID) != 1 {
 		t.Fatal("clustered original and its card were not moved to cold storage")
 	}
-	command(4, "查看记忆：笔记1")
+	f.receive(4, actor, "", "笔记1的原文末尾是什么", false, qq.GroupRoster{}, true)
+	readTurn := f.turn(false, true)
+	msgs, err := f.s.PrepareContext(f.ctx, readTurn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.finish(readTurn, "原文末尾")
+	f.confirm()
+	_ = msgs
 	if f.n(`SELECT count(*) FROM actions a JOIN outbox o ON o.action_id=a.id WHERE a.source_id=$1 AND o.payload::text LIKE '%原文末尾%'`, f.s.SourceID) != 1 {
 		t.Fatal("explicit read lost cold tail")
 	}
@@ -325,6 +337,7 @@ func TestNightSummariesSurviveMultipleBatchesAndWithdrawal(t *testing.T) {
 	}
 	check(163, night)
 	f.receive(2, actor, "", "忘记：旅记1", false, qq.GroupRoster{}, true)
+	f.replyNaturally()
 	f.confirm()
 	check(162, night)
 	check(162, night.AddDate(0, 0, 8))

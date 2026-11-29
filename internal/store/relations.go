@@ -127,7 +127,7 @@ func (r Relations) SetScore(ctx context.Context, kind, id string, score int, use
 	return tx.Commit(ctx)
 }
 
-func setFriendScore(ctx context.Context, tx pgx.Tx, source, actor string, score int) (int, error) {
+func setFriendScore(ctx context.Context, tx pgx.Tx, source, actor string, score int, origin ...string) (int, error) {
 	if _, err := tx.Exec(ctx, `INSERT INTO qq_relations(source_id,actor_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, source, actor); err != nil {
 		return 0, err
 	}
@@ -139,14 +139,14 @@ func setFriendScore(ctx context.Context, tx pgx.Tx, source, actor string, score 
 	if score == previous {
 		return previous, nil
 	}
-	if added, err := logAffinity(ctx, tx, source, "", "", "friend", actor, "admin_set", score-previous, nil); err != nil || !added {
+	if added, err := logAffinity(ctx, tx, source, originValue(origin, 0), originValue(origin, 1), "friend", actor, "admin_set", score-previous, nil); err != nil || !added {
 		return previous, err
 	}
 	_, err := tx.Exec(ctx, `UPDATE qq_relations SET score=$3 WHERE source_id=$1 AND actor_id=$2`, source, actor, score)
 	return previous, err
 }
 
-func (r Relations) setGroupScore(ctx context.Context, tx pgx.Tx, source, id string, score int) (int, error) {
+func (r Relations) setGroupScore(ctx context.Context, tx pgx.Tx, source, id string, score int, origin ...string) (int, error) {
 	var thread string
 	err := tx.QueryRow(ctx, `INSERT INTO threads(logical_key,kind,group_id) VALUES($1,'group',$2)
       ON CONFLICT(logical_key) DO UPDATE SET logical_key=EXCLUDED.logical_key RETURNING id::text`,
@@ -165,7 +165,7 @@ func (r Relations) setGroupScore(ctx context.Context, tx pgx.Tx, source, id stri
 		return 0, err
 	}
 	if previous != score {
-		if added, err := logAffinity(ctx, tx, source, "", "", "group", id, "admin_set", score-previous, nil); err != nil || !added {
+		if added, err := logAffinity(ctx, tx, source, originValue(origin, 0), originValue(origin, 1), "group", id, "admin_set", score-previous, nil); err != nil || !added {
 			return previous, err
 		}
 	}
@@ -174,4 +174,11 @@ func (r Relations) setGroupScore(ctx context.Context, tx pgx.Tx, source, id stri
 		err = clearGroupParticipation(ctx, tx, thread)
 	}
 	return previous, err
+}
+
+func originValue(origin []string, n int) string {
+	if n < len(origin) {
+		return origin[n]
+	}
+	return ""
 }

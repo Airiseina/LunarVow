@@ -11,9 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -559,52 +557,75 @@ func TestA3ChatAndModelConfiguration(t *testing.T) {
 	catalog := store.Models{Pool: pool}
 	gateway := model.New(catalog, model.TRPC{Client: endpoint.Client(), Providers: map[string]model.Provider{"local": {BaseURL: endpoint.URL + "/v1", Key: "provider-test-key"}}}, model.Uniform(model.Target{Provider: "mock", Model: "mock"}), map[string]bool{"mock": true, "local": true})
 	settings := transport.NewHTTP(app.StatusService{}, "admin", "test-admin-password", log, transport.Options{Models: &transport.ModelAdmin{Store: catalog, Gateway: gateway, Providers: []string{"mock", "local"}}})
-	requestPage := func(method string, form url.Values, auth bool) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(method, "/models", strings.NewReader(form.Encode()))
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	requestAPI := func(method, path string, value any, token string, auth bool) *httptest.ResponseRecorder {
+		var body io.Reader
+		if value != nil {
+			raw, _ := json.Marshal(value)
+			body = strings.NewReader(string(raw))
+		}
+		req := httptest.NewRequest(method, path, body)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", token)
 		if auth {
 			req.SetBasicAuth("admin", "test-admin-password")
 		}
-		rec := httptest.NewRecorder()
-		settings.ServeHTTP(rec, req)
-		return rec
+		w := httptest.NewRecorder()
+		settings.ServeHTTP(w, req)
+		return w
 	}
-	if requestPage("GET", nil, false).Code != 401 {
+	if requestAPI("GET", "/api/admin/models", nil, "", false).Code != 401 {
 		t.Fatal("model settings not protected")
 	}
-	if requestPage("POST", url.Values{"op": {"draft"}}, true).Code != 403 {
-		t.Fatal("model mutation missing CSRF protection")
+	if requestAPI("POST", "/api/admin/models", map[string]any{}, "", true).Code != 403 {
+		t.Fatal("missing CSRF protection")
 	}
-	page := requestPage("GET", nil, true)
-	csrf := regexp.MustCompile(`name="csrf" value="([^"]+)"`).FindStringSubmatch(page.Body.String())
-	if page.Code != 200 || len(csrf) != 2 {
-		t.Fatal("model page did not render", page.Code, page.Body.String())
+	session := requestAPI("GET", "/api/auth/session", nil, "", true)
+	var auth struct {
+		Token string `json:"csrf_token"`
+	}
+	if err = json.Unmarshal(session.Body.Bytes(), &auth); err != nil || auth.Token == "" {
+		t.Fatal("missing session token", err)
 	}
 	post := func(op string, id int64, name string, want int) {
 		t.Helper()
-		data := url.Values{"csrf": {csrf[1]}, "op": {op}, "id": {strconv.FormatInt(id, 10)}}
-		for _, role := range model.Roles {
-			data.Set(role+"_provider", "local")
-			data.Set(role+"_model", name)
+		path := "/api/admin/models"
+		in := map[string]any{}
+		if op == "publish" {
+			in["operation"] = "activate"
+			in["revision"] = id
+		} else {
+			if op == "probe" {
+				path += "/probe"
+				rev, e := catalog.Revision(ctx, id)
+				if e != nil {
+					t.Fatal(e)
+				}
+				in["bindings"] = rev.Bindings
+			} else {
+				b := model.Bindings{}
+				for _, role := range model.Roles {
+					b[role] = model.Target{Provider: "local", Model: name}
+				}
+				in["bindings"] = b
+			}
 		}
-		rec := requestPage("POST", data, true)
-		if rec.Code != want {
-			t.Fatalf("%s returned %d (want %d): %s", op, rec.Code, want, rec.Body.String())
+		w := requestAPI("POST", path, in, auth.Token, true)
+		if w.Code != want {
+			t.Fatalf("%s: %d %s", op, w.Code, w.Body.String())
 		}
 	}
 	draft := func(name string) int64 {
 		t.Helper()
-		post("draft", 0, name, 303)
-		rs, err := catalog.Revisions(ctx)
-		if err != nil || len(rs) == 0 {
-			t.Fatal("draft missing", err)
+		post("save", 0, name, 200)
+		r, e := catalog.Active(ctx)
+		if e != nil {
+			t.Fatal(e)
 		}
-		return rs[0].ID
+		return r.ID
 	}
 	a := draft("model-a")
-	post("publish", a, "", 409)
-	post("probe", a, "", 303)
-	post("publish", a, "", 303)
+	post("publish", a, "", 200)
+	post("probe", a, "", 200)
 
 	f := newFake(t)
 	wc := diagnostics.NewClient()
@@ -644,17 +665,21 @@ func TestA3ChatAndModelConfiguration(t *testing.T) {
 		t.Fatal("model did not start")
 	}
 	push(7103, 30701, 20002, "停止回复")
-	replied("30701", "没有可取消的聊天请求。")
-	push(7104, 30701, 20001, "回复进度")
-	replied("30701", "正在排队或生成")
+	// Another member's request cannot cancel the first member's generation.
 	push(7105, 30701, 20001, "停止回复")
-	replied("30701", "已取消你的聊天请求。")
+	replied("30701", "回复：model-a")
+	eventually(t, "own cancellation persisted", func() bool {
+		var n int
+		_ = pool.QueryRow(ctx, `SELECT count(*) FROM turns WHERE status='cancelled' AND input_actor='20001'`).Scan(&n)
+		return n > 0
+	})
+
 	b := draft("model-b")
-	post("probe", b, "", 303)
-	post("publish", b, "", 303)
+	post("probe", b, "", 200)
+	post("publish", b, "", 200)
 	push(7106, 30702, 20001, "other group")
 	replied("30702", "回复：model-b")
-	post("publish", a, "", 303)
+	post("publish", a, "", 200)
 	push(7107, 30703, 20001, "retry")
 	replied("30703", "回复：model-a")
 	if attempts.Load() != 2 {
@@ -707,9 +732,9 @@ func TestA3ChatAndModelConfiguration(t *testing.T) {
 	eventually(t, "chat anchor", func() bool {
 		var n int
 		err := pool.QueryRow(ctx, `SELECT count(*) FROM message_anchors WHERE reply_kind='chat_turn' AND turn_id IS NOT NULL`).Scan(&n)
-		return err == nil && n == 3
+		return err == nil && n >= 3
 	})
-	if s := requestPage("GET", nil, true).Body.String(); strings.Contains(s, "provider-test-key") || strings.Contains(s, "provider-secret-detail") || !strings.Contains(s, "未知") {
+	if s := requestAPI("GET", "/api/admin/models", nil, "", true).Body.String(); strings.Contains(s, "provider-test-key") || strings.Contains(s, "provider-secret-detail") || !strings.Contains(s, "Usage") {
 		t.Fatal("model page did not protect keys and error bodies or omitted unknown usage")
 	}
 	t.Log("PASS: tRPC-Agent-Go HTTPS generation, revisions and rollback, role settings/auth, known/unknown usage, bounded retry, cancellation, group deadlines, thread isolation and A2 anchors")

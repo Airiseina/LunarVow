@@ -25,8 +25,21 @@ type Config struct {
 	QQ       QQ            `json:"qq"`
 	Model    Model         `json:"model"`
 	Memory   Memory        `json:"memory"`
+	RSI      RSI           `json:"rsi"`
+	Log      Log           `json:"log"`
 	Redline  redline.Terms `json:"redline"`
 	dir      string
+}
+type Log struct {
+	Level  string `json:"level"`
+	Format string `json:"format"`
+}
+type RSI struct {
+	Enabled         bool   `json:"enabled"`
+	AutoApplyGlobal bool   `json:"auto_apply_global"`
+	ProactiveGate   bool   `json:"proactive_gate"`
+	CriticProvider  string `json:"critic_provider"`
+	CriticModel     string `json:"critic_model"`
 }
 type Memory struct {
 	Embedding       retriever.Endpoint `json:"embedding"`
@@ -86,6 +99,7 @@ func Load(path string) (Config, error) {
 		Database: Database{Host: "127.0.0.1", Port: 5432, Name: "lunarvow", User: "lunarvow", SSLMode: "disable", MaxConnections: 8},
 		Model:    Model{Mode: "disabled"},
 		QQ:       QQ{RequestTimeoutSeconds: 10},
+		Log:      Log{Level: "info", Format: "text"},
 	}
 	if path != "" {
 		f, err := os.Open(path)
@@ -114,6 +128,7 @@ func Load(path string) (Config, error) {
 		c.dir = filepath.Dir(path)
 	}
 	for name, target := range map[string]*string{
+		"LOG_LEVEL": &c.Log.Level, "LOG_FORMAT": &c.Log.Format,
 		"HTTP_LISTEN":          &c.HTTP.Listen,
 		"MEMORY_EMBEDDING_URL": &c.Memory.Embedding.URL, "MEMORY_EMBEDDING_MODEL": &c.Memory.Embedding.Model,
 		"MEMORY_RERANKER_URL": &c.Memory.Reranker.URL, "MEMORY_RERANKER_MODEL": &c.Memory.Reranker.Model,
@@ -124,6 +139,7 @@ func Load(path string) (Config, error) {
 		"QQ_WEBSOCKET_URL": &c.QQ.WebSocketURL, "QQ_ACCOUNT_ID": &c.QQ.AccountID, "QQ_ADMIN_ID": &c.QQ.AdminID,
 		"QQ_TRIAL_GROUP":  &c.QQ.TrialGroup,
 		"QQ_VISION_MODEL": &c.QQ.VisionModel, "QQ_VISION_PROVIDER": &c.QQ.VisionProvider,
+		"RSI_CRITIC_PROVIDER": &c.RSI.CriticProvider, "RSI_CRITIC_MODEL": &c.RSI.CriticModel,
 		"MODEL_MODE": &c.Model.Mode, "MODEL_MODELS_URL": &c.Model.ModelsURL, "MODEL_BASE_URL": &c.Model.BaseURL,
 		"MODEL_ID": &c.Model.ID, "MODEL_API_KEY_FILE": &c.Model.APIKeyFile,
 	} {
@@ -131,7 +147,7 @@ func Load(path string) (Config, error) {
 			*target = v
 		}
 	}
-	for name, target := range map[string]*bool{"MEMORY_RAPTOR_ENABLED": &c.Memory.StructuredIndex.Raptor, "MEMORY_GRAPH_ENABLED": &c.Memory.StructuredIndex.Graph, "QQ_REVERSE_WS": &c.QQ.ReverseWS, "QQ_PROACTIVE_DM": &c.QQ.ProactiveDM, "QQ_SEND_MEDIA": &c.QQ.SendMedia} {
+	for name, target := range map[string]*bool{"RSI_ENABLED": &c.RSI.Enabled, "RSI_AUTO_APPLY_GLOBAL": &c.RSI.AutoApplyGlobal, "RSI_PROACTIVE_GATE": &c.RSI.ProactiveGate, "MEMORY_RAPTOR_ENABLED": &c.Memory.StructuredIndex.Raptor, "MEMORY_GRAPH_ENABLED": &c.Memory.StructuredIndex.Graph, "QQ_REVERSE_WS": &c.QQ.ReverseWS, "QQ_PROACTIVE_DM": &c.QQ.ProactiveDM, "QQ_SEND_MEDIA": &c.QQ.SendMedia} {
 		if v, ok := os.LookupEnv("LUNARVOW_" + name); ok && v != "" {
 			enabled, err := strconv.ParseBool(v)
 			if err != nil {
@@ -177,6 +193,17 @@ func Load(path string) (Config, error) {
 		if (p.URL != "" || p.Model != "") && (!endpoint(p.URL) || strings.TrimSpace(p.Model) == "" || len(p.Model) > 128) {
 			return c, invalid("memory." + name + " requires an HTTP(S) URL and model")
 		}
+	}
+	if (c.RSI.CriticProvider != "" && c.RSI.CriticProvider != "disabled" && c.RSI.CriticModel == "") || len(c.RSI.CriticModel) > 128 {
+		return c, invalid("rsi.critic_model is required for a configured critic provider (maximum 128 bytes)")
+	}
+	c.Log.Level = strings.ToLower(strings.TrimSpace(c.Log.Level))
+	c.Log.Format = strings.ToLower(strings.TrimSpace(c.Log.Format))
+	if c.Log.Level != "debug" && c.Log.Level != "info" && c.Log.Level != "warn" && c.Log.Level != "error" {
+		return c, invalid("log.level must be debug, info, warn or error")
+	}
+	if c.Log.Format != "text" && c.Log.Format != "json" {
+		return c, invalid("log.format must be text or json")
 	}
 	return c, nil
 }

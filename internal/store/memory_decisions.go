@@ -3,15 +3,26 @@ package store
 import (
 	"context"
 	"errors"
+	"log/slog"
 
 	"github.com/jackc/pgx/v5"
 	"lunarvow/internal/memory"
+	"lunarvow/internal/trace"
 )
 
 type memoryReader interface {
 	taskQuery
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }
+
+// Low-score friends can withdraw or tighten their own existing memories.
+// This does not authorize new memories or retrieval in a chat prompt.
+const manageableMemoryEvent = `(` + eligibleMemoryEvent + ` OR EXISTS(
+	SELECT FROM qq_messages q JOIN qq_relations r ON r.source_id=e.source_id AND r.actor_id=e.actor_id
+	WHERE q.event_id=e.id AND q.sender_is_friend AND NOT q.anonymous AND r.score>=0
+	AND NOT EXISTS(SELECT FROM qq_group_activity g WHERE g.thread_id=e.thread_id AND g.score<0)
+	AND EXISTS(SELECT FROM user_memories m WHERE m.source_id=e.source_id AND m.subject=e.actor_id
+	  AND m.thread_id=e.thread_id AND m.active AND ` + admittedMemoryFact + `)))`
 
 func memoryInput(ctx context.Context, q memoryReader, a AccessScope, event, text string) (memory.Input, error) {
 	in := memory.Input{Text: text}
@@ -40,7 +51,7 @@ func memoryInput(ctx context.Context, q memoryReader, a AccessScope, event, text
 	rows, err = q.Query(ctx, `SELECT m.id,m.revision,m.fact_key,left(m.full_body,240) FROM memory_fact_contents m
 		WHERE source_id=$1 AND thread_id=$2 AND subject=$3 AND active AND `+admittedMemoryFact+`
 		AND (($4='dm' AND visibility='PRIVATE') OR ($4='group' AND visibility='GROUP_ONLY' AND visibility_level='chat_shareable'))
-		ORDER BY valid_from DESC,id DESC LIMIT 80`, a.Source, a.Thread, a.Actor, a.Kind)
+		ORDER BY (strpos($5,m.fact_key)>0) DESC,valid_from DESC,id DESC LIMIT 80`, a.Source, a.Thread, a.Actor, a.Kind, text)
 	if err != nil {
 		return in, err
 	}
@@ -61,12 +72,18 @@ func recordMemoryCommand(ctx context.Context, tx pgx.Tx, event, key string) erro
 	return err
 }
 
+func recordMemoryFeedback(ctx context.Context, tx pgx.Tx, event, kind string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO memory_feedback(event_id,kind) VALUES($1,$2) ON CONFLICT DO NOTHING`, event, kind)
+	return err
+}
+
 // Called by ingress while its short transaction holds the conversation lock.
 func (s *QQStore) observeMemory(ctx context.Context, tx pgx.Tx, a AccessScope, event, text string) error {
 	if !memory.CanClassify(text) {
 		return nil
 	}
-	eligible, err := s.memoryEligible(ctx, tx, event)
+	var eligible bool
+	err := tx.QueryRow(ctx, `SELECT `+manageableMemoryEvent+` FROM events e WHERE e.id=$1 AND e.source_id=$2`, event, s.SourceID).Scan(&eligible)
 	if err != nil || !eligible {
 		return err
 	}
@@ -128,6 +145,25 @@ func applyMemoryDecision(ctx context.Context, tx pgx.Tx, a AccessScope, event st
 	if d.Action == "none" {
 		return nil
 	}
+	var canAdd bool
+	if err := tx.QueryRow(ctx, `SELECT `+eligibleMemoryEvent+` FROM events e WHERE e.id=$1`, event).Scan(&canAdd); err != nil {
+		return err
+	}
+	if !canAdd && d.Action != "forget" && !(d.Action == "set_visibility" && d.Visibility == "private_only") {
+		return nil
+	}
+	if !canAdd {
+		found := false
+		for _, fact := range in.Facts {
+			if d.MemoryID == fact.ID || d.MemoryID == 0 && d.Key == fact.Key {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil
+		}
+	}
 	if d.MemoryID != 0 {
 		var found bool
 		for _, fact := range in.Facts {
@@ -158,6 +194,7 @@ func applyMemoryDecision(ctx context.Context, tx pgx.Tx, a AccessScope, event st
 	if superseded {
 		return nil
 	}
+	slog.InfoContext(ctx, "记忆语义决策", append(trace.MemoryFields(d.Key, d.Value, "", "", d.Visibility), "action", d.Action, "id", d.MemoryID, "event", event)...)
 	switch d.Action {
 	case "set_visibility":
 		return setMemoryVisibility(ctx, tx, a, d.MemoryID, d.Key, d.Visibility)
@@ -167,7 +204,10 @@ func applyMemoryDecision(ctx context.Context, tx pgx.Tx, a AccessScope, event st
 		}
 		_, err := tx.Exec(ctx, `INSERT INTO memory_suppressions(source_id,thread_id,subject,fact_key,restriction)
 			VALUES($1,$2,$3,$4,'forget') ON CONFLICT(source_id,thread_id,subject,fact_key) DO UPDATE SET restriction='forget'`, a.Source, a.Thread, a.Actor, d.Key)
-		return err
+		if err != nil {
+			return err
+		}
+		return recordMemoryFeedback(ctx, tx, event, "forget")
 	case "upsert":
 		n := memory.Describe(d.Key, d.Value, event)
 		n.Public = d.Visibility == "chat_shareable" && !memory.HardSensitive(d.Key+"="+d.Value)
@@ -178,11 +218,21 @@ func applyMemoryDecision(ctx context.Context, tx pgx.Tx, a AccessScope, event st
 			}
 		}
 		requested := ""
+		corrected := d.MemoryID != 0
 		if d.MemoryID != 0 {
 			requested = d.Key
 		}
+		if intent, ok := memory.Parse(in.Text); ok && (intent.Kind == "correct" || intent.Kind == "put") {
+			requested = d.Key
+			corrected = intent.Kind == "correct"
+		}
 		if err := saveExtractedNote(ctx, tx, a, n, event, requested); err != nil {
 			return err
+		}
+		if corrected {
+			if err := recordMemoryFeedback(ctx, tx, event, "correct"); err != nil {
+				return err
+			}
 		}
 		if d.Private {
 			_, err := tx.Exec(ctx, `SELECT bump_memory_scope($1,'subject:'||$2::text)`, a.Source, a.Actor)

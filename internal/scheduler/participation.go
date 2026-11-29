@@ -35,7 +35,7 @@ func (p Participation) Groups(ctx context.Context) {
 			tick.Reset(delay)
 			cancel()
 			if err != nil && ctx.Err() == nil {
-				p.Log.Warn("group participation scheduling failed", "code", "database_unavailable")
+				p.Log.Warn("群聊巡检调度失败", "code", "database_unavailable")
 			}
 		}
 	}
@@ -59,7 +59,7 @@ func (p Participation) Friends(ctx context.Context) {
 			err = p.Ledger.SchedulePrivateChat(db, p.Policy, friends, now)
 			cancel()
 			if err != nil && ctx.Err() == nil {
-				p.Log.Warn("private chat scheduling failed", "code", "database_unavailable")
+				p.Log.Warn("主动私聊调度失败", "code", "database_unavailable")
 			}
 		}
 	}

@@ -38,7 +38,7 @@ func TestHealthReadinessAndAdminIsolation(t *testing.T) {
 	if got := do(h, "/readyz", false).Code; got != 503 {
 		t.Fatalf("readiness during database failure = %d", got)
 	}
-	for _, path := range []string{"/", "/api/admin/status", "/api/admin/qq"} {
+	for _, path := range []string{"/api/admin/status", "/api/admin/qq"} {
 		if got := do(h, path, false).Code; got != 401 {
 			t.Fatalf("unauthenticated %s = %d", path, got)
 		}

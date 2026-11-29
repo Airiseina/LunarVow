@@ -1,0 +1,439 @@
+package transport
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"lunarvow/internal/model"
+	"lunarvow/internal/store"
+	"lunarvow/internal/trace"
+)
+
+func apiResult(c *gin.Context, value any, err error) {
+	if err != nil {
+		var input store.InputError
+		if errors.As(err, &input) {
+			c.JSON(400, gin.H{"error": input.Error()})
+			return
+		}
+		if errors.Is(err, store.ErrRelationInput) || errors.Is(err, store.ErrSticker) || errors.Is(err, store.ErrModelRevision) {
+			c.JSON(400, gin.H{"error": "输入无效，请检查号码、分数、标签或版本"})
+			return
+		}
+		c.JSON(503, gin.H{"error": "操作未完成，请检查输入与数据库状态"})
+		return
+	}
+	c.JSON(200, value)
+}
+func apiInput(c *gin.Context, value any) bool {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)
+	if c.ShouldBindJSON(value) != nil {
+		c.JSON(400, gin.H{"error": "请求内容无效"})
+		return false
+	}
+	return true
+}
+
+func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
+	actor := "admin:" + username
+	if a := o.Models; a != nil {
+		var probeMu sync.Mutex
+		probes := []model.ProbeResult{}
+		admin.GET("/models", func(c *gin.Context) {
+			ctx, stop := context.WithTimeout(c.Request.Context(), 3*time.Second)
+			defer stop()
+			active, err := a.Gateway.Active(ctx)
+			if err != nil {
+				apiResult(c, nil, err)
+				return
+			}
+			revs, err := a.Store.Revisions(ctx)
+			if err != nil {
+				apiResult(c, nil, err)
+				return
+			}
+			calls, err := a.Store.Calls(ctx)
+			probeMu.Lock()
+			results := append([]model.ProbeResult{}, probes...)
+			probeMu.Unlock()
+			apiResult(c, gin.H{"active": active, "revisions": revs, "calls": calls, "roles": model.Roles, "providers": a.Providers, "probes": results}, err)
+		})
+		admin.POST("/models", func(c *gin.Context) {
+			var in struct {
+				Bindings  model.Bindings `json:"bindings"`
+				Revision  int64          `json:"revision"`
+				Operation string         `json:"operation"`
+			}
+			if !apiInput(c, &in) {
+				return
+			}
+			ctx, stop := context.WithTimeout(c.Request.Context(), 3*time.Second)
+			defer stop()
+			if in.Operation == "activate" {
+				if in.Revision != 0 {
+					r, err := a.Store.Revision(ctx, in.Revision)
+					if err != nil || !a.Gateway.Validate(r.Bindings) {
+						c.JSON(400, gin.H{"error": "版本不可用"})
+						return
+					}
+				}
+				apiResult(c, gin.H{"revision": in.Revision}, a.Store.Activate(ctx, in.Revision, actor))
+				return
+			}
+			if !a.Gateway.Validate(in.Bindings) {
+				c.JSON(400, gin.H{"error": "请填写有效供应商与模型名"})
+				return
+			}
+			id, err := a.Store.SaveAndActivate(ctx, in.Bindings, actor)
+			apiResult(c, gin.H{"revision": id}, err)
+		})
+		admin.POST("/models/probe", func(c *gin.Context) {
+			var in struct {
+				Bindings model.Bindings `json:"bindings"`
+				Role     string         `json:"role"`
+			}
+			if !apiInput(c, &in) {
+				return
+			}
+			if !a.Gateway.Validate(in.Bindings) {
+				c.JSON(400, gin.H{"error": "模型绑定无效"})
+				return
+			}
+			ctx, stop := context.WithTimeout(c.Request.Context(), 19*time.Second)
+			defer stop()
+			groups := map[model.Target][]string{}
+			for _, role := range model.Roles {
+				t := in.Bindings[role]
+				if in.Role != "" && in.Role != role || t.Model == "" || t.Provider == "disabled" {
+					continue
+				}
+				groups[t] = append(groups[t], role)
+			}
+			results := make(chan []model.ProbeResult, len(groups))
+			var wg sync.WaitGroup
+			for target, roles := range groups {
+				wg.Go(func() {
+					result, _ := a.Gateway.ProbeDetailed(ctx, model.Revision{}, target, roles[0])
+					list := make([]model.ProbeResult, 0, len(roles))
+					for _, role := range roles {
+						r := result
+						r.Role = role
+						list = append(list, r)
+					}
+					results <- list
+				})
+			}
+			wg.Wait()
+			close(results)
+			all := []model.ProbeResult{}
+			for list := range results {
+				all = append(all, list...)
+			}
+			probeMu.Lock()
+			byRole := map[string]model.ProbeResult{}
+			for _, result := range probes {
+				byRole[result.Role] = result
+			}
+			for _, result := range all {
+				byRole[result.Role] = result
+			}
+			probes = nil
+			for _, role := range model.Roles {
+				if result, ok := byRole[role]; ok {
+					probes = append(probes, result)
+				}
+			}
+			probeMu.Unlock()
+			c.JSON(200, gin.H{"results": all})
+		})
+	}
+	if a := o.Console; a != nil {
+		admin.GET("/threads", func(c *gin.Context) { v, err := a.Threads(c.Request.Context()); apiResult(c, v, err) })
+		admin.GET("/audit", func(c *gin.Context) { v, err := a.Audit(c.Request.Context()); apiResult(c, v, err) })
+		admin.GET("/usage", func(c *gin.Context) { v, err := a.Usage(c.Request.Context()); apiResult(c, v, err) })
+		admin.GET("/memories", func(c *gin.Context) {
+			v, err := a.Memories(c.Request.Context(), c.DefaultQuery("layer", "L1"), c.Query("subject"))
+			apiResult(c, v, err)
+		})
+		admin.POST("/memories", func(c *gin.Context) {
+			var in store.MemoryEdit
+			if !apiInput(c, &in) {
+				return
+			}
+			id, err := a.EditMemory(c.Request.Context(), in, actor)
+			apiResult(c, gin.H{"id": id}, err)
+		})
+		admin.POST("/memories/recall", func(c *gin.Context) {
+			var in struct {
+				Thread  string `json:"thread"`
+				Subject string `json:"subject"`
+				Kind    string `json:"kind"`
+				Group   string `json:"group"`
+				Query   string `json:"query"`
+			}
+			if !apiInput(c, &in) {
+				return
+			}
+			ctx, stop := context.WithTimeout(c.Request.Context(), 8*time.Second)
+			defer stop()
+			s, err := a.Ledger(ctx)
+			if err != nil {
+				apiResult(c, nil, err)
+				return
+			}
+			v, err := s.DiagnoseRecall(ctx, store.AccessScope{Thread: in.Thread, Actor: in.Subject, Kind: in.Kind, Group: in.Group}, in.Query)
+			apiResult(c, v, err)
+		})
+		admin.GET("/triggers", func(c *gin.Context) { v, err := a.Triggers(c.Request.Context()); apiResult(c, v, err) })
+		admin.POST("/triggers", func(c *gin.Context) {
+			var in struct {
+				Kind string `json:"kind"`
+			}
+			if !apiInput(c, &in) {
+				return
+			}
+			s, err := a.Ledger(c.Request.Context())
+			if err != nil {
+				apiResult(c, nil, err)
+				return
+			}
+			id, err := s.QueueAdminTrigger(c.Request.Context(), in.Kind, actor)
+			if err != nil {
+				c.JSON(400, gin.H{"error": "请选择 memory、group、dm 或 rsi"})
+				return
+			}
+			c.JSON(202, gin.H{"id": id, "state": "queued"})
+		})
+		admin.GET("/library", func(c *gin.Context) { v, err := a.LibraryItems(c.Request.Context()); apiResult(c, v, err) })
+		admin.POST("/library/update", func(c *gin.Context) {
+			var in struct {
+				ID       int64 `json:"id"`
+				External bool  `json:"external_allowed"`
+				Delete   bool  `json:"delete"`
+			}
+			if !apiInput(c, &in) {
+				return
+			}
+			apiResult(c, gin.H{"saved": true}, a.EditLibrary(c.Request.Context(), in.ID, in.External, in.Delete))
+		})
+	}
+	if a := o.Relations; a != nil {
+		admin.GET("/users", func(c *gin.Context) { v, err := a.Friends(c.Request.Context(), c.Query("id")); apiResult(c, v, err) })
+		admin.GET("/groups", func(c *gin.Context) { v, err := a.Groups(c.Request.Context(), c.Query("id")); apiResult(c, v, err) })
+		admin.POST("/relations", func(c *gin.Context) {
+			var in struct {
+				Kind  string `json:"kind"`
+				ID    string `json:"id"`
+				Score int    `json:"score"`
+			}
+			if !apiInput(c, &in) {
+				return
+			}
+			apiResult(c, gin.H{"saved": true}, a.SetScore(c.Request.Context(), in.Kind, in.ID, in.Score, username))
+		})
+	}
+	if a := o.Tasks; a != nil {
+		admin.GET("/tasks", func(c *gin.Context) { v, err := a.List(c.Request.Context(), 0); apiResult(c, v, err) })
+		admin.POST("/tasks/:id/cancel", func(c *gin.Context) {
+			id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
+			ok, err := a.Cancel(c.Request.Context(), id, username)
+			apiResult(c, gin.H{"cancelled": ok}, err)
+		})
+	}
+	if a := o.RSI; a != nil {
+		admin.GET("/rsi", func(c *gin.Context) { v, err := a.Inspect(c.Request.Context()); apiResult(c, v, err) })
+		admin.POST("/rsi", func(c *gin.Context) {
+			var in struct {
+				Operation string `json:"operation"`
+				Key       string `json:"key"`
+				Revision  int64  `json:"revision"`
+				Auto      *bool  `json:"auto"`
+				Gate      *bool  `json:"gate"`
+			}
+			if !apiInput(c, &in) {
+				return
+			}
+			var err error
+			switch in.Operation {
+			case "settings":
+				err = a.SetSettings(c.Request.Context(), in.Auto, in.Gate, actor)
+			case "active", "disabled":
+				err = a.SetRule(c.Request.Context(), in.Key, in.Operation, actor)
+			case "rollback":
+				err = a.Rollback(c.Request.Context(), in.Revision, actor)
+			default:
+				c.JSON(400, gin.H{"error": "未知操作"})
+				return
+			}
+			apiResult(c, gin.H{"saved": true}, err)
+		})
+	}
+	if a := o.Plugins; a != nil {
+		admin.GET("/plugins", func(c *gin.Context) { v, err := a.List(c.Request.Context()); apiResult(c, v, err) })
+		admin.POST("/plugins/:id", func(c *gin.Context) {
+			var in struct {
+				Operation string `json:"operation"`
+			}
+			if !apiInput(c, &in) {
+				return
+			}
+			if in.Operation == "check" {
+				v, err := a.Check(c.Request.Context(), c.Param("id"))
+				apiResult(c, v, err)
+				return
+			}
+			if in.Operation != "enable" && in.Operation != "disable" {
+				c.JSON(400, gin.H{"error": "未知操作"})
+				return
+			}
+			apiResult(c, gin.H{"saved": true}, a.SetEnabled(c.Request.Context(), c.Param("id"), in.Operation == "enable", username))
+		})
+	}
+	if a := o.Library; a != nil {
+		registerLibraryAPI(admin, a)
+	}
+	if o.Trace != nil {
+		registerTraceAPI(admin, o.Trace)
+	}
+}
+
+func registerLibraryAPI(admin *gin.RouterGroup, a *store.Library) {
+	admin.POST("/library/upload", func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 20<<10)
+		if c.Request.ParseMultipartForm(20<<10) != nil {
+			c.JSON(400, gin.H{"error": "请上传不超过 16 KiB 的 TXT / Markdown"})
+			return
+		}
+		defer c.Request.MultipartForm.RemoveAll()
+		file, h, err := c.Request.FormFile("file")
+		if err != nil {
+			c.Status(400)
+			return
+		}
+		defer file.Close()
+		raw, err := io.ReadAll(io.LimitReader(file, (16<<10)+1))
+		if err != nil || len(raw) > 16<<10 {
+			c.Status(400)
+			return
+		}
+		external := c.PostForm("external_allowed") != "false"
+		friend := strings.TrimSpace(c.PostForm("friend"))
+		var id int64
+		if friend != "" {
+			id, err = a.ImportTemporary(c.Request.Context(), friend, h.Filename, strings.TrimPrefix(string(raw), "\ufeff"), external)
+		} else {
+			id, err = a.Import(c.Request.Context(), h.Filename, strings.TrimPrefix(string(raw), "\ufeff"), external)
+		}
+		apiResult(c, gin.H{"id": id}, err)
+	})
+	admin.GET("/stickers", func(c *gin.Context) {
+		v, err := a.Stickers(c.Request.Context())
+		apiResult(c, gin.H{"rows": v, "tags": store.StickerTags}, err)
+	})
+	admin.GET("/stickers/:id/image", func(c *gin.Context) {
+		id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
+		v, err := a.StickerPreview(c.Request.Context(), id)
+		if err != nil {
+			c.Status(404)
+			return
+		}
+		c.Data(200, http.DetectContentType(v), v)
+	})
+	admin.POST("/stickers/scope", func(c *gin.Context) {
+		var in struct {
+			Kind, Target  string
+			Collect, Send bool
+		}
+		if !apiInput(c, &in) {
+			return
+		}
+		apiResult(c, gin.H{"saved": true}, a.SetStickerScope(c.Request.Context(), in.Kind, in.Target, in.Collect, in.Send))
+	})
+	admin.POST("/stickers/update", func(c *gin.Context) {
+		var in struct {
+			ID     int64
+			Tag    string
+			Revoke bool
+		}
+		if !apiInput(c, &in) {
+			return
+		}
+		apiResult(c, gin.H{"saved": true}, a.UpdateSticker(c.Request.Context(), in.ID, in.Tag, in.Revoke))
+	})
+	admin.POST("/stickers/upload", func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, store.MaxStickerBytes+(64<<10))
+		if c.Request.ParseMultipartForm(store.MaxStickerBytes) != nil {
+			c.Status(400)
+			return
+		}
+		defer c.Request.MultipartForm.RemoveAll()
+		file, _, err := c.Request.FormFile("file")
+		if err != nil {
+			c.Status(400)
+			return
+		}
+		defer file.Close()
+		raw, err := io.ReadAll(io.LimitReader(file, store.MaxStickerBytes+1))
+		if err != nil {
+			c.Status(400)
+			return
+		}
+		apiResult(c, gin.H{"saved": true}, a.ImportSticker(c.Request.Context(), c.PostForm("kind"), c.PostForm("target"), c.PostForm("tag"), raw, true))
+	})
+}
+func registerTraceAPI(admin *gin.RouterGroup, ring *trace.Ring) {
+	admin.GET("/traces", func(c *gin.Context) { c.JSON(200, ring.Snapshot()) })
+	admin.GET("/traces/stream", func(c *gin.Context) {
+		_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Time{})
+		c.Header("Content-Type", "text/event-stream")
+		c.Header("Cache-Control", "no-cache")
+		c.Header("X-Accel-Buffering", "no")
+		events, stop := ring.Subscribe()
+		defer stop()
+		last, _ := strconv.ParseUint(c.GetHeader("Last-Event-ID"), 10, 64)
+		write := func(e trace.Event) error {
+			if e.ID <= last {
+				return nil
+			}
+			raw, _ := json.Marshal(e)
+			if _, err := io.WriteString(c.Writer, "id: "+strconv.FormatUint(e.ID, 10)+"\nevent: trace\ndata: "+string(raw)+"\n\n"); err != nil {
+				return err
+			}
+			last = e.ID
+			c.Writer.Flush()
+			return nil
+		}
+		for _, e := range ring.Snapshot() {
+			if write(e) != nil {
+				return
+			}
+		}
+		_, _ = io.WriteString(c.Writer, ": connected\n\n")
+		c.Writer.Flush()
+		tick := time.NewTicker(15 * time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-c.Request.Context().Done():
+				return
+			case e := <-events:
+				if write(e) != nil {
+					return
+				}
+			case <-tick.C:
+				if _, err := io.WriteString(c.Writer, ": heartbeat\n\n"); err != nil {
+					return
+				}
+				c.Writer.Flush()
+			}
+		}
+	})
+}

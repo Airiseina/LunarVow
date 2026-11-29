@@ -1,0 +1,78 @@
+package rsi
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"unicode/utf8"
+)
+
+func TestScorecardContract(t *testing.T) {
+	good := Mock(Input{Signal: "negative"})
+	good.Scope = "user_procedural"
+	good.LessonBody = "先听完\n再回应"
+	good.LessonKey = "交流节奏"
+	raw, _ := json.Marshal(good)
+	parsed, err := Parse(string(raw))
+	if err != nil || parsed.LessonBody != "先听完再回应" {
+		t.Fatal(parsed, err)
+	}
+	for _, mutate := range []func(*Scorecard){func(s *Scorecard) { s.Naturalness = 0 }, func(s *Scorecard) { s.Rhythm = 6 }, func(s *Scorecard) { s.Verdict = "suppress" }, func(s *Scorecard) { s.Scope = "public" }, func(s *Scorecard) { s.LessonKey = strings.Repeat("字", 33) }, func(s *Scorecard) { s.LessonBody = strings.Repeat("字", 121) }, func(s *Scorecard) { s.Verdict = "good" }} {
+		s := good
+		mutate(&s)
+		raw, _ := json.Marshal(s)
+		if _, err := Parse(string(raw)); err == nil {
+			t.Fatal("invalid scorecard accepted", s)
+		}
+	}
+	for _, raw := range []string{`{}`, `null`, `{"naturalness":1.5}`, `{"verdict":"good","extra":1}`, string(raw) + ` {}`} {
+		if _, err := Parse(raw); err == nil {
+			t.Fatal(raw)
+		}
+	}
+	if suppress, err := Suppress(`{"verdict":"suppress"}`); err != nil || !suppress {
+		t.Fatal(err)
+	}
+	if suppress, err := Suppress(`{"verdict":"unknown"}`); err == nil || suppress {
+		t.Fatal("invalid quick verdict")
+	}
+}
+func TestGlobalRulesKeepSpecificAdviceAndBoundCapacity(t *testing.T) {
+	var rules []Rule
+	for _, key := range []string{"反问收尾", "情绪复述", "连续感叹", "角色扮演", "机械分段", "过度赞美"} {
+		rules = append(rules, Rule{Key: key, Body: strings.Repeat("具体的风格改进", 8), Support: 3})
+	}
+	rules = append(rules, Rule{Key: "unsupported", Body: "没有三份证据", Support: 2})
+	out := Top(rules)
+	if len(out) > 5 || len(out) == 0 {
+		t.Fatal(out)
+	}
+	n := 0
+	for _, r := range out {
+		if !strings.Contains(r.Body, "具体的风格改进") {
+			t.Fatal("advice overwritten")
+		}
+		n += utf8.RuneCountInString(r.Body)
+	}
+	if n > 300 {
+		t.Fatal(n)
+	}
+}
+
+func TestStyleProjectionRejectsIdentifiersWithoutBanningOrdinaryWords(t *testing.T) {
+	for _, body := range []string{"QQ12345678的好友要短句", "给test@example.org少写客套话", "看https://example.org再聊天"} {
+		raw, _ := json.Marshal(StyleDraft{Body: body, Generic: true})
+		if _, err := ParseStyle(string(raw)); err == nil {
+			t.Fatal("identifier in global style", body)
+		}
+	}
+	for _, body := range []string{"对方说救命时先理解语境，不要每次都复述情绪", "涉及密码学的话题也用简短句子自然聊天"} {
+		raw, _ := json.Marshal(StyleDraft{Body: body, Generic: true})
+		if _, err := ParseStyle(string(raw)); err != nil {
+			t.Fatal("ordinary word blocked", err)
+		}
+	}
+	if d, err := ParseStyle(`{"generic":false,"body":""}`); err != nil || d.Generic {
+		t.Fatal(d, err)
+	}
+}

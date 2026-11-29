@@ -29,53 +29,24 @@ type Turn struct {
 
 // Accept already holds the thread lock; command authorization is independent of the model.
 func (s *QQStore) acceptChat(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread string) error {
-	switch strings.TrimSpace(m.Text) {
-	case "回复进度":
-		var active bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM turns WHERE thread_id=$1 AND input_actor=$2 AND status='running')
-            OR EXISTS(SELECT 1 FROM events WHERE thread_id=$1 AND actor_id=$2 AND chat_pending)
-            OR EXISTS(SELECT FROM events prior WHERE prior.thread_id=$1 AND prior.actor_id=$2 AND `+unresolvedLookup+`)`, thread, m.Actor).Scan(&active); err != nil {
+	if !m.Anonymous && strings.TrimSpace(m.Text) == "停止回复" {
+		if _, err := tx.Exec(ctx, `UPDATE events SET chat_pending=false WHERE thread_id=$1 AND actor_id=$2 AND chat_pending`, thread, m.Actor); err != nil {
 			return err
 		}
-		text := "当前没有你的聊天请求。"
-		if active && !m.Anonymous {
-			text = "你的聊天请求正在排队或生成。"
+		if _, err := tx.Exec(ctx, `UPDATE turns SET status='cancelled',outcome_code='user_cancelled',lease_owner=NULL,lease_until=NULL WHERE thread_id=$1 AND input_actor=$2 AND status='running'`, thread, m.Actor); err != nil {
+			return err
 		}
-		return s.enqueue(ctx, tx, m, event, thread, "", text, nil)
-	case "停止回复":
-		var count int64
-		if !m.Anonymous {
-			pending, err := tx.Exec(ctx, `UPDATE events SET chat_pending=false WHERE thread_id=$1 AND actor_id=$2 AND chat_pending`, thread, m.Actor)
-			if err != nil {
-				return err
-			}
-			active, err := tx.Exec(ctx, `UPDATE turns SET status='cancelled',outcome_code='user_cancelled',lease_owner=NULL,lease_until=NULL
-               WHERE thread_id=$1 AND input_actor=$2 AND status='running'`, thread, m.Actor)
-			if err != nil {
-				return err
-			}
-			routes, err := tx.Exec(ctx, `UPDATE jobs j SET status='cancelled',lease_owner=NULL,lease_until=NULL FROM events e
-				WHERE j.owner_id=e.id AND j.kind='chat_lookup_route' AND j.status IN ('queued','running') AND e.thread_id=$1 AND e.actor_id=$2`, thread, m.Actor)
-			if err != nil {
-				return err
-			}
-			lookups, err := tx.Exec(ctx, `UPDATE tickets SET state='cancelled',input_revision=input_revision+1
-				WHERE thread_id=$1 AND requester=$2 AND workflow='chat.lookup.v1' AND state IN ('queued','running')`, thread, m.Actor)
-			if err != nil {
-				return err
-			}
-			count = pending.RowsAffected() + active.RowsAffected() + routes.RowsAffected() + lookups.RowsAffected()
+		if _, err := tx.Exec(ctx, `UPDATE jobs j SET status='cancelled',lease_owner=NULL,lease_until=NULL FROM events e WHERE j.owner_id=e.id AND j.kind='chat_lookup_route' AND j.status IN ('queued','running') AND e.thread_id=$1 AND e.actor_id=$2`, thread, m.Actor); err != nil {
+			return err
 		}
-		text := "没有可取消的聊天请求。"
-		if count > 0 {
-			text = "已取消你的聊天请求。"
+		if _, err := tx.Exec(ctx, `UPDATE tickets SET state='cancelled',input_revision=input_revision+1 WHERE thread_id=$1 AND requester=$2 AND workflow='chat.lookup.v1' AND state IN ('queued','running')`, thread, m.Actor); err != nil {
+			return err
 		}
-		return s.enqueue(ctx, tx, m, event, thread, "", text, nil)
-	default:
-		_, err := tx.Exec(ctx, `UPDATE events SET chat_pending=true WHERE id=$1`, event)
-		return err
 	}
+	_, err := tx.Exec(ctx, `UPDATE events SET chat_pending=true WHERE id=$1`, event)
+	return err
 }
+
 func (s *QQStore) ClaimTurn(ctx context.Context, worker string, allowProactive ...bool) (*Turn, error) {
 	background := len(allowProactive) > 0 && allowProactive[0]
 	if _, err := s.Pool.Exec(ctx, `UPDATE turns SET status=CASE WHEN deadline_at<=now() THEN 'expired' ELSE 'failed' END,
@@ -193,7 +164,6 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
         LEFT JOIN qq_topic_members tm ON tm.event_id=e.id
         WHERE e.source_id=$1 AND e.thread_id=$2 AND (e.seq<=$3 OR ($13 AND e.qq_observed AND e.seq<=(SELECT checked_through FROM qq_group_activity WHERE thread_id=$2))) AND (NOT e.qq_observed OR e.id=$5 OR ($4 AND tm.topic_id=NULLIF($6,'')::uuid))
         AND (btrim(q.text_body,E' \t\r\n')<>'' OR q.segments @> '[{"type":"image"}]')
-        AND btrim(q.text_body,E' \t\r\n') NOT IN ('/status','/cancel','回复进度','停止回复')
         AND ($12 OR e.id=$5 OR (NOT $4 AND $6='' AND tm.topic_id IS NULL) OR tm.topic_id=NULLIF($6,'')::uuid)
         AND NOT EXISTS(SELECT 1 FROM memory_hidden_events mh WHERE mh.event_id=e.id)
         AND (NOT EXISTS(SELECT 1 FROM event_assignments a WHERE a.event_id=e.id AND a.handler<>'chat')

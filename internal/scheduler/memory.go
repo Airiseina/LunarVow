@@ -9,7 +9,7 @@ import (
 )
 
 type NightMemory interface {
-	RunMemoryBatch(context.Context, time.Time) (bool, error)
+	RunMemoryBatch(context.Context, time.Time, ...bool) (bool, error)
 }
 
 func RunMemory(ctx context.Context, ledger NightMemory, log *slog.Logger) {
@@ -22,7 +22,7 @@ func RunMemory(ctx context.Context, ledger NightMemory, log *slog.Logger) {
 			progress, err := ledger.RunMemoryBatch(work, now)
 			stop()
 			if err != nil && ctx.Err() == nil {
-				log.Warn("night memory batch deferred", "code", "memory_batch_incomplete")
+				log.Warn("夜间记忆整理延后", "code", "memory_batch_incomplete")
 			}
 			if err == nil && progress {
 				next = 250 * time.Millisecond

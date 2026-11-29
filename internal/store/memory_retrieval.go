@@ -2,12 +2,14 @@ package store
 
 import (
 	"context"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
 
 	"lunarvow/internal/memory"
 	"lunarvow/internal/memory/retriever"
+	"lunarvow/internal/trace"
 )
 
 type MemoryServices struct {
@@ -26,6 +28,7 @@ const authorizedFacts = `WITH permitted AS MATERIALIZED (
 	AND m.trajectory_state IS DISTINCT FROM 'cold'
 	AND ` + admittedMemoryFact + `
 	AND EXISTS(SELECT FROM qq_relations r WHERE r.source_id=$1 AND r.actor_id=$3 AND r.score>=60)
+	AND NOT EXISTS(SELECT FROM qq_group_activity g WHERE g.thread_id=$2 AND g.score<0)
 	AND ($6='' OR m.memory_type=$6) AND ($7::int=0 OR m.valid_from>=now()-make_interval(days=>$7))
 	AND ($4<>'group' OR m.visibility_level='chat_shareable')
 	AND (m.visibility='BOT_PUBLIC' OR (m.subject=$3 AND (
@@ -48,35 +51,91 @@ func scopeArgs(a AccessScope, query string) []any {
 }
 
 func (s *QQStore) recall(ctx context.Context, a AccessScope, query string, epoch int64) ([]memory.Fact, []string, error) {
+	return s.recallMode(ctx, a, query, epoch, nil)
+}
+func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, epoch int64, diagnostic *RecallDiagnostic) ([]memory.Fact, []string, error) {
+	started := time.Now()
+
 	args := scopeArgs(a, query)
 	var permitted, nativeBM, dense bool
 	err := s.Pool.QueryRow(ctx, authorizedFacts+`SELECT EXISTS(SELECT FROM permitted),
 		to_regclass('user_memories_bm25') IS NOT NULL,EXISTS(SELECT FROM pg_attribute
 			WHERE attrelid='memory_embeddings'::regclass AND attname='dense' AND NOT attisdropped)`, args...).Scan(&permitted, &nativeBM, &dense)
 	if err != nil || !permitted {
+		if err == nil && diagnostic != nil {
+			for _, name := range []string{"前置准入过滤", "BM25", "向量", "RRF", "Reranker"} {
+				diagnostic.Stages = append(diagnostic.Stages, RecallStage{Name: name, Candidates: []memory.Fact{}})
+			}
+		}
 		return nil, nil, err
 	}
+
+	capture := func(name string, start time.Time, ids []int64) error {
+		if diagnostic == nil {
+			return nil
+		}
+		selection := "ORDER BY valid_from DESC,id DESC LIMIT 256"
+		values := args
+		if ids != nil {
+			selection = "WHERE id=ANY($8::bigint[])"
+			values = append(append([]any{}, args...), ids)
+		}
+		facts, err := s.recallFacts(ctx, values, selection)
+		if err != nil {
+			return err
+		}
+		if ids != nil {
+			byID := map[int64]memory.Fact{}
+			for _, f := range facts {
+				byID[f.ID] = f
+			}
+			facts = nil
+			for _, id := range ids {
+				if f, ok := byID[id]; ok {
+					facts = append(facts, f)
+				}
+			}
+		}
+		diagnostic.Stages = append(diagnostic.Stages, RecallStage{Name: name, DurationMS: float64(time.Since(start).Microseconds()) / 1000, Candidates: facts})
+		return nil
+	}
+	if err = capture("前置准入过滤", started, nil); err != nil {
+		return nil, nil, err
+	}
+	started = time.Now()
 
 	query = memory.Bound(query, 1200)
 	lex, err := s.sparseRecall(ctx, args, query, nativeBM)
 	if err != nil {
 		return nil, nil, err
 	}
+	if err = capture("BM25", started, nonNilIDs(lex)); err != nil {
+		return nil, nil, err
+	}
+	started = time.Now()
 	var vector []float32
 	var semantic []int64
 	if s.Memory.Encoder != nil {
-		vector, err = s.queryEmbedding(ctx, a, args, query, lex, epoch)
+		vector, err = s.queryEmbedding(ctx, a, args, query, lex, epoch, diagnostic)
 		if err != nil {
 			return nil, nil, err
 		}
 		if len(vector) > 0 {
-			semantic, err = s.neighbors(ctx, args, vector, dense)
+			semantic, err = s.neighbors(ctx, args, vector, dense, diagnostic)
 			if err != nil {
 				return nil, nil, err
 			}
 		}
 	}
+	if err = capture("向量", started, nonNilIDs(semantic)); err != nil {
+		return nil, nil, err
+	}
+	started = time.Now()
 	ids := retriever.Fuse(24, lex, semantic)
+	if err = capture("RRF", started, nonNilIDs(ids)); err != nil {
+		return nil, nil, err
+	}
+	started = time.Now()
 	var selected []memory.Fact
 	var inputs []string
 	if len(ids) > 0 {
@@ -115,16 +174,23 @@ func (s *QQStore) recall(ctx context.Context, a AccessScope, query string, epoch
 		}
 	}
 	selected = selected[:k]
+	if diagnostic != nil {
+		diagnostic.Stages = append(diagnostic.Stages, RecallStage{Name: "Reranker", DurationMS: float64(time.Since(started).Microseconds()) / 1000, Candidates: append([]memory.Fact{}, selected...)})
+	}
 	seeds := make([]int64, 0, k)
 	for _, f := range selected {
 		seeds = append(seeds, f.ID)
 	}
 	nav, err := s.memoryNavigation(ctx, args, query, vector, seeds)
+	slog.InfoContext(ctx, "记忆混合召回完成", "thread", a.Thread, "subject", a.Actor, "bm25_candidates", len(lex), "vector_candidates", len(semantic), "selected", len(selected), "diagnostic", diagnostic != nil)
+	for _, f := range selected {
+		slog.InfoContext(ctx, "记忆召回命中", append(trace.MemoryFields(f.Key, f.Body, f.Format, f.Kind, f.Visibility), "id", f.ID)...)
+	}
 	return selected, nav, err
 }
 
 func (s *QQStore) recallFacts(ctx context.Context, args []any, selection string) ([]memory.Fact, error) {
-	rows, err := s.Pool.Query(ctx, authorizedFacts+`SELECT id,revision,fact_key,full_body,CASE WHEN fact_key='称呼' AND subject=$3 THEN 5 ELSE 0 END FROM permitted `+selection, args...)
+	rows, err := s.Pool.Query(ctx, authorizedFacts+`SELECT id,revision,fact_key,full_body,CASE WHEN fact_key='称呼' AND subject=$3 THEN 5 ELSE 0 END,note_format,memory_type,visibility_level FROM permitted `+selection, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +198,7 @@ func (s *QQStore) recallFacts(ctx context.Context, args []any, selection string)
 	var facts []memory.Fact
 	for rows.Next() {
 		var f memory.Fact
-		if err = rows.Scan(&f.ID, &f.Revision, &f.Key, &f.Body, &f.Weight); err != nil {
+		if err = rows.Scan(&f.ID, &f.Revision, &f.Key, &f.Body, &f.Weight, &f.Format, &f.Kind, &f.Visibility); err != nil {
 			return nil, err
 		}
 		facts = append(facts, f)
@@ -159,7 +225,7 @@ func (s *QQStore) sparseRecall(ctx context.Context, args []any, query string, na
 }
 
 // Embed new, permitted facts with the query so a daytime conversation need not wait for compaction.
-func (s *QQStore) queryEmbedding(ctx context.Context, a AccessScope, args []any, query string, lex []int64, epoch int64) ([]float32, error) {
+func (s *QQStore) queryEmbedding(ctx context.Context, a AccessScope, args []any, query string, lex []int64, epoch int64, diagnostic *RecallDiagnostic) ([]float32, error) {
 	space := s.Memory.Encoder.Space()
 	rows, err := s.Pool.Query(ctx, authorizedFacts+`SELECT p.id,p.revision,p.fact_key||'：'||p.full_body FROM permitted p
 		WHERE NOT EXISTS(SELECT FROM memory_embeddings v WHERE v.memory_id=p.id AND v.revision=p.revision AND v.space=$8)
@@ -197,6 +263,13 @@ func (s *QQStore) queryEmbedding(ctx context.Context, a AccessScope, args []any,
 		if len(v) != len(vecs[0]) || !retriever.ValidVector(v) {
 			return nil, nil
 		}
+	}
+	if diagnostic != nil {
+		diagnostic.pending = map[int64][]float32{}
+		for i, v := range pending {
+			diagnostic.pending[v.id] = vecs[i+1]
+		}
+		return vecs[0], nil
 	}
 	if len(pending) == 0 {
 		return vecs[0], nil
@@ -249,11 +322,11 @@ func vectorLiteral(v []float32) string {
 	}
 	return "[" + strings.Join(parts, ",") + "]"
 }
-func (s *QQStore) neighbors(ctx context.Context, args []any, v []float32, native bool) ([]int64, error) {
+func (s *QQStore) neighbors(ctx context.Context, args []any, v []float32, native bool, diagnostic ...*RecallDiagnostic) ([]int64, error) {
 	base := ` FROM permitted p JOIN memory_embeddings v ON v.memory_id=p.id AND v.revision=p.revision
 		WHERE v.space=$8 AND cardinality(v.embedding)=$9 `
 	args = append(args, s.Memory.Encoder.Space(), len(v))
-	if native {
+	if native && !(len(diagnostic) > 0 && diagnostic[0] != nil) {
 		ids, err := s.rankedIDs(ctx, authorizedFacts+"SELECT p.id"+base+`ORDER BY v.dense <=> $10::vector,p.id LIMIT 24`, append(args, vectorLiteral(v))...)
 		if err == nil || ctx.Err() != nil {
 			return ids, err
@@ -272,6 +345,11 @@ func (s *QQStore) neighbors(ctx context.Context, args []any, v []float32, native
 			return nil, err
 		}
 		scored = append(scored, retriever.Scored{ID: id, Score: retriever.Cosine(v, b)})
+	}
+	if len(diagnostic) > 0 && diagnostic[0] != nil {
+		for id, b := range diagnostic[0].pending {
+			scored = append(scored, retriever.Scored{ID: id, Score: retriever.Cosine(v, b)})
+		}
 	}
 	return retriever.Ordered(scored, 24), rows.Err()
 }

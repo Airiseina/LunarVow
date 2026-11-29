@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -50,7 +51,7 @@ func (s *QQStore) participationIntent(ctx context.Context, tx pgx.Tx, m qq.Messa
           ON CONFLICT(thread_id) DO UPDATE SET muted_until=EXCLUDED.muted_until`, thread); err != nil {
 			return true, err
 		}
-		return true, s.participationReply(ctx, tx, m, event, thread, "我会暂停主动插话一小时。")
+		return false, nil
 	}
 	mediaPreference := text == "关闭配图" || text == "开启配图"
 	if m.Kind != "dm" || (text != "开启主动消息" && text != "关闭主动消息" && !mediaPreference) {
@@ -64,21 +65,13 @@ func (s *QQStore) participationIntent(ctx context.Context, tx pgx.Tx, m qq.Messa
 		if _, err := tx.Exec(ctx, `UPDATE qq_relations SET media_optout=$3 WHERE source_id=$1 AND actor_id=$2`, s.SourceID, m.Actor, optOut); err != nil {
 			return true, err
 		}
-		reply := "已恢复给你的自动配图。"
-		if optOut {
-			reply = "已关闭给你的自动配图。"
-		}
-		return true, s.participationReply(ctx, tx, m, event, thread, reply)
+		return false, nil
 	}
 	optOut := text == "关闭主动消息"
 	if _, err := tx.Exec(ctx, `UPDATE qq_relations SET proactive_optout=$3 WHERE source_id=$1 AND actor_id=$2`, s.SourceID, m.Actor, optOut); err != nil {
 		return true, err
 	}
-	reply := "已恢复接收主动聊天，仍按服务开关和互动分判断。"
-	if optOut {
-		reply = "已关闭主动聊天。"
-	}
-	return true, s.participationReply(ctx, tx, m, event, thread, reply)
+	return false, nil
 }
 
 func (s *QQStore) participationReply(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread, reply string) error {
@@ -90,11 +83,42 @@ func (s *QQStore) participationReply(ctx context.Context, tx pgx.Tx, m qq.Messag
 
 func (s *QQStore) adminParticipation(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread, text string) (bool, error) {
 	words := strings.Fields(text)
+	if text == "/help" {
+		words = []string{"/bot", "help"}
+	}
 	if len(words) < 2 || words[0] != "/bot" {
 		return false, nil
 	}
 	switch words[1] {
+	case "help":
+		return true, s.participationReply(ctx, tx, m, event, thread, "管理员命令：\n/bot status\n/bot relation <QQ号> [分数|刷屏|辱骂|恢复]\n/bot group <群号> [分数|恢复|静默|解除静默]\n/bot todo <add|list|done>\n/bot interest <add|list|remove>\n/bot trigger <memory|group|dm|rsi>\n引用消息后发送 收藏表情：标签")
+	case "status":
+		return true, s.participationReply(ctx, tx, m, event, thread, "服务正常。管理面板可查看模型、记忆与任务状态。")
+	case "trigger":
+		if len(words) != 3 || !validTrigger(words[2]) {
+			return true, s.participationReply(ctx, tx, m, event, thread, "格式为 /bot trigger <memory|group|dm|rsi>。")
+		}
+		if _, err := queueAdminTrigger(ctx, tx, s.SourceID, words[2], m.Actor, event); err != nil {
+			return true, err
+		}
+		return true, s.participationReply(ctx, tx, m, event, thread, "已触发 "+words[2]+"，完成后回报结果。")
 	case "group":
+		if len(words) == 4 && qq.ID(words[2]).Positive() {
+			if score, err := strconv.Atoi(words[3]); err == nil && score >= -100 && score <= 100 {
+				r := Relations{Account: s.Account}
+				if _, err = r.setGroupScore(ctx, tx, s.SourceID, words[2], score, thread, m.MessageID); err != nil {
+					return true, err
+				}
+				return true, s.participationReply(ctx, tx, m, event, thread, fmt.Sprintf("当前群好感分 %d。", score))
+			}
+			if words[3] == "静默" || words[3] == "解除静默" {
+				_, err := tx.Exec(ctx, `UPDATE qq_group_activity g SET muted_until=CASE WHEN $2 THEN 'infinity'::timestamptz ELSE NULL END FROM threads t WHERE t.id=g.thread_id AND t.logical_key=$1`, "qq:"+s.Account+":group:"+words[2], words[3] == "静默")
+				if err != nil {
+					return true, err
+				}
+				return true, s.participationReply(ctx, tx, m, event, thread, "已更新群主动发言状态。")
+			}
+		}
 		if len(words) == 4 && qq.ID(words[2]).Positive() && words[3] == "恢复" {
 			tag, err := tx.Exec(ctx, `WITH banned AS (
 			    SELECT g.thread_id,g.score FROM qq_group_activity g JOIN threads t ON t.id=g.thread_id
@@ -138,6 +162,13 @@ func (s *QQStore) adminParticipation(ctx context.Context, tx pgx.Tx, m qq.Messag
 	case "todo":
 		return true, s.adminTodo(ctx, tx, m, event, thread, words)
 	case "interest":
+		if len(words) == 3 && words[2] == "list" {
+			var labels string
+			if err := tx.QueryRow(ctx, `SELECT coalesce(string_agg(label,'、' ORDER BY label),'暂无兴趣') FROM qq_interests WHERE source_id=$1 AND active`, s.SourceID).Scan(&labels); err != nil {
+				return true, err
+			}
+			return true, s.participationReply(ctx, tx, m, event, thread, labels)
+		}
 		label := strings.Join(words[min(3, len(words)):], " ")
 		if len(words) < 4 || (words[2] != "add" && words[2] != "remove") || len(label) > 120 ||
 			strings.ContainsFunc(text, unicode.IsControl) {

@@ -236,11 +236,12 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 	accept(makeMessage(user, group, "小游戏规则说一下", "", true), true)
 	finish(turn(false, true), "")
 	accept(makeMessage(admin, group, "请安静", "", true), true)
+	finish(turn(false, true), "嗯，先听你们聊。")
 	confirm(claim())
 	accept(makeMessage(user, group, "静默期普通消息", "", false), false)
 
 	accept(makeMessage(user, "", "/bot todo add 不允许创建", "", false), true)
-	turn(false, false)
+	finish(turn(false, true), "")
 	accept(makeMessage(user, "", "记录待办：周六带骰子", "", false), true)
 	finish(turn(false, true), "")
 	if count(`SELECT count(*) FROM qq_admin_todos WHERE source_id=$1`, ledger.SourceID) != 0 {
@@ -353,7 +354,11 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 		t.Fatal("opted-in face was not collected once as a pending candidate")
 	}
 	accept(makeMessage(admin, group, "收藏表情：无语", received.MessageID, true), true)
-	confirm(claim())
+	finish(turn(false, true), "")
+	faceID := count(`SELECT id FROM qq_media_items WHERE source_id=$1 AND state='pending'`, ledger.SourceID)
+	if err := library.UpdateSticker(ctx, int64(faceID), "无语", false); err != nil {
+		t.Fatal(err)
+	}
 	if count(`SELECT count(*) FROM qq_media_items WHERE source_id=$1 AND tag='无语' AND state='ready'`, ledger.SourceID) != 1 {
 		t.Fatal("reference into the approved conversation did not tag the face")
 	}
@@ -379,7 +384,11 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 		t.Fatal("image was not captured automatically using the collection setting", err)
 	}
 	accept(makeMessage(admin, group, "收藏表情：安慰", mediaMessage.MessageID, true), true)
-	confirm(claim())
+	finish(turn(false, true), "")
+	imageID := count(`SELECT id FROM qq_media_items WHERE source_id=$1 AND asset_key LIKE 'qqimg:%' AND blob_sha IS NOT NULL`, ledger.SourceID)
+	if err := library.UpdateSticker(ctx, int64(imageID), "安慰", false); err != nil {
+		t.Fatal(err)
+	}
 	if count(`SELECT count(*) FROM qq_media_items WHERE source_id=$1 AND asset_key LIKE 'qqimg:%' AND blob_sha IS NOT NULL AND tag='安慰'`, ledger.SourceID) != 1 {
 		t.Fatal("quote did not tag an already collected image")
 	}
@@ -419,11 +428,13 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 		t.Fatalf("authorized sticker missing base64 segment: %v", err)
 	}
 	accept(makeMessage(user, "", "关闭配图", "", false), true)
+	finish(turn(false, true), "好呀，先聊文字。")
 	confirm(claim())
 	if segment, err = ledger.StickerSegment(ctx, d, p); len(segment) != 0 || err != nil {
 		t.Fatalf("pending sticker ignored per-user opt-out: %v", err)
 	}
 	accept(makeMessage(user, "", "开启配图", "", false), true)
+	finish(turn(false, true), "遇到合适的再发给你。")
 	confirm(claim())
 	if err = ledger.Finish(ctx, d.ActionID, d.Fence, "unknown", "receipt_not_observed", ""); err != nil {
 		t.Fatal(err)

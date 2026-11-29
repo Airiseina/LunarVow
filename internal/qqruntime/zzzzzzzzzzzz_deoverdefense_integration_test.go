@@ -31,6 +31,7 @@ func TestMemoryChangesOnlyInvalidateTheirAudience(t *testing.T) {
 	f.set("friend", actor, 75)
 	f.set("friend", other, 75)
 	f.receive(1, actor, "", "记住：偏好=玩星露谷", false, qq.GroupRoster{}, true)
+	f.replyNaturally()
 	f.confirm()
 	f.set("group", group, 85)
 	f.set("group", elsewhere, 85)

@@ -56,6 +56,11 @@ func TestA5MemoryScopesRevocationAndSummary(t *testing.T) {
 		if ok, err := ledger.AcceptChat(ctx, m, p, store.ChatIngress{Roster: qq.GroupRoster{SenderIsFriend: true}}); !ok || err != nil {
 			t.Fatalf("accept %q: %v", text, err)
 		}
+		if _, explicit := memory.Parse(text); explicit || strings.HasPrefix(text, "仅本地") {
+			fixture := phaseOne{t: t, ctx: ctx, pool: pool, s: ledger, p: p}
+			fixture.replyNaturally()
+		}
+
 	}
 	intQuery := func(q string, args ...any) int {
 		t.Helper()
@@ -125,7 +130,14 @@ func TestA5MemoryScopesRevocationAndSummary(t *testing.T) {
 		}
 	}
 	put(actor, "", "记住：偏好=火锅旧事实")
-	put(actor, "", "仅本地记住：LOCAL_ONLY_NAME")
+	put(actor, "", "路过打个招呼")
+	x0, err := ledger.ClaimTurn(ctx, "a5-greeting")
+	if err != nil || x0 == nil {
+		t.Fatal(err)
+	}
+	if err = ledger.FinishTurn(ctx, x0, "", "", p); err != nil {
+		t.Fatal(err)
+	}
 	put(actor, "", "我喜欢什么？")
 	x, msg := turn()
 	contextCheck(msg, "火锅旧事实", "LOCAL_ONLY_NAME")
@@ -198,22 +210,20 @@ func TestA5MemoryScopesRevocationAndSummary(t *testing.T) {
 	finish(x, "当前偏好")
 	drain()
 
-	put(actor, "", "临时资料：私有.md=LOCAL_ARTIFACT_BODY")
-	var artifact int64
-	if err = pool.QueryRow(ctx, `SELECT d.id FROM memory_artifacts d JOIN memory_collections c ON c.id=d.collection_id WHERE c.source_id=$1 AND d.name='私有.md'`, ledger.SourceID).Scan(&artifact); err != nil {
+	library := store.Library{Pool: pool, Account: "19201"}
+	if _, err = library.ImportTemporary(ctx, actor, "私有.md", "私有资料内容 LOCAL_ARTIFACT_BODY"); err != nil {
 		t.Fatal(err)
 	}
-	put(other, "", "查看资料："+strconv.FormatInt(artifact, 10))
-	if intQuery(`SELECT count(*) FROM outbox o JOIN actions a ON a.id=o.action_id JOIN events e ON e.id=a.event_id WHERE e.actor_id=$1 AND o.payload::text LIKE '%LOCAL_ARTIFACT_BODY%'`, other) != 0 {
-		t.Fatal("file ID bypassed owner access")
-	}
-	put(actor, "", "查看资料："+strconv.FormatInt(artifact, 10))
-	if intQuery(`SELECT count(*) FROM outbox o JOIN actions a ON a.id=o.action_id WHERE a.source_id=$1 AND o.payload::text LIKE '%LOCAL_ARTIFACT_BODY%'`, ledger.SourceID) != 1 {
-		t.Fatal("owner could not read temporary artifact")
-	}
+	put(other, "", "私有资料内容是什么？")
+	x, msg = turn()
+	contextCheck(msg, "", "LOCAL_ARTIFACT_BODY")
+	finish(x, "")
+	put(actor, "", "私有资料内容是什么？")
+	x, msg = turn()
+	contextCheck(msg, "LOCAL_ARTIFACT_BODY", "")
+	finish(x, "资料读到了")
 	drain()
 
-	library := store.Library{Pool: pool, Account: "19201"}
 	if _, err = library.ImportTemporary(ctx, actor, "个人临时.md", "ATTACHMENT_ONLY"); err != nil {
 		t.Fatal(err)
 	}

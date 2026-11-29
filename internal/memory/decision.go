@@ -99,6 +99,24 @@ func hasAny(text string, phrases ...string) bool {
 // LocalDecision handles common conversational requests when no remote analyzer
 // is available. The remote analyzer receives the same bounded context.
 func LocalDecision(in Input) Decision {
+	if intent, ok := Parse(in.Text); ok && (intent.Kind == "forget" || intent.Kind == "private" || intent.Kind == "resume") {
+		action, visibility := "forget", ""
+		if intent.Kind != "forget" {
+			action, visibility = "set_visibility", "private_only"
+			if intent.Kind == "resume" {
+				visibility = "chat_shareable"
+			}
+		}
+		for _, fact := range in.Facts {
+			if fact.Key == intent.Key {
+				return Decision{Action: action, MemoryID: fact.ID, Key: fact.Key, Visibility: visibility, Private: intent.Kind == "private"}
+			}
+		}
+		if intent.Kind == "forget" && intent.Key != "" {
+			return Decision{Action: "forget", Key: intent.Key}
+		}
+		return Decision{Action: "none"}
+	}
 	level := ""
 	if PrivateRequest(in.Text) {
 		level = "private_only"

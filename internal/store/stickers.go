@@ -13,6 +13,7 @@ import (
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -387,6 +388,9 @@ func (s *QQStore) chooseSticker(ctx context.Context, tx pgx.Tx, t *Turn, reply s
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = nil
 	}
+	if err == nil && id > 0 {
+		slog.InfoContext(ctx, "聊天表情已选中", "id", id, "tag", tag, "thread", t.Thread)
+	}
 	return
 }
 
@@ -482,6 +486,9 @@ func (s *QQStore) CompleteStickerVision(ctx context.Context, job *StickerVision,
       revision=revision+CASE WHEN $4<>'' AND tag<>$4 THEN 1 ELSE 0 END
       WHERE id=$1 AND revision=$2 AND source_id=$3 AND state IN ('ready','pending') AND vision_state='running' AND vision_until>now()`,
 		job.ID, job.Revision, s.SourceID, label, state)
+	if err == nil {
+		slog.InfoContext(ctx, "表情视觉打标完成", "id", job.ID, "tag", label, "state", state)
+	}
 	return err
 }
 

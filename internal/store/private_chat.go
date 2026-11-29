@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -59,6 +60,12 @@ func (s *QQStore) adminRelation(ctx context.Context, tx pgx.Tx, m qq.Message, ev
 		}
 		return reply(fmt.Sprintf("当前好感分 %d。", score))
 	}
+	if score, err := strconv.Atoi(words[3]); err == nil && score >= -100 && score <= 100 {
+		if _, err = setFriendScore(ctx, tx, s.SourceID, actor, score, thread, m.MessageID); err != nil {
+			return err
+		}
+		return reply(fmt.Sprintf("当前好感分 %d。", score))
+	}
 	reason := words[3]
 	if reason != "刷屏" && reason != "辱骂" && reason != "恢复" {
 		return reply("可用调整为「刷屏」「辱骂」或「恢复」。")
@@ -88,9 +95,9 @@ func (s *QQStore) adminRelation(ctx context.Context, tx pgx.Tx, m qq.Message, ev
 
 // SchedulePrivateChat takes a fresh, authenticated OneBot friend snapshot.
 // A user may reach the threshold through group interactions alone.
-func (s *QQStore) SchedulePrivateChat(ctx context.Context, p qq.Policy, friends []string, now time.Time) error {
+func (s *QQStore) SchedulePrivateChat(ctx context.Context, p qq.Policy, friends []string, now time.Time, ignoreWindow ...bool) error {
 	local := now.In(time.FixedZone("Beijing", 8*60*60))
-	if !p.ProactiveDM || len(friends) == 0 || local.Hour() < 9 || local.Hour() >= 21 {
+	if !p.ProactiveDM || len(friends) == 0 || (!(len(ignoreWindow) > 0 && ignoreWindow[0]) && (local.Hour() < 9 || local.Hour() >= 21)) {
 		return nil
 	}
 	tx, err := s.Pool.Begin(ctx)
@@ -137,6 +144,9 @@ func (s *QQStore) SchedulePrivateChat(ctx context.Context, p qq.Policy, friends 
 	}
 	dayEnd := time.Date(local.Year(), local.Month(), local.Day(), 21, 0, 0, 0, local.Location())
 	expires := minTime(now.Add(2*time.Minute), dayEnd)
+	if len(ignoreWindow) > 0 && ignoreWindow[0] {
+		expires = now.Add(2 * time.Minute)
+	}
 	_, err = tx.Exec(ctx, `WITH position AS (
 		UPDATE threads SET next_seq=next_seq+1 WHERE id=$2 RETURNING next_seq-1 AS seq
 	) INSERT INTO events(source_id,thread_id,seq,actor_id,dedup_key,kind,occurred_at,chat_pending,proactive_until)

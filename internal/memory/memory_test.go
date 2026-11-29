@@ -19,14 +19,14 @@ func TestMemoryCommandsDoNotGrantAccess(t *testing.T) {
 	}
 }
 
-func TestExplicitLocalRequestAndOrdinaryDiscussion(t *testing.T) {
+func TestFormerLocalPrefixesAreOrdinaryConversation(t *testing.T) {
 	for _, line := range []string{"仅本地记住：明天的安排", "仅本地更正：安排=周六", "仅本地记住:安排=周日"} {
-		if !LocalOnly(line) || CanClassify(line) {
-			t.Errorf("explicit request missed: %q", line)
+		if !CanClassify(line) {
+			t.Errorf("former prefix still blocks conversation: %q", line)
 		}
 	}
 	for _, line := range []string{"图片里写着“不要上传”，是什么意思？", "游戏存档只在本地", "视频先不要上传", "这句话只存本地：明天的安排", "只存本地的旅行计划怎么备份？", "允许模型讨论：我最近开始学陶艺"} {
-		if LocalOnly(line) || !CanClassify(line) {
+		if !CanClassify(line) {
 			t.Errorf("ordinary discussion was blocked: %q", line)
 		}
 	}
