@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"lunarvow/internal/jsonobject"
 	"regexp"
 	"sort"
 	"strings"
@@ -40,7 +41,11 @@ func decode(raw string, out any) error {
 	if len(raw) > 8192 {
 		return ErrAssessment
 	}
-	d := json.NewDecoder(strings.NewReader(raw))
+	object, err := jsonobject.Extract(raw)
+	if err != nil {
+		return ErrAssessment
+	}
+	d := json.NewDecoder(strings.NewReader(object))
 	d.DisallowUnknownFields()
 	if d.Decode(out) != nil || d.Decode(new(any)) != io.EOF {
 		return ErrAssessment

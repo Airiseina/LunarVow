@@ -145,7 +145,9 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	}
 	sort.Strings(names)
 	modelStore := store.Models{Pool: pool}
-	gateway := model.New(modelStore, model.TRPC{Providers: providers, Client: client}, defaults, available)
+	providerStore := &store.Providers{Pool: pool, Defaults: providers, Fallback: defaults}
+	gateway := model.New(modelStore, model.TRPC{Providers: providers, Client: client, Source: providerStore}, defaults, available)
+	gateway.Providers = providerStore
 	rsiService := &store.RSI{Pool: pool, Defaults: cfg.RSI, CheckModel: gateway.CheckCriticModel, Evaluate: gateway.EvaluateReply, Generalize: gateway.GeneralizeStyle}
 	gateway.Styles = rsiService
 	plugins, err := pluginhost.New(store.Plugins{Pool: pool}, gateway)
@@ -160,7 +162,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		if active.Bindings["chat"].Provider == "disabled" {
 			return app.Check{State: "disabled"}
 		}
-		if !gateway.Validate(active.Bindings) {
+		if !gateway.ValidateContext(ctx, active.Bindings) {
 			return app.Check{State: "unavailable", Code: "provider_unavailable"}
 		}
 		if active.Bindings["chat"].Provider == "mock" {
@@ -182,8 +184,9 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		mem.Reranker = retriever.Remote{Endpoint: cfg.Memory.Reranker, Client: client, Key: os.Getenv("LUNARVOW_MEMORY_RERANKER_API_KEY")}
 	}
 
+	mem.Resolve = providerStore.MemoryResolver(mem, client)
 	options := transport.Options{
-		Models:    &transport.ModelAdmin{Store: modelStore, Gateway: gateway, Providers: names},
+		Models:    &transport.ModelAdmin{Store: modelStore, Gateway: gateway, Providers: names, Sources: providerStore},
 		Tasks:     &store.Tasks{Pool: pool},
 		Library:   &store.Library{Pool: pool, Account: cfg.QQ.AccountID},
 		Relations: &store.Relations{Pool: pool, Account: cfg.QQ.AccountID, QQAdminID: cfg.QQ.AdminID},

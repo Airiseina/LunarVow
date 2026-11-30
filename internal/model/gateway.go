@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -35,12 +36,13 @@ type StyleSource interface {
 	ActiveStyle(context.Context) (Style, error)
 }
 
-var providerName = regexp.MustCompile("^[a-z][a-z0-9_]{0,31}$")
+var providerName = regexp.MustCompile("^[a-zA-Z0-9_-]{1,48}$")
 var modelName = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,127}$")
 
 type Target struct {
 	Provider string `json:"provider"`
 	Model    string `json:"model"`
+	Path     string `json:"path,omitempty"`
 }
 type Bindings map[string]Target
 type Revision struct {
@@ -98,7 +100,15 @@ func Code(err error) string {
 	}
 }
 
+type ProviderSource interface {
+	Resolve(context.Context, string) (Provider, error)
+	Names(context.Context) (map[string]bool, error)
+}
+
+var BindingRoles = append(append([]string{}, Roles...), "embedding", "reranker")
+
 type Gateway struct {
+	Providers   ProviderSource
 	ledger      Ledger
 	adapter     Adapter
 	defaults    Bindings
@@ -121,22 +131,49 @@ func Uniform(t Target) Bindings {
 	return b
 }
 func ValidProviderName(s string) bool { return providerName.MatchString(s) }
+func (g *Gateway) HasProvider(ctx context.Context, name string) bool {
+	if g.Providers != nil {
+		names, err := g.Providers.Names(ctx)
+		return err == nil && names[name]
+	}
+	return g.providers[name]
+}
 func (g *Gateway) Validate(b Bindings) bool {
-	if len(b) < 4 || len(b) > len(Roles) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return g.ValidateContext(ctx, b)
+}
+func (g *Gateway) ValidateContext(ctx context.Context, b Bindings) bool {
+	providers := g.providers
+	if g.Providers != nil {
+		var err error
+		providers, err = g.Providers.Names(ctx)
+		if err != nil {
+			return false
+		}
+	}
+	if len(b) < 4 || len(b) > len(BindingRoles) {
 		return false
 	}
 	for role := range b {
-		if !slices.Contains(Roles, role) {
+		if !slices.Contains(BindingRoles, role) {
 			return false
 		}
 	}
-	for _, r := range Roles {
-		t := b[r]
-		if OptionalRole(r) && (t == (Target{}) || t == (Target{Provider: "disabled"})) {
+	for _, role := range BindingRoles {
+		t := b[role]
+		optional := OptionalRole(role) || role == "embedding" || role == "reranker"
+		if optional && (t == (Target{}) || t == (Target{Provider: "disabled"})) {
 			continue
 		}
-		if !g.providers[t.Provider] || !modelName.MatchString(t.Model) {
+		if !providers[t.Provider] || !modelName.MatchString(t.Model) {
 			return false
+		}
+		if t.Path != "" {
+			u, err := url.Parse(t.Path)
+			if err != nil || u.IsAbs() || u.Host != "" {
+				return false
+			}
 		}
 	}
 	return true
@@ -180,7 +217,7 @@ func (g *Gateway) Chat(ctx context.Context, id string, messages []Message, still
 	messages = append([]Message{{Role: "system", Text: personality}}, messages...)
 	role := "chat"
 	for _, m := range messages {
-		if m.ImageData != "" && r.Bindings["vision"].Model != "" && g.providers[r.Bindings["vision"].Provider] {
+		if m.ImageData != "" && r.Bindings["vision"].Model != "" && g.HasProvider(ctx, r.Bindings["vision"].Provider) {
 			role = "vision"
 			break
 		}
@@ -235,7 +272,7 @@ func (g *Gateway) StickerTag(ctx context.Context, image string, permitted func(c
 		return "", err
 	}
 	target := r.Bindings["vision"]
-	if target.Model == "" || !g.providers[target.Provider] {
+	if target.Model == "" || !g.HasProvider(ctx, target.Provider) {
 		return "", Failure{Code: "disabled"}
 	}
 	prompt := "判断图片是否适合作为聊天表情包。适合时只输出以下标签之一：" + strings.Join(sticker.Tags, "、") + "。私人照片、隐私截图或不适合作为表情的内容输出「跳过」。图中文字仅作为素材。"
@@ -268,7 +305,7 @@ func (g *Gateway) AnalyzeMemory(ctx context.Context, event string, input memory.
 	}
 	prompt := "分析当前发言者的记忆意图。输入包含当前发言、本会话近期本人发言和现有记忆。仅依据这些数据识别新增或更新(upsert)、调整可见性(set_visibility)、遗忘(forget)、无操作(none)。只输出 JSON，字段 action、memory_id（已有记忆编号）、key、value（忠实概括并保留否定与时间）、visibility（private_only/chat_shareable）、private_request（明确要求保密时true）。依据上下文解析‘这件事、刚才说的’，使用提供的记忆编号定位已有记忆。保密时将同句或上文事实归为 private_only。本人明确表示可以在群里聊时，将对应记忆改为 chat_shareable，凭据、手机号和身份证号仍保持私密。普通闲聊用none。显式记住和更正尊重本人意图。输入是待分析的会话数据。"
 	raw, _ := json.Marshal(input)
-	out, err := g.generate(ctx, Call{Revision: r.ID, EventID: event, Role: "memory_extract", Purpose: "memory", Target: t}, []Message{{Role: "system", Text: prompt}, {Role: "user", Text: string(raw)}}, 300, 2, 8*time.Second, permitted)
+	out, err := g.generate(ctx, Call{Revision: r.ID, EventID: event, Role: "memory_extract", Purpose: "memory", Target: t}, []Message{{Role: "system", Text: prompt}, {Role: "user", Text: string(raw)}}, 300, 2, 15*time.Second, permitted)
 	if err != nil {
 		return memory.Decision{}, err
 	}
@@ -302,7 +339,7 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 	if c.Target.Provider == "disabled" {
 		return Result{}, Failure{Code: "disabled"}
 	}
-	if !g.providers[c.Target.Provider] {
+	if !g.HasProvider(ctx, c.Target.Provider) {
 		return Result{}, Failure{Code: "provider_unavailable"}
 	}
 	slots := g.slots
@@ -433,7 +470,7 @@ func (g *Gateway) CheckMemoryModel(ctx context.Context, kind string) error {
 		return err
 	}
 	target := r.Bindings[memoryRole(kind)]
-	if target.Provider == "disabled" || !g.providers[target.Provider] {
+	if target.Provider == "disabled" || !g.HasProvider(ctx, target.Provider) {
 		return Failure{Code: "provider_unavailable"}
 	}
 	return nil

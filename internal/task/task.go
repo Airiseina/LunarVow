@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"lunarvow/internal/jsonobject"
 	"net/url"
 	"strings"
 	"unicode"
@@ -65,7 +66,11 @@ func MayNeedLookup(text string) bool {
 }
 
 func ValidateDecision(raw string) (Decision, bool) {
-	d := json.NewDecoder(strings.NewReader(raw))
+	object, err := jsonobject.Extract(raw)
+	if err != nil {
+		return Decision{}, false
+	}
+	d := json.NewDecoder(strings.NewReader(object))
 	token, err := d.Token()
 	if err != nil || token != json.Delim('{') {
 		return Decision{}, false

@@ -24,6 +24,7 @@ type Provider struct{ BaseURL, Key string }
 type TRPC struct {
 	Client    *http.Client
 	Providers map[string]Provider
+	Source    ProviderSource
 }
 
 func ValidProvider(p Provider) bool {
@@ -42,6 +43,11 @@ func (a TRPC) Generate(ctx context.Context, t Target, messages []Message, maxTok
 		return Result{Text: qq.FixedReply}, nil
 	}
 	p, ok := a.Providers[t.Provider]
+	if a.Source != nil {
+		var err error
+		p, err = a.Source.Resolve(ctx, t.Provider)
+		ok = err == nil
+	}
 	if !ok {
 		return Result{}, Failure{Code: "provider_unavailable"}
 	}

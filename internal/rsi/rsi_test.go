@@ -13,9 +13,11 @@ func TestScorecardContract(t *testing.T) {
 	good.LessonBody = "先听完\n再回应"
 	good.LessonKey = "交流节奏"
 	raw, _ := json.Marshal(good)
-	parsed, err := Parse(string(raw))
-	if err != nil || parsed.LessonBody != "先听完再回应" {
-		t.Fatal(parsed, err)
+	for _, output := range []string{string(raw), "<think>分析完成</think>\n```json\n" + string(raw) + "\n```", string(raw) + ` {}`} {
+		parsed, err := Parse(output)
+		if err != nil || parsed.LessonBody != "先听完再回应" {
+			t.Fatal(parsed, err)
+		}
 	}
 	for _, mutate := range []func(*Scorecard){func(s *Scorecard) { s.Naturalness = 0 }, func(s *Scorecard) { s.Rhythm = 6 }, func(s *Scorecard) { s.Verdict = "suppress" }, func(s *Scorecard) { s.Scope = "public" }, func(s *Scorecard) { s.LessonKey = strings.Repeat("字", 33) }, func(s *Scorecard) { s.LessonBody = strings.Repeat("字", 121) }, func(s *Scorecard) { s.Verdict = "good" }} {
 		s := good
@@ -25,7 +27,7 @@ func TestScorecardContract(t *testing.T) {
 			t.Fatal("invalid scorecard accepted", s)
 		}
 	}
-	for _, raw := range []string{`{}`, `null`, `{"naturalness":1.5}`, `{"verdict":"good","extra":1}`, string(raw) + ` {}`} {
+	for _, raw := range []string{`{}`, `null`, `{"naturalness":1.5}`, `{"verdict":"good","extra":1}`} {
 		if _, err := Parse(raw); err == nil {
 			t.Fatal(raw)
 		}

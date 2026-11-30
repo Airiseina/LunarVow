@@ -111,11 +111,30 @@ func MemoryFields(key, body, format, kind, visibility string) []any {
 	}
 	return []any{"fact_key", key, "body", body, "format", format, "memory_type", kind, "visibility", visibility}
 }
+
+var registeredSecrets = struct {
+	sync.RWMutex
+	values map[string]bool
+}{values: map[string]bool{}}
+
+func RegisterSecret(secret string) {
+	if secret == "" {
+		return
+	}
+	registeredSecrets.Lock()
+	registeredSecrets.values[secret] = true
+	registeredSecrets.Unlock()
+}
 func (h *handler) text(s string) string {
 	for _, secret := range h.secrets {
 		if secret != "" {
 			s = strings.ReplaceAll(s, secret, "[凭据已隐藏]")
 		}
+	}
+	registeredSecrets.RLock()
+	defer registeredSecrets.RUnlock()
+	for secret := range registeredSecrets.values {
+		s = strings.ReplaceAll(s, secret, "[凭据已隐藏]")
 	}
 	return s
 }

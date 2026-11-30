@@ -10,4 +10,5 @@ type ModelAdmin struct {
 	Store     store.Models
 	Gateway   *model.Gateway
 	Providers []string
+	Sources   *store.Providers
 }

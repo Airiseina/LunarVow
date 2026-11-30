@@ -42,38 +42,6 @@ func (s *QQStore) recordInteraction(ctx context.Context, tx pgx.Tx, action strin
 
 const familiarGroup = `g.score>=60 AND (g.muted_until IS NULL OR g.muted_until<=now())`
 
-func (s *QQStore) participationIntent(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread, text string) (bool, error) {
-	if m.Anonymous {
-		return false, nil
-	}
-	if m.Kind == "group" && m.Mentioned && text == "请安静" {
-		if _, err := tx.Exec(ctx, `INSERT INTO qq_group_activity(thread_id,muted_until) VALUES($1,now()+interval '1 hour')
-          ON CONFLICT(thread_id) DO UPDATE SET muted_until=EXCLUDED.muted_until`, thread); err != nil {
-			return true, err
-		}
-		return false, nil
-	}
-	mediaPreference := text == "关闭配图" || text == "开启配图"
-	if m.Kind != "dm" || (text != "开启主动消息" && text != "关闭主动消息" && !mediaPreference) {
-		return false, nil
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO qq_relations(source_id,actor_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, s.SourceID, m.Actor); err != nil {
-		return true, err
-	}
-	if mediaPreference {
-		optOut := text == "关闭配图"
-		if _, err := tx.Exec(ctx, `UPDATE qq_relations SET media_optout=$3 WHERE source_id=$1 AND actor_id=$2`, s.SourceID, m.Actor, optOut); err != nil {
-			return true, err
-		}
-		return false, nil
-	}
-	optOut := text == "关闭主动消息"
-	if _, err := tx.Exec(ctx, `UPDATE qq_relations SET proactive_optout=$3 WHERE source_id=$1 AND actor_id=$2`, s.SourceID, m.Actor, optOut); err != nil {
-		return true, err
-	}
-	return false, nil
-}
-
 func (s *QQStore) participationReply(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread, reply string) error {
 	if err := assign(ctx, tx, event, m.Actor, "clarification", 0); err != nil {
 		return err
@@ -91,7 +59,20 @@ func (s *QQStore) adminParticipation(ctx context.Context, tx pgx.Tx, m qq.Messag
 	}
 	switch words[1] {
 	case "help":
-		return true, s.participationReply(ctx, tx, m, event, thread, "管理员命令：\n/bot status\n/bot relation <QQ号> [分数|刷屏|辱骂|恢复]\n/bot group <群号> [分数|恢复|静默|解除静默]\n/bot todo <add|list|done>\n/bot interest <add|list|remove>\n/bot trigger <memory|group|dm|rsi>\n引用消息后发送 收藏表情：标签")
+		return true, s.participationReply(ctx, tx, m, event, thread, "管理员命令：\n/bot status\n/bot stop [dm|group QQ号或群号]\n/bot relation <QQ号> [分数|刷屏|辱骂|恢复|禁图|开图|禁主动|开主动]\n/bot group <群号> [分数|恢复|静默|解除静默]\n/bot todo <add|list|done>\n/bot interest <add|list|remove>\n/bot trigger <memory|group|dm|rsi>\n引用消息后发送 收藏表情：标签")
+	case "stop":
+		target := thread
+		if len(words) == 4 && (words[2] == "dm" || words[2] == "group") && qq.ID(words[3]).Positive() {
+			if err := tx.QueryRow(ctx, `SELECT id::text FROM threads WHERE logical_key=$1`, "qq:"+s.Account+":"+words[2]+":"+words[3]).Scan(&target); err != nil {
+				return true, err
+			}
+		} else if len(words) != 2 {
+			return true, s.participationReply(ctx, tx, m, event, thread, "格式为 /bot stop [dm|group QQ号或群号]。")
+		}
+		if err := stopThread(ctx, tx, target); err != nil {
+			return true, err
+		}
+		return true, s.participationReply(ctx, tx, m, event, thread, "已中止指定会话的在途回复。")
 	case "status":
 		return true, s.participationReply(ctx, tx, m, event, thread, "服务正常。管理面板可查看模型、记忆与任务状态。")
 	case "trigger":
@@ -112,7 +93,7 @@ func (s *QQStore) adminParticipation(ctx context.Context, tx pgx.Tx, m qq.Messag
 				return true, s.participationReply(ctx, tx, m, event, thread, fmt.Sprintf("当前群好感分 %d。", score))
 			}
 			if words[3] == "静默" || words[3] == "解除静默" {
-				_, err := tx.Exec(ctx, `UPDATE qq_group_activity g SET muted_until=CASE WHEN $2 THEN 'infinity'::timestamptz ELSE NULL END FROM threads t WHERE t.id=g.thread_id AND t.logical_key=$1`, "qq:"+s.Account+":group:"+words[2], words[3] == "静默")
+				_, err := tx.Exec(ctx, `UPDATE qq_group_activity g SET muted_until=CASE WHEN $2 THEN 'infinity'::timestamptz ELSE NULL END,active_until=NULL,next_check_at=now() FROM threads t WHERE t.id=g.thread_id AND t.logical_key=$1`, "qq:"+s.Account+":group:"+words[2], words[3] == "静默")
 				if err != nil {
 					return true, err
 				}
@@ -211,42 +192,43 @@ func clearGroupParticipation(ctx context.Context, tx pgx.Tx, thread string) erro
 	_, err := tx.Exec(ctx, `WITH discarded AS (DELETE FROM qq_group_queue WHERE thread_id=$1),
 	    expired AS (UPDATE events SET chat_pending=false,qq_selected_at=NULL WHERE thread_id=$1 AND qq_observed
 	      AND (chat_pending OR qq_selected_at>=now()-interval '3 minutes'))
-	    UPDATE qq_group_activity g SET checked_through=t.next_seq-1,next_check_at=now()
+	    UPDATE qq_group_activity g SET checked_through=t.next_seq-1,next_check_at=now(),active_until=NULL
 	    FROM threads t WHERE g.thread_id=$1 AND t.id=g.thread_id`, thread)
 	return err
 }
 
-// Poll briefly for newly arrived groups, and wake earlier for a known deadline.
+// Inspection follows both the next matured batch and the window boundary.
 func (s *QQStore) NextGroupInspection(ctx context.Context, p qq.Policy) (time.Duration, error) {
-	var millis int
-	disabled := make([]string, 0, len(p.DisabledGroups))
+	cfg, err := readRhythm(ctx, s.Pool)
+	if err != nil {
+		return 0, err
+	}
+	disabled := []string{}
 	for id, off := range p.DisabledGroups {
 		if off {
 			disabled = append(disabled, id)
 		}
 	}
-	err := s.Pool.QueryRow(ctx, `SELECT least(10000,greatest(250,coalesce(extract(epoch FROM (min(greatest(g.next_check_at,e.received_at+interval '3 seconds'))-clock_timestamp()))*1000,10000)))::int
-		FROM qq_group_activity g JOIN threads t ON t.id=g.thread_id JOIN qq_group_queue q ON q.thread_id=t.id AND q.seq>g.checked_through
-		JOIN events e ON e.id=q.event_id WHERE e.source_id=$1 AND ($2='' OR t.group_id=$2) AND NOT(t.group_id=ANY($3::text[])) AND `+familiarGroup, s.SourceID, p.TrialGroup, disabled).Scan(&millis)
+	var millis int
+	err = s.Pool.QueryRow(ctx, `SELECT least(10000,greatest(250,coalesce(extract(epoch FROM(min(CASE WHEN g.active_until IS NOT NULL THEN least(g.active_until,coalesce((SELECT min(e.received_at)+$4*interval '1 second' FROM qq_group_queue q JOIN events e ON e.id=q.event_id WHERE q.thread_id=t.id AND q.seq>g.checked_through),g.active_until)) ELSE g.next_check_at END)-clock_timestamp()))*1000,10000)))::int FROM qq_group_activity g JOIN threads t ON t.id=g.thread_id WHERE t.logical_key='qq:'||$1||':group:'||t.group_id AND ($2='' OR t.group_id=$2) AND NOT(t.group_id=ANY($3::text[])) AND `+familiarGroup, s.Account, p.TrialGroup, disabled, cfg.DebounceSec).Scan(&millis)
 	return time.Duration(millis) * time.Millisecond, err
 }
-
-func (s *QQStore) ScheduleParticipation(ctx context.Context, p qq.Policy) error {
+func (s *QQStore) ScheduleParticipation(ctx context.Context, p qq.Policy, manual ...bool) error {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
 	var locked bool
-	if err = tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1,602)) AND EXISTS(
-      SELECT 1 FROM sources WHERE id=$1::uuid AND enabled)`, s.SourceID).Scan(&locked); err != nil || !locked {
+	if err = tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1,602)) AND EXISTS(SELECT FROM sources WHERE id=$1::uuid AND enabled)`, s.SourceID).Scan(&locked); err != nil || !locked {
 		return err
 	}
-	rows, err := tx.Query(ctx, `SELECT t.group_id FROM qq_group_activity g JOIN threads t ON t.id=g.thread_id
-	    WHERE t.logical_key='qq:'||$1||':group:'||t.group_id AND ($2='' OR t.group_id=$2)
-	    AND `+familiarGroup+` AND g.next_check_at<=now() AND EXISTS(
-	      SELECT 1 FROM qq_group_queue q WHERE q.thread_id=t.id AND q.seq>g.checked_through)
-	    ORDER BY g.next_check_at,t.id LIMIT 32`, s.Account, p.TrialGroup)
+	cfg, err := readRhythm(ctx, tx)
+	if err != nil {
+		return err
+	}
+	force := len(manual) > 0 && manual[0]
+	rows, err := tx.Query(ctx, `SELECT t.group_id FROM qq_group_activity g JOIN threads t ON t.id=g.thread_id WHERE t.logical_key='qq:'||$1||':group:'||t.group_id AND ($2='' OR t.group_id=$2) AND `+familiarGroup+` AND ($3 OR g.active_until IS NOT NULL OR g.next_check_at<=now()) ORDER BY g.next_check_at,t.id LIMIT 32`, s.Account, p.TrialGroup, force)
 	if err != nil {
 		return err
 	}
@@ -255,11 +237,10 @@ func (s *QQStore) ScheduleParticipation(ctx context.Context, p qq.Policy) error 
 		return err
 	}
 	for _, group := range groups {
-		if !p.CanSend("group", group) {
-			continue
-		}
-		if err = s.scheduleGroup(ctx, tx, group); err != nil {
-			return err
+		if p.CanSend("group", group) {
+			if err = s.inspectGroup(ctx, tx, group, cfg, force); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit(ctx)
@@ -286,73 +267,6 @@ const groupQuestionPattern = `[？?]+[！!。…~～[:space:]]*$|(吗|么)[！!�
 	`(有什么|有哪些|有没有|在哪里|在哪儿|去哪儿|去哪里|怎么走|怎么用|怎么做|要不要|哪一[个家款])|` +
 	`(在哪|几点|多少钱)[。…~～[:space:]]*$`
 
-func (s *QQStore) scheduleGroup(ctx context.Context, tx pgx.Tx, group string) error {
-	var thread string
-	var from, through int64
-	err := tx.QueryRow(ctx, `SELECT t.id::text,g.checked_through,GREATEST(g.checked_through,COALESCE((
-        SELECT min(e.seq)-1 FROM events e WHERE e.thread_id=t.id AND e.seq>g.checked_through
-        AND e.received_at>now()-interval '3 seconds'),t.next_seq-1))
-      FROM threads t JOIN qq_group_activity g ON g.thread_id=t.id
-      WHERE t.logical_key=$1 AND g.next_check_at<=now() AND `+familiarGroup+`
-      FOR UPDATE OF t`, "qq:"+s.Account+":group:"+group).Scan(&thread, &from, &through)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	var busy bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM events WHERE source_id=$1 AND chat_pending
-      AND NOT qq_observed AND received_at<now()-interval '15 seconds')
-      OR (SELECT count(*) FROM turns tr JOIN events e ON e.id=tr.input_event_id
-      WHERE e.source_id=$1 AND tr.status='running')>=2`, s.SourceID).Scan(&busy); err != nil {
-		return err
-	}
-	if _, err = tx.Exec(ctx, `UPDATE qq_group_activity SET
-      checked_through=CASE WHEN $3 THEN checked_through ELSE $2 END,
-      next_check_at=now()+CASE WHEN $3 THEN interval '30 seconds' WHEN score>=80 THEN interval '5 minutes'
-        WHEN score>=70 THEN interval '10 minutes' ELSE interval '15 minutes' END
-      WHERE thread_id=$1 AND ($3 OR $2>checked_through)`, thread, through, busy); err != nil || busy || through == from {
-		return err
-	}
-	// Local screening leaves the final decision on whether to speak to the model.
-	tag, err := tx.Exec(ctx, `UPDATE events SET chat_pending=true,qq_selected_at=now() WHERE id=(
-      SELECT e.id FROM events e JOIN qq_messages q ON q.event_id=e.id
-      JOIN qq_group_queue queue ON queue.event_id=e.id
-      LEFT JOIN qq_relations r ON r.source_id=e.source_id AND r.actor_id=e.actor_id
-      LEFT JOIN qq_topic_members m ON m.event_id=e.id
-      WHERE e.source_id=$1 AND e.thread_id=$2 AND e.qq_observed AND e.seq>$3 AND e.seq<=$4
-      AND e.received_at BETWEEN now()-interval '30 minutes' AND now()-interval '3 seconds'
-      AND COALESCE(r.score,5)>=0 AND octet_length(q.text_body)<=1200
-      AND (q.segments @> '[{"type":"image"}]' OR
-        (length(btrim(q.text_body))>=3 AND q.text_body !~ '^(哈+|呵+|嗯+|哦+|[[:punct:][:space:]0-9]+)$'))
-      AND (q.text_body ~ $5 OR NOT EXISTS(SELECT FROM qq_messages asked WHERE asked.event_id=m.quoted_event_id AND asked.text_body ~ $5))
-      AND NOT EXISTS(SELECT 1 FROM qq_group_queue dup JOIN qq_messages prior ON prior.event_id=dup.event_id
-        WHERE dup.thread_id=e.thread_id AND dup.seq<e.seq AND
-          ((q.text_body<>'' AND prior.text_body=q.text_body) OR (q.text_body='' AND prior.segments=q.segments)))
-      AND q.text_body !~ '(^[[:space:]]*[/／]|身份证)'
-      AND NOT EXISTS(SELECT 1 FROM memory_hidden_events h WHERE h.event_id=e.id)
-      AND (q.text_body !~ $5 OR NOT `+groupQuestionAnswered+`)
-      AND NOT EXISTS(SELECT 1 FROM events pending WHERE pending.thread_id=e.thread_id AND pending.chat_pending)
-      AND NOT EXISTS(SELECT 1 FROM turns tr WHERE tr.thread_id=e.thread_id AND tr.status='running')
-      AND NOT EXISTS(SELECT 1 FROM actions a JOIN outbox o ON o.action_id=a.id
-        LEFT JOIN qq_topic_members used ON used.event_id=a.event_id
-        WHERE a.thread_id=e.thread_id AND a.qq_proactive='group'
-        AND o.status IN ('pending','sending','confirmed','unknown','needs_attention')
-        AND ((used.topic_id=m.topic_id AND a.created_at>now()-interval '30 minutes') OR a.created_at>now()-interval '5 minutes'))
-      AND (SELECT count(*) FROM actions a JOIN outbox o ON o.action_id=a.id
-        WHERE a.thread_id=e.thread_id AND a.qq_proactive='group' AND a.created_at>now()-interval '1 hour'
-        AND o.status IN ('pending','sending','confirmed','unknown','needs_attention'))<3
-      ORDER BY (q.sender_is_friend AND COALESCE(r.score,5)>=60) DESC,(q.text_body ~ $5) DESC,e.seq DESC LIMIT 1)`, s.SourceID, thread, from, through, groupQuestionPattern)
-	if err == nil && tag.RowsAffected() == 0 {
-		_, err = tx.Exec(ctx, `UPDATE qq_group_activity SET suppressed_count=suppressed_count+1 WHERE thread_id=$1`, thread)
-	}
-	if err == nil {
-		_, err = tx.Exec(ctx, `DELETE FROM qq_group_queue WHERE thread_id=$1 AND seq<=$2`, thread, through)
-	}
-	return err
-}
-
 func (s *QQStore) TurnParticipationActive(ctx context.Context, t *Turn, p qq.Policy) (bool, error) {
 	return s.proactiveActive(ctx, s.Pool, &QQDelivery{Proactive: t.Message.Kind, Owner: t.Message.Actor, EventID: t.Event, ThreadID: t.Thread, Group: t.Message.Group}, p)
 }
@@ -375,8 +289,8 @@ func (s *QQStore) proactiveActive(ctx context.Context, q taskQuery, d *QQDeliver
         SELECT 1 FROM events e JOIN qq_messages q ON q.event_id=e.id LEFT JOIN qq_topic_members m ON m.event_id=e.id JOIN qq_group_activity g ON g.thread_id=e.thread_id
         WHERE e.id=$1 AND e.source_id=$2 AND e.thread_id=$3 AND e.qq_observed AND e.qq_selected_at IS NOT NULL AND `+familiarGroup+`
         AND NOT EXISTS(SELECT 1 FROM memory_hidden_events h WHERE h.event_id=e.id)
-        AND (q.text_body !~ $4 OR NOT `+groupQuestionAnswered+`)
-        )`, d.EventID, s.SourceID, d.ThreadID, groupQuestionPattern).Scan(&ok)
+        AND g.active_until>clock_timestamp()
+        )`, d.EventID, s.SourceID, d.ThreadID).Scan(&ok)
 		return ok, err
 	case "dm":
 		return s.proactiveDMActive(ctx, q, d, p)

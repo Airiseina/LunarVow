@@ -3,7 +3,7 @@ export const pages = [
   ['dashboard', '运行概览'], ['models', '模型配置'], ['usage', '用量统计'], ['groups', '群聊管理'], ['users', '好友关系'],
   ['memories', '记忆空间'], ['library', '资料库'], ['stickers', '表情收藏'], ['rsi', '回复改进'], ['tasks', '后台任务'], ['plugins', '内置插件'], ['audit', '操作审计'], ['traces', '链路日志'],
 ] as const
-const views = { dashboard: () => import('./views/DashboardView.vue'), models: () => import('./views/ModelsView.vue'), memories: () => import('./views/MemoriesView.vue'), library: () => import('./views/LibraryView.vue'), stickers: () => import('./views/StickersView.vue'), rsi: () => import('./views/RSIView.vue'), traces: () => import('./views/TracesView.vue'), usage: () => import('./views/UsageView.vue') }
+const views = { groups: () => import('./views/GroupsView.vue'), dashboard: () => import('./views/DashboardView.vue'), models: () => import('./views/ModelsView.vue'), memories: () => import('./views/MemoriesView.vue'), library: () => import('./views/LibraryView.vue'), stickers: () => import('./views/StickersView.vue'), rsi: () => import('./views/RSIView.vue'), traces: () => import('./views/TracesView.vue'), usage: () => import('./views/UsageView.vue') }
 export const router = createRouter({ history: createWebHashHistory(), routes: [
   { path: '/', redirect: '/dashboard' }, { path: '/login', component: () => import('./views/LoginView.vue'), meta: { title: '登录' } },
   ...pages.map(([name, title]) => ({ path: `/${name}`, name, component: name in views ? views[name as keyof typeof views] : () => import('./views/RecordsView.vue'), meta: { title } })),

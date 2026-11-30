@@ -66,9 +66,22 @@ func (s *QQStore) adminRelation(ctx context.Context, tx pgx.Tx, m qq.Message, ev
 		}
 		return reply(fmt.Sprintf("当前好感分 %d。", score))
 	}
+	if words[3] == "禁图" || words[3] == "开图" || words[3] == "禁主动" || words[3] == "开主动" {
+		var media, proactive *bool
+		off := words[3] == "禁图" || words[3] == "禁主动"
+		if words[3] == "禁图" || words[3] == "开图" {
+			media = &off
+		} else {
+			proactive = &off
+		}
+		if err := setFriendControls(ctx, tx, s.SourceID, actor, media, proactive); err != nil {
+			return err
+		}
+		return reply("已更新该好友的功能开关。")
+	}
 	reason := words[3]
 	if reason != "刷屏" && reason != "辱骂" && reason != "恢复" {
-		return reply("可用调整为「刷屏」「辱骂」或「恢复」。")
+		return reply("可用调整为分数、刷屏、辱骂、恢复、禁图、开图、禁主动或开主动。")
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO qq_relations(source_id,actor_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, s.SourceID, actor); err != nil {
 		return err

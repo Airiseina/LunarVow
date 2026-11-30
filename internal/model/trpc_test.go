@@ -87,7 +87,7 @@ func TestTRPCProviderFailures(t *testing.T) {
 			client := server.Client()
 			client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 			a := TRPC{Client: client, Providers: map[string]Provider{"local": {BaseURL: server.URL + "/v1", Key: "test"}}}
-			_, err := a.Generate(t.Context(), Target{"local", "chat"}, []Message{{Role: "user", Text: "hello"}}, 16)
+			_, err := a.Generate(t.Context(), Target{"local", "chat", ""}, []Message{{Role: "user", Text: "hello"}}, 16)
 			var f Failure
 			if !errors.As(err, &f) || f != tc.want || err.Error() != tc.want.Code || attempts.Load() != 1 {
 				t.Fatalf("failure = %v, attempts = %d, want %v in one attempt", err, attempts.Load(), tc.want)
@@ -108,7 +108,7 @@ func TestTRPCDeadlineCancelsHTTP(t *testing.T) {
 	a := TRPC{Client: server.Client(), Providers: map[string]Provider{"local": {BaseURL: server.URL, Key: "test"}}}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	_, err := a.Generate(ctx, Target{"local", "chat"}, []Message{{Role: "user", Text: "hello"}}, 16)
+	_, err := a.Generate(ctx, Target{"local", "chat", ""}, []Message{{Role: "user", Text: "hello"}}, 16)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("deadline returned %v", err)
 	}
@@ -137,7 +137,7 @@ func TestTRPCCompatibleEndpointAndResponseReadTimeout(t *testing.T) {
 				Body: io.NopCloser(iotest.ErrReader(os.ErrDeadlineExceeded))}, nil
 		})}
 		a := TRPC{Client: client, Providers: map[string]Provider{"default": {BaseURL: tc.baseURL, Key: "test"}}}
-		_, err := a.Generate(t.Context(), Target{"default", "chat"}, []Message{{Role: "user", Text: "hello"}}, 16)
+		_, err := a.Generate(t.Context(), Target{"default", "chat", ""}, []Message{{Role: "user", Text: "hello"}}, 16)
 		var f Failure
 		if !errors.As(err, &f) || f != (Failure{Code: "timeout"}) {
 			t.Fatalf("body timeout returned %v", err)

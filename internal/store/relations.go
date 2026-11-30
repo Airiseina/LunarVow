@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -22,15 +23,20 @@ type Relations struct {
 }
 
 type FriendScore struct {
-	ID    string
-	Score int
+	MediaOptout     bool `json:"media_optout"`
+	ProactiveOptout bool `json:"proactive_optout"`
+	ID              string
+	Score           int
 }
 
 type GroupScore struct {
-	ID    string
-	Score int
-	Band  string
-	Muted bool
+	ActiveUntil *time.Time `json:"active_until"`
+	NextCheckAt *time.Time `json:"next_check_at"`
+	MutedUntil  string     `json:"muted_until"`
+	ID          string
+	Score       int
+	Band        string
+	Muted       bool
 }
 
 const isNewGroup = `t.created_at>now()-interval '7 days'`
@@ -59,7 +65,7 @@ func (r Relations) Available(ctx context.Context) (bool, error) {
 }
 
 func (r Relations) Friends(ctx context.Context, selected string) ([]FriendScore, error) {
-	rows, err := r.Pool.Query(ctx, `SELECT r.actor_id,r.score FROM qq_relations r JOIN sources s ON s.id=r.source_id
+	rows, err := r.Pool.Query(ctx, `SELECT r.media_optout,r.proactive_optout,r.actor_id,r.score FROM qq_relations r JOIN sources s ON s.id=r.source_id
       WHERE s.kind='qq_onebot11' AND s.account_id=$1 AND r.actor_id<>$1
       ORDER BY (r.actor_id=$2) DESC,r.last_interaction_at DESC NULLS LAST,r.actor_id LIMIT 50`,
 		r.Account, selected)
@@ -71,7 +77,7 @@ func (r Relations) Friends(ctx context.Context, selected string) ([]FriendScore,
 
 func (r Relations) Groups(ctx context.Context, selected string) ([]GroupScore, error) {
 	rows, err := r.Pool.Query(ctx, `SELECT t.group_id,COALESCE(g.score,5),
-      COALESCE(g.muted_until>now(),false),`+isNewGroup+`
+      COALESCE(g.muted_until>now(),false),`+isNewGroup+`,g.active_until,g.next_check_at,coalesce(g.muted_until::text,'')
       FROM threads t LEFT JOIN qq_group_activity g ON g.thread_id=t.id
       WHERE t.kind='group' AND t.logical_key='qq:'||$1||':group:'||t.group_id
       ORDER BY (t.group_id=$2) DESC,COALESCE(g.scored_at,t.created_at) DESC,t.id LIMIT 50`, r.Account, selected)
@@ -81,7 +87,7 @@ func (r Relations) Groups(ctx context.Context, selected string) ([]GroupScore, e
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (GroupScore, error) {
 		var group GroupScore
 		var newGroup bool
-		err := row.Scan(&group.ID, &group.Score, &group.Muted, &newGroup)
+		err := row.Scan(&group.ID, &group.Score, &group.Muted, &newGroup, &group.ActiveUntil, &group.NextCheckAt, &group.MutedUntil)
 		group.Band = groupBand(group.Score, newGroup)
 		return group, err
 	})

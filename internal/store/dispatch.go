@@ -58,9 +58,6 @@ func (s *QQStore) dispatch(ctx context.Context, tx pgx.Tx, m qq.Message, event, 
 		m.Kind == "dm" {
 		return s.bookmarkSticker(ctx, tx, m, event, thread, strings.TrimSpace(strings.TrimPrefix(text, "收藏表情：")))
 	}
-	if _, err := s.participationIntent(ctx, tx, m, event, thread, text); err != nil {
-		return err
-	}
 	if err := s.observeMemory(ctx, tx, s.scope(thread, m), event, text); err != nil {
 		return err
 	}

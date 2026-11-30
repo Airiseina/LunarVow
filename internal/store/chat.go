@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -23,26 +22,14 @@ type Turn struct {
 	Lookup                   task.SearchEvidence
 	lookupID, lookupRevision int64
 	Proactive                bool
+	ParticipationScore       int
+	ParticipationDetail      string
 	received                 time.Time
 	topic                    topicReference
 }
 
 // Accept already holds the thread lock; command authorization is independent of the model.
 func (s *QQStore) acceptChat(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread string) error {
-	if !m.Anonymous && strings.TrimSpace(m.Text) == "停止回复" {
-		if _, err := tx.Exec(ctx, `UPDATE events SET chat_pending=false WHERE thread_id=$1 AND actor_id=$2 AND chat_pending`, thread, m.Actor); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE turns SET status='cancelled',outcome_code='user_cancelled',lease_owner=NULL,lease_until=NULL WHERE thread_id=$1 AND input_actor=$2 AND status='running'`, thread, m.Actor); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE jobs j SET status='cancelled',lease_owner=NULL,lease_until=NULL FROM events e WHERE j.owner_id=e.id AND j.kind='chat_lookup_route' AND j.status IN ('queued','running') AND e.thread_id=$1 AND e.actor_id=$2`, thread, m.Actor); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE tickets SET state='cancelled',input_revision=input_revision+1 WHERE thread_id=$1 AND requester=$2 AND workflow='chat.lookup.v1' AND state IN ('queued','running')`, thread, m.Actor); err != nil {
-			return err
-		}
-	}
 	_, err := tx.Exec(ctx, `UPDATE events SET chat_pending=true WHERE id=$1`, event)
 	return err
 }
@@ -71,9 +58,9 @@ func (s *QQStore) ClaimTurn(ctx context.Context, worker string, allowProactive .
         COALESCE(p.topic_id::text,''),COALESCE(p.quoted_event_id::text,''),COALESCE(p.quoted_action_id::text,''),
         (p.qq_observed OR p.kind='qq_dm_open'), coalesce(k.id,0),coalesce(k.input_revision,0),w.external_result::jsonb,
         CASE WHEN p.kind='qq_dm_open' THEN p.proactive_until WHEN k.id IS NOT NULL THEN k.deadline_at WHEN t.kind='group' THEN COALESCE(p.qq_selected_at,p.received_at)+
-          CASE WHEN p.qq_observed THEN interval '120 seconds' ELSE interval '180 seconds' END END
+          CASE WHEN p.qq_observed THEN interval '120 seconds' ELSE interval '180 seconds' END END,p.qq_participation_score,p.qq_participation_detail
         FROM threads t JOIN LATERAL(
-          SELECT e.id,e.actor_id,e.seq,e.received_at,m.topic_id,m.quoted_event_id,m.quoted_action_id,e.qq_observed,e.qq_selected_at,e.kind,e.proactive_until
+          SELECT e.id,e.actor_id,e.seq,e.received_at,m.topic_id,m.quoted_event_id,m.quoted_action_id,e.qq_observed,e.qq_selected_at,e.kind,e.proactive_until,e.qq_participation_score,e.qq_participation_detail
           FROM events e LEFT JOIN qq_topic_members m ON m.event_id=e.id
           WHERE e.source_id=$1 AND e.thread_id=t.id AND e.chat_pending AND ($2 OR (NOT e.qq_observed AND e.kind<>'qq_dm_open'))
           ORDER BY (e.qq_observed OR e.kind='qq_dm_open'),e.seq LIMIT 1
@@ -87,7 +74,7 @@ func (s *QQStore) ClaimTurn(ctx context.Context, worker string, allowProactive .
         AND EXISTS(SELECT 1 FROM sources WHERE id=$1 AND enabled)
         ORDER BY (p.qq_observed OR p.kind='qq_dm_open'),p.received_at,t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED`, s.SourceID, background).
 		Scan(&t.Thread, &t.Message.ThreadKey, &t.Message.Kind, &t.Message.Group, &t.Event, &firstActor, &t.Watermark,
-			&t.received, &t.topic.topicID, &t.topic.eventID, &t.topic.actionID, &t.Proactive, &t.lookupID, &t.lookupRevision, &evidence, &t.Deadline)
+			&t.received, &t.topic.topicID, &t.topic.eventID, &t.topic.actionID, &t.Proactive, &t.lookupID, &t.lookupRevision, &evidence, &t.Deadline, &t.ParticipationScore, &t.ParticipationDetail)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, tx.Commit(ctx)
 	}
@@ -145,6 +132,9 @@ type historyWindow struct {
 
 func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64) (historyWindow, error) {
 	cutoff := t.received.Add(-topicWarmWindow)
+	if t.Message.Kind == "group" {
+		cutoff = t.received.Add(-10 * time.Minute)
+	}
 	limit := 12
 	opener := t.Proactive && t.Message.Kind == "dm"
 	if opener {
@@ -162,9 +152,9 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
           UNION ALL SELECT cold.text_body,cold.segments FROM conversation_messages_cold cold WHERE ($10::bigint>0 OR $12) AND cold.event_id=e.id
         ) q ON true
         LEFT JOIN qq_topic_members tm ON tm.event_id=e.id
-        WHERE e.source_id=$1 AND e.thread_id=$2 AND (e.seq<=$3 OR ($13 AND e.qq_observed AND e.seq<=(SELECT checked_through FROM qq_group_activity WHERE thread_id=$2))) AND (NOT e.qq_observed OR e.id=$5 OR ($4 AND tm.topic_id=NULLIF($6,'')::uuid))
+        WHERE e.source_id=$1 AND e.thread_id=$2 AND (e.seq<=$3 OR ($13 AND e.qq_observed AND e.seq<=(SELECT checked_through FROM qq_group_activity WHERE thread_id=$2))) AND (NOT e.qq_observed OR $4 OR e.id=$5)
         AND (btrim(q.text_body,E' \t\r\n')<>'' OR q.segments @> '[{"type":"image"}]')
-        AND ($12 OR e.id=$5 OR (NOT $4 AND $6='' AND tm.topic_id IS NULL) OR tm.topic_id=NULLIF($6,'')::uuid)
+        AND ($4 OR $12 OR e.id=$5 OR (NOT $4 AND $6='' AND tm.topic_id IS NULL) OR tm.topic_id=NULLIF($6,'')::uuid)
         AND NOT EXISTS(SELECT 1 FROM memory_hidden_events mh WHERE mh.event_id=e.id)
         AND (NOT EXISTS(SELECT 1 FROM event_assignments a WHERE a.event_id=e.id AND a.handler<>'chat')
           OR EXISTS(SELECT 1 FROM tickets k JOIN actions a ON a.ticket_id=k.id JOIN outbox o ON o.action_id=a.id
@@ -176,7 +166,7 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
         JOIN actions a ON a.turn_id=tr.id JOIN outbox o ON o.action_id=a.id
         LEFT JOIN conversation_replies_cold c ON ($10>0 OR $12) AND c.action_id=a.id
         WHERE tr.thread_id=$2 AND a.source_id=$1 AND tr.input_watermark<$3 AND o.status='confirmed'
-        AND ($12 OR (NOT $4 AND $6='' AND tm.topic_id IS NULL) OR tm.topic_id=NULLIF($6,'')::uuid
+        AND ($4 OR $12 OR (NOT $4 AND $6='' AND tm.topic_id IS NULL) OR tm.topic_id=NULLIF($6,'')::uuid
 			OR (NOT $4 AND first.kind='qq_dm_open' AND NOT EXISTS(SELECT FROM events newer WHERE newer.thread_id=first.thread_id AND newer.kind='qq_message' AND newer.seq>first.seq AND newer.seq<(SELECT seq FROM events WHERE id=$5))))
         AND (o.memory_epoch IS NULL OR o.memory_epoch=memory_epoch(first.source_id,first.thread_id,first.actor_id))
         AND NOT EXISTS(SELECT 1 FROM events e JOIN memory_hidden_events mh ON mh.event_id=e.id
@@ -187,7 +177,7 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
         FROM tickets k JOIN events e ON e.id=k.origin_event_id JOIN actions a ON a.ticket_id=k.id JOIN outbox o ON o.action_id=a.id
         LEFT JOIN qq_topic_members tm ON tm.event_id=e.id LEFT JOIN conversation_replies_cold c ON $10>0 AND c.action_id=a.id
         WHERE k.thread_id=$2 AND k.source_id=$1 AND k.workflow='chat.lookup.v1' AND a.turn_id IS NULL AND e.seq<$3 AND o.status='confirmed'
-        AND ((NOT $4 AND $6='' AND tm.topic_id IS NULL) OR tm.topic_id=NULLIF($6,'')::uuid)
+        AND ($4 OR (NOT $4 AND $6='' AND tm.topic_id IS NULL) OR tm.topic_id=NULLIF($6,'')::uuid)
         AND (o.memory_epoch IS NULL OR o.memory_epoch=memory_epoch(e.source_id,e.thread_id,e.actor_id))
         AND NOT EXISTS(SELECT 1 FROM memory_hidden_events mh WHERE mh.event_id=e.id)
         UNION ALL

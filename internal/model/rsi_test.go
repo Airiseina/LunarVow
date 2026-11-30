@@ -31,8 +31,8 @@ func TestCriticDoesNotConsumeChatConcurrency(t *testing.T) {
 	chatStarted := make(chan struct{}, 2)
 	release := make(chan struct{})
 	defer close(release)
-	b := Uniform(Target{"fixture", "chat"})
-	b["critic"] = Target{"fixture", "critic"}
+	b := Uniform(Target{"fixture", "chat", ""})
+	b["critic"] = Target{"fixture", "critic", ""}
 	g := New(&independentCriticLedger{}, rsiAdapter(func(ctx context.Context, target Target, _ []Message, _ int) (Result, error) {
 		if target.Model == "critic" {
 			criticStarted <- struct{}{}
@@ -69,16 +69,16 @@ func TestCriticDoesNotConsumeChatConcurrency(t *testing.T) {
 }
 func TestOptionalCriticLegacyBindings(t *testing.T) {
 	for _, vision := range []bool{false, true} {
-		b := Uniform(Target{"fixture", "chat"})
+		b := Uniform(Target{"fixture", "chat", ""})
 		if len(b) != 4 {
 			t.Fatal("optional role in Uniform")
 		}
 		if vision {
-			b["vision"] = Target{"fixture", "image"}
+			b["vision"] = Target{"fixture", "image", ""}
 		}
 		l := &roleLedger{revision: Revision{ID: 8, Bindings: b}}
-		defaults := Uniform(Target{"fixture", "chat"})
-		defaults["critic"] = Target{"fixture", "judge"}
+		defaults := Uniform(Target{"fixture", "chat", ""})
+		defaults["critic"] = Target{"fixture", "judge", ""}
 		g := New(l, nil, defaults, map[string]bool{"fixture": true})
 		if !g.Validate(b) {
 			t.Fatal("legacy rejected")
@@ -99,8 +99,8 @@ func TestOptionalCriticLegacyBindings(t *testing.T) {
 
 func TestProactiveCriticKeepsDialogueRolesAndExcludesSystemBlocks(t *testing.T) {
 	l := &roleLedger{}
-	b := Uniform(Target{"fixture", "chat"})
-	b["critic"] = Target{"fixture", "critic"}
+	b := Uniform(Target{"fixture", "chat", ""})
+	b["critic"] = Target{"fixture", "critic", ""}
 	g := New(l, rsiAdapter(func(_ context.Context, _ Target, m []Message, _ int) (Result, error) {
 		var in rsi.Input
 		if err := json.Unmarshal([]byte(m[len(m)-1].Text), &in); err != nil {
@@ -121,14 +121,14 @@ func TestProactiveCriticKeepsDialogueRolesAndExcludesSystemBlocks(t *testing.T) 
 }
 func TestCriticAuditedAndInvalidJSONRecorded(t *testing.T) {
 	l := &roleLedger{}
-	b := Uniform(Target{"mock", "chat"})
-	b["critic"] = Target{"mock", "critic"}
+	b := Uniform(Target{"mock", "chat", ""})
+	b["critic"] = Target{"mock", "critic", ""}
 	g := New(l, nil, b, map[string]bool{"mock": true})
 	card, err := g.EvaluateReply(context.Background(), "event", rsi.Input{Signal: "negative"}, func(context.Context) bool { return true })
 	if err != nil || card.Verdict != "needs_improvement" || len(l.calls) != 1 || l.calls[0].Role != "critic" || l.calls[0].Purpose != "rsi" {
 		t.Fatal(card, l.calls, err)
 	}
-	b["critic"] = Target{"fixture", "critic"}
+	b["critic"] = Target{"fixture", "critic", ""}
 	g = New(l, rsiAdapter(func(context.Context, Target, []Message, int) (Result, error) {
 		return Result{Text: `{"naturalness":9}`}, nil
 	}), b, map[string]bool{"fixture": true})
@@ -149,7 +149,7 @@ func TestStyleAppliesAtChatStartWithoutCancellingInFlight(t *testing.T) {
 		}
 		version = 8
 		return Result{Text: "好呀"}, nil
-	}), Uniform(Target{"fixture", "chat"}), map[string]bool{"fixture": true})
+	}), Uniform(Target{"fixture", "chat", ""}), map[string]bool{"fixture": true})
 	g.Styles = styleSourceFunc(func(context.Context) (Style, error) { return Style{version, "简短自然"}, nil })
 	text, err := g.Chat(context.Background(), "", nil, func(context.Context) bool { return true })
 	if err != nil || text != "好呀" || l.calls[0].Personality != "lunarvow-v2+rsi:7" {

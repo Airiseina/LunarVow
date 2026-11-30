@@ -3,9 +3,11 @@ package store
 import (
 	"context"
 	"errors"
+	"log/slog"
 
 	"github.com/jackc/pgx/v5"
 	"lunarvow/internal/memory"
+	"lunarvow/internal/model"
 )
 
 type Extraction struct {
@@ -69,7 +71,7 @@ func (s *QQStore) claimExtraction(ctx context.Context, owner, event string) (*Ex
        AND tr.status='running' AND e.seq BETWEEN first.seq AND tr.input_watermark)))
    ORDER BY j.created_at,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
  ), claimed AS (
-   UPDATE jobs j SET status='running',lease_owner=$2,lease_until=now()+interval '16 seconds',
+   UPDATE jobs j SET status='running',lease_owner=$2,lease_until=now()+interval '25 seconds',
    fence=fence+1,attempt=attempt+1 FROM pick p WHERE j.id=p.id RETURNING j.id,j.owner_id,j.fence,j.memory_key
  ) SELECT j.id::text,e.id::text,e.thread_id::text,e.actor_id,t.kind,coalesce(c.text_body,q.text_body),j.fence,coalesce(j.memory_key,'')
   FROM claimed j JOIN events e ON e.id=j.owner_id JOIN threads t ON t.id=e.thread_id
@@ -106,11 +108,20 @@ func (s *QQStore) CompleteExtraction(ctx context.Context, x *Extraction, accept 
 			}
 		}
 	}
-	tag, err := tx.Exec(ctx, `UPDATE jobs SET status=$4,lease_owner=NULL,lease_until=NULL
+	err = tx.QueryRow(ctx, `UPDATE jobs SET status=CASE WHEN $4='failed' AND attempt<max_attempts THEN 'queued' ELSE $4 END,lease_owner=NULL,lease_until=NULL
 	,memory_key=coalesce(nullif($5,''),memory_key)
-    WHERE id=$1 AND lease_owner=$2 AND fence=$3 AND status='running' AND lease_until>clock_timestamp()`, x.Job, x.Worker, x.Fence, status, key)
-	if err != nil || tag.RowsAffected() == 0 {
+    WHERE id=$1 AND lease_owner=$2 AND fence=$3 AND status='running' AND lease_until>clock_timestamp() RETURNING status`, x.Job, x.Worker, x.Fence, status, key).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
 		return err
+	}
+	if modelErr != nil {
+		slog.WarnContext(ctx, "记忆提炼调用失败", "event", x.Event, "code", model.Code(modelErr), "status", status, "retry", status == "queued")
+	}
+	if modelErr == nil && (x.Decision.Action == "none" || x.Decision.Action == "noop") {
+		slog.InfoContext(ctx, "记忆语义决策完成（无需写入）", "event", x.Event)
 	}
 	if !accept {
 		return tx.Commit(ctx)

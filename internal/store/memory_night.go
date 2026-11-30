@@ -22,6 +22,16 @@ type memoryJob struct {
 // RunMemoryBatch processes a bounded slice. The scheduler also supplies a deadline at 05:00.
 // Scope generations track edits and late commits independently of event arrival order.
 func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time, ignoreWindow ...bool) (bool, error) {
+	if s.Memory.Resolve != nil {
+		services, err := s.Memory.Resolve(ctx)
+		if err != nil {
+			return false, err
+		}
+		copy := *s
+		copy.Memory = services
+		return copy.RunMemoryBatch(ctx, now, ignoreWindow...)
+	}
+
 	manual := len(ignoreWindow) > 0 && ignoreWindow[0]
 	if _, inside := memory.NightWindow(now); !inside && !manual {
 		return false, nil

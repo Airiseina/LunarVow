@@ -216,7 +216,7 @@ func (p Policy) Normalize(raw []byte) (m Message, reason string) {
 	}
 	if m.Kind == "group" && !m.Mentioned {
 		if p.TrialGroup != "" && m.Group != p.TrialGroup {
-			return Message{}, "unmentioned_group"
+			return Message{}, "not_trial_group"
 		}
 		m.Observed = true
 	}

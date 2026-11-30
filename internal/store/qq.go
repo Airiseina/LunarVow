@@ -92,8 +92,17 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 		return drop("negative_affinity")
 	}
 	if m.Observed {
-		if in == nil || (p.TrialGroup != "" && m.Group != p.TrialGroup) || m.Anonymous || !p.CanSend(m.Kind, m.Group) {
-			return drop("unmentioned_group")
+		if p.TrialGroup != "" && m.Group != p.TrialGroup {
+			return drop("not_trial_group")
+		}
+		if m.Anonymous {
+			return drop("anonymous_group")
+		}
+		if !p.CanSend(m.Kind, m.Group) {
+			return drop("disabled_group")
+		}
+		if in == nil {
+			return drop("chat_disabled")
 		}
 	}
 	var thread string
@@ -154,16 +163,27 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 				media = append(media, ref)
 			}
 		}
-		m.Segments = media
 		if !eligible && len(media) > 0 {
+			m.Segments = media
 			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM qq_media_scopes WHERE thread_id=$1 AND collect)`, thread).Scan(&eligible); err != nil {
 				return false, err
 			}
 			m.Text = ""
 		}
-		if !eligible || (strings.TrimSpace(m.Text) == "" && len(media) == 0) {
-			return drop("unmentioned_group")
+		if !eligible {
+			var muted bool
+			if err = tx.QueryRow(ctx, `SELECT coalesce(muted_until>now(),false) FROM qq_group_activity WHERE thread_id=$1`, thread).Scan(&muted); err != nil {
+				return false, err
+			}
+			if muted {
+				return drop("group_muted")
+			}
+			return drop("low_group_score")
 		}
+		if strings.TrimSpace(m.Text) == "" && len(media) == 0 {
+			return drop("empty_group_message")
+		}
+
 	}
 	var seq int64
 	if err = tx.QueryRow(ctx, `UPDATE threads SET next_seq=next_seq+1 WHERE id=$1 RETURNING next_seq-1`, thread).Scan(&seq); err != nil {
@@ -224,7 +244,18 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 		if m.Observed {
 			err = s.assignTopic(ctx, tx, m, event, thread)
 			if err == nil {
-				err = s.queueGroupMessage(ctx, tx, thread, event, seq)
+				var eligible bool
+				err = tx.QueryRow(ctx, `SELECT `+familiarGroup+` FROM qq_group_activity g WHERE thread_id=$1`, thread).Scan(&eligible)
+				if err == nil && eligible {
+					err = s.queueGroupMessage(ctx, tx, thread, event, seq)
+				}
+				if err == nil && eligible {
+					var quoted bool
+					err = tx.QueryRow(ctx, `SELECT coalesce((SELECT quoted_action_id IS NOT NULL FROM qq_topic_members WHERE event_id=$1),false)`, event).Scan(&quoted)
+					if err == nil && quoted {
+						err = s.activateGroup(ctx, tx, thread)
+					}
+				}
 			}
 		} else if in != nil {
 			if m.Kind == "group" && m.Mentioned {
@@ -234,6 +265,9 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 				}
 			}
 			err = s.dispatch(ctx, tx, m, event, thread, *in)
+			if err == nil && m.Kind == "group" && m.Mentioned {
+				err = s.activateGroup(ctx, tx, thread)
+			}
 		} else {
 			err = s.enqueue(ctx, tx, m, event, thread, "", qq.FixedReply, nil)
 		}

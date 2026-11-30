@@ -3,6 +3,7 @@ package memory
 import (
 	"encoding/json"
 	"errors"
+	"lunarvow/internal/jsonobject"
 	"strings"
 )
 
@@ -33,6 +34,11 @@ type Decision struct {
 
 func ParseDecision(raw string, in Input) (Decision, error) {
 	var d Decision
+	object, err := jsonobject.Extract(raw)
+	if err != nil {
+		return d, err
+	}
+	raw = object
 	if err := json.Unmarshal([]byte(raw), &d); err != nil {
 		return d, err
 	}

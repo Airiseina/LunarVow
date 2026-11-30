@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"lunarvow/internal/qq"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,6 +47,9 @@ func apiInput(c *gin.Context, value any) bool {
 func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 	actor := "admin:" + username
 	if a := o.Models; a != nil {
+		if a.Sources != nil {
+			registerProviders(admin, a.Sources)
+		}
 		var probeMu sync.Mutex
 		probes := []model.ProbeResult{}
 		admin.GET("/models", func(c *gin.Context) {
@@ -64,7 +69,22 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 			probeMu.Lock()
 			results := append([]model.ProbeResult{}, probes...)
 			probeMu.Unlock()
-			apiResult(c, gin.H{"active": active, "revisions": revs, "calls": calls, "roles": model.Roles, "providers": a.Providers, "probes": results}, err)
+			names := a.Providers
+			if a.Sources != nil {
+				available, e := a.Sources.Names(ctx)
+				if e != nil {
+					apiResult(c, nil, e)
+					return
+				}
+				names = []string{}
+				for name, on := range available {
+					if on {
+						names = append(names, name)
+					}
+				}
+				sort.Strings(names)
+			}
+			apiResult(c, gin.H{"active": active, "revisions": revs, "calls": calls, "roles": model.BindingRoles, "providers": names, "probes": results}, err)
 		})
 		admin.POST("/models", func(c *gin.Context) {
 			var in struct {
@@ -80,7 +100,7 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 			if in.Operation == "activate" {
 				if in.Revision != 0 {
 					r, err := a.Store.Revision(ctx, in.Revision)
-					if err != nil || !a.Gateway.Validate(r.Bindings) {
+					if err != nil || !a.Gateway.ValidateContext(ctx, r.Bindings) {
 						c.JSON(400, gin.H{"error": "版本不可用"})
 						return
 					}
@@ -88,7 +108,7 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 				apiResult(c, gin.H{"revision": in.Revision}, a.Store.Activate(ctx, in.Revision, actor))
 				return
 			}
-			if !a.Gateway.Validate(in.Bindings) {
+			if !a.Gateway.ValidateContext(ctx, in.Bindings) {
 				c.JSON(400, gin.H{"error": "请填写有效供应商与模型名"})
 				return
 			}
@@ -103,12 +123,12 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 			if !apiInput(c, &in) {
 				return
 			}
-			if !a.Gateway.Validate(in.Bindings) {
+			ctx, stop := context.WithTimeout(c.Request.Context(), 19*time.Second)
+			defer stop()
+			if !a.Gateway.ValidateContext(ctx, in.Bindings) {
 				c.JSON(400, gin.H{"error": "模型绑定无效"})
 				return
 			}
-			ctx, stop := context.WithTimeout(c.Request.Context(), 19*time.Second)
-			defer stop()
 			groups := map[model.Target][]string{}
 			for _, role := range model.Roles {
 				t := in.Bindings[role]
@@ -227,18 +247,53 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 	}
 	if a := o.Relations; a != nil {
 		admin.GET("/users", func(c *gin.Context) { v, err := a.Friends(c.Request.Context(), c.Query("id")); apiResult(c, v, err) })
-		admin.GET("/groups", func(c *gin.Context) { v, err := a.Groups(c.Request.Context(), c.Query("id")); apiResult(c, v, err) })
-		admin.POST("/relations", func(c *gin.Context) {
+		admin.GET("/groups", func(c *gin.Context) {
+			groups, err := a.Groups(c.Request.Context(), c.Query("id"))
+			if err != nil {
+				apiResult(c, nil, err)
+				return
+			}
+			cfg, err := a.Rhythm(c.Request.Context())
+			apiResult(c, gin.H{"groups": groups, "rhythm": cfg}, err)
+		})
+		admin.GET("/groups/rhythm", func(c *gin.Context) { v, err := a.Rhythm(c.Request.Context()); apiResult(c, v, err) })
+		admin.POST("/groups/rhythm", func(c *gin.Context) {
+			var cfg qq.GroupRhythm
+			if !apiInput(c, &cfg) {
+				return
+			}
+			apiResult(c, gin.H{"saved": true}, a.SaveRhythm(c.Request.Context(), cfg))
+		})
+		admin.POST("/groups", func(c *gin.Context) {
 			var in struct {
-				Kind  string `json:"kind"`
 				ID    string `json:"id"`
-				Score int    `json:"score"`
+				Muted bool   `json:"muted"`
 			}
 			if !apiInput(c, &in) {
 				return
 			}
-			apiResult(c, gin.H{"saved": true}, a.SetScore(c.Request.Context(), in.Kind, in.ID, in.Score, username))
+			apiResult(c, gin.H{"saved": true}, a.SetControls(c.Request.Context(), in.ID, nil, nil, &in.Muted, actor))
 		})
+		admin.POST("/relations", func(c *gin.Context) {
+			var in struct {
+				Kind      string `json:"kind"`
+				ID        string `json:"id"`
+				Score     *int   `json:"score"`
+				Media     *bool  `json:"media_optout"`
+				Proactive *bool  `json:"proactive_optout"`
+			}
+			if !apiInput(c, &in) {
+				return
+			}
+			var err error
+			if in.Score != nil {
+				err = a.SetScore(c.Request.Context(), in.Kind, in.ID, *in.Score, username)
+			} else {
+				err = a.SetControls(c.Request.Context(), in.ID, in.Media, in.Proactive, nil, actor)
+			}
+			apiResult(c, gin.H{"saved": true}, err)
+		})
+
 	}
 	if a := o.Tasks; a != nil {
 		admin.GET("/tasks", func(c *gin.Context) { v, err := a.List(c.Request.Context(), 0); apiResult(c, v, err) })

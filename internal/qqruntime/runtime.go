@@ -217,7 +217,7 @@ func (r Runtime) extractLoop(ctx context.Context, ledger *store.QQStore) {
 			continue
 		}
 		active := func(ctx context.Context) bool { return ledger.ExtractionActive(ctx, x) }
-		call, stop := context.WithTimeout(ctx, 10*time.Second)
+		call, stop := context.WithTimeout(ctx, 20*time.Second)
 		x.Decision, err = r.Chat.AnalyzeMemory(call, x.Event, x.Input, active)
 		stop()
 		if err != nil {

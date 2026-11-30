@@ -36,7 +36,7 @@ func RunAdminTriggers(ctx context.Context, s *store.QQStore, p qq.Policy, friend
 				progress, err = s.RSI.RunBatch(work, s.SourceID, now, true)
 			}
 		case "group":
-			err = s.ScheduleParticipation(work, p)
+			err = s.ScheduleParticipation(work, p, true)
 			progress = err == nil
 		case "dm":
 			var ids []string

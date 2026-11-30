@@ -33,6 +33,16 @@ func nonNilIDs(ids []int64) []int64 {
 // DiagnoseRecall shares authorization and ranking with chat, but never creates
 // events, dependencies, hit counters, summaries or persistent embeddings.
 func (s *QQStore) DiagnoseRecall(ctx context.Context, a AccessScope, query string) (RecallDiagnostic, error) {
+	if s.Memory.Resolve != nil {
+		services, err := s.Memory.Resolve(ctx)
+		if err != nil {
+			return RecallDiagnostic{}, err
+		}
+		copy := *s
+		copy.Memory = services
+		return copy.DiagnoseRecall(ctx, a, query)
+	}
+
 	start := time.Now()
 	d := RecallDiagnostic{Stages: []RecallStage{}, Reason: "好感度未达 60 分或会话不可用"}
 	a.Source = s.SourceID

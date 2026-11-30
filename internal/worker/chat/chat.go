@@ -48,7 +48,7 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 		db, cancel = context.WithTimeout(run, 5*time.Second)
 		input, err = ledger.PrepareContext(db, t)
 		if len(input) > 0 && t.Proactive && t.Message.Kind == "group" {
-			input = append([]model.Message{{Role: "system", Text: "这是一次可选的群聊插话。结合当前发言者和话题判断是否值得接话。如果已经有人回答、涉及隐私或没有合适回应，只输出「保持沉默」。"}}, input...)
+			input = append([]model.Message{{Role: "system", Text: "你正在像真人群友一样旁听最近十分钟的聊天。参与分只作参考，由你自主决定是否接话。只挑真正感兴趣或能自然接茬的一点简短回应；话题已聊完、属于他人对话或插嘴生硬时，只输出「保持沉默」。"}}, input...)
 		}
 	}
 	cancel()
@@ -106,6 +106,9 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 			}
 		}
 	}
+	if t.Proactive && strings.Contains(text, "保持沉默") {
+		w.Log.InfoContext(ctx, "机器人自主决定本轮保持沉默", "thread", t.Thread, "score", t.ParticipationScore)
+	}
 	if t.Proactive && (code != "" || text == qq.FixedReply || strings.Contains(text, "保持沉默")) {
 		text = ""
 	}
@@ -129,7 +132,7 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 
 func (w Worker) analyzeMemory(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 	for ctx.Err() == nil {
-		call, stop := context.WithTimeout(ctx, 12*time.Second)
+		call, stop := context.WithTimeout(ctx, 20*time.Second)
 		x, err := ledger.ClaimTurnExtraction(call, "chat-memory:"+t.ID, t)
 		if err != nil {
 			stop()
@@ -152,10 +155,14 @@ func (w Worker) analyzeMemory(ctx context.Context, ledger *store.QQStore, t *sto
 		}
 		x.Decision, err = w.Gateway.AnalyzeMemory(call, x.Event, x.Input, func(c context.Context) bool { return ledger.ExtractionActive(c, x) })
 		stop()
+		modelErr := err
+		if modelErr != nil {
+			w.Log.WarnContext(ctx, "记忆提炼调用失败", "event", x.Event, "code", model.Code(modelErr))
+		}
 		db, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		err = ledger.CompleteExtraction(db, x, err == nil, err)
+		err = ledger.CompleteExtraction(db, x, modelErr == nil, modelErr)
 		cancel()
-		if err != nil {
+		if err != nil || modelErr != nil {
 			return
 		}
 	}

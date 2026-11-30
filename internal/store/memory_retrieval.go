@@ -13,6 +13,7 @@ import (
 )
 
 type MemoryServices struct {
+	Resolve               func(context.Context) (MemoryServices, error)
 	Encoder               retriever.Encoder
 	Reranker              retriever.Reranker
 	Transform             func(context.Context, string, string, func(context.Context) bool) (string, error)

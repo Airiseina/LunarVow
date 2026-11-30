@@ -49,9 +49,9 @@ func TestNamedVisionAndNaturalExtraction(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"index": 0, "message": map[string]string{"role": "assistant", "content": reply}, "finish_reason": "stop"}}})
 	}))
 	defer server.Close()
-	legacy := Uniform(Target{"notes", "extract"})
-	defaults := Uniform(Target{"notes", "extract"})
-	defaults["vision"] = Target{"pictures", "image"}
+	legacy := Uniform(Target{"notes", "extract", ""})
+	defaults := Uniform(Target{"notes", "extract", ""})
+	defaults["vision"] = Target{"pictures", "image", ""}
 	l := &roleLedger{revision: Revision{ID: 8, Bindings: legacy}}
 	g := New(l, TRPC{Client: server.Client(), Providers: map[string]Provider{"notes": {server.URL, "notes-key"}, "pictures": {server.URL, "vision-key"}}}, defaults, map[string]bool{"notes": true, "pictures": true})
 	ctx := context.Background()
@@ -90,7 +90,7 @@ func TestGroupSpeakerNamesReachProvider(t *testing.T) {
 	}))
 	defer server.Close()
 	a := TRPC{Client: server.Client(), Providers: map[string]Provider{"test": {server.URL, "local"}}}
-	_, err := a.Generate(context.Background(), Target{"test", "chat"}, []Message{{Role: "system", Text: "群聊"}, {Role: "user", Text: "刚开始玩", Speaker: "青禾"}, {Role: "user", Text: "我也喜欢这个游戏", Speaker: "阿川"}}, 32)
+	_, err := a.Generate(context.Background(), Target{"test", "chat", ""}, []Message{{Role: "system", Text: "群聊"}, {Role: "user", Text: "刚开始玩", Speaker: "青禾"}, {Role: "user", Text: "我也喜欢这个游戏", Speaker: "阿川"}}, 32)
 	if err != nil {
 		t.Fatal(err)
 	}

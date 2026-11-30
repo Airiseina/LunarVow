@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"lunarvow/internal/memory"
@@ -15,6 +16,16 @@ func (s *QQStore) MemoryCurrent(ctx context.Context, thread, subject string, epo
 
 // PrepareContext keeps local-only memory and files out of the model request.
 func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message, error) {
+	if s.Memory.Resolve != nil {
+		services, err := s.Memory.Resolve(ctx)
+		if err != nil {
+			return nil, err
+		}
+		copy := *s
+		copy.Memory = services
+		return copy.PrepareContext(ctx, t)
+	}
+
 	scope := s.scope(t.Thread, t.Message)
 	epoch, err := currentMemory(ctx, s.Pool, scope, false)
 	if err != nil {
@@ -50,7 +61,7 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 	var intro []string
 	if t.Proactive && t.Message.Kind == "group" {
 		query = hot.triggerText
-		intro = append(intro, "本次考虑接话的群成员是 "+hot.triggerSpeaker+"。结合这位成员的发言和后续对话判断是否还适合回应。")
+		intro = append(intro, fmt.Sprintf("本次候选群友：%s。参与分 %d（%s）。结合最近群聊多人发言，自主选择感兴趣的一点自然接茬；不必回应所有人，不适合插话时保持沉默。", hot.triggerSpeaker, t.ParticipationScore, t.ParticipationDetail))
 	}
 	if eligible {
 		if err = s.readMemoryLines(ctx, &intro, personaNavigation, scopeArgs(scope, ""), "画像与话题目录："); err != nil {
