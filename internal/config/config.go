@@ -24,12 +24,21 @@ type Config struct {
 	Database Database      `json:"database"`
 	QQ       QQ            `json:"qq"`
 	Model    Model         `json:"model"`
+	Storage  Storage       `json:"storage"`
 	Memory   Memory        `json:"memory"`
 	RSI      RSI           `json:"rsi"`
 	Log      Log           `json:"log"`
 	Redline  redline.Terms `json:"redline"`
 	dir      string
 }
+type Storage struct {
+	SeaweedFS struct {
+		FilerURL  string `json:"filer_url"`
+		Prefix    string `json:"prefix"`
+		NapCatURL string `json:"napcat_url"`
+	} `json:"seaweedfs"`
+}
+
 type Log struct {
 	Level  string `json:"level"`
 	Format string `json:"format"`
@@ -128,7 +137,10 @@ func Load(path string) (Config, error) {
 		c.dir = filepath.Dir(path)
 	}
 	for name, target := range map[string]*string{
-		"LOG_LEVEL": &c.Log.Level, "LOG_FORMAT": &c.Log.Format,
+		"STORAGE_SEAWEEDFS_FILER_URL":  &c.Storage.SeaweedFS.FilerURL,
+		"STORAGE_SEAWEEDFS_PREFIX":     &c.Storage.SeaweedFS.Prefix,
+		"STORAGE_SEAWEEDFS_NAPCAT_URL": &c.Storage.SeaweedFS.NapCatURL,
+		"LOG_LEVEL":                    &c.Log.Level, "LOG_FORMAT": &c.Log.Format,
 		"HTTP_LISTEN":          &c.HTTP.Listen,
 		"MEMORY_EMBEDDING_URL": &c.Memory.Embedding.URL, "MEMORY_EMBEDDING_MODEL": &c.Memory.Embedding.Model,
 		"MEMORY_RERANKER_URL": &c.Memory.Reranker.URL, "MEMORY_RERANKER_MODEL": &c.Memory.Reranker.Model,
@@ -196,6 +208,11 @@ func Load(path string) (Config, error) {
 	}
 	if (c.RSI.CriticProvider != "" && c.RSI.CriticProvider != "disabled" && c.RSI.CriticModel == "") || len(c.RSI.CriticModel) > 128 {
 		return c, invalid("rsi.critic_model is required for a configured critic provider (maximum 128 bytes)")
+	}
+	for name, value := range map[string]string{"filer_url": c.Storage.SeaweedFS.FilerURL, "napcat_url": c.Storage.SeaweedFS.NapCatURL} {
+		if value != "" && !endpoint(value) {
+			return c, invalid("storage.seaweedfs." + name + " requires an HTTP(S) URL")
+		}
 	}
 	c.Log.Level = strings.ToLower(strings.TrimSpace(c.Log.Level))
 	c.Log.Format = strings.ToLower(strings.TrimSpace(c.Log.Format))

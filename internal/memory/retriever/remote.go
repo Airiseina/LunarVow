@@ -8,9 +8,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"math"
+	"net"
 	"net/http"
+	"time"
 )
 
 type Encoder interface {
@@ -28,9 +32,48 @@ type Remote struct {
 	Endpoint
 	Client *http.Client
 	Key    string
+	Audit  func(context.Context, string, time.Time, error)
 }
 
-var ErrProvider = errors.New("memory provider unavailable or returned invalid data")
+var ErrProvider = errors.New("模型返回的向量或重排数据格式无效")
+
+type ProviderError struct {
+	Status int
+	Reason string
+}
+
+func (e ProviderError) Error() string {
+	if e.Status != 0 {
+		return fmt.Sprintf("HTTP %d：%s", e.Status, e.Reason)
+	}
+	return e.Reason
+}
+func (e ProviderError) Unwrap() error { return ErrProvider }
+
+// Only controlled reasons are logged: URLs, response bodies and input text may contain secrets.
+func (r Remote) observe(ctx context.Context, role string, count int, dim *int, started time.Time, err *error) {
+	name := "向量模型"
+	if role == "reranker" {
+		name = "重排模型"
+	}
+	args := []any{"model", r.Model, "items", count, "duration_ms", time.Since(started).Milliseconds()}
+	if *err != nil {
+		status := 0
+		var failure ProviderError
+		if errors.As(*err, &failure) {
+			status = failure.Status
+		}
+		slog.WarnContext(ctx, name+"调用失败", append(args, "status", status, "reason", (*err).Error())...)
+	} else {
+		if dim != nil {
+			args = append(args, "dim", *dim)
+		}
+		slog.InfoContext(ctx, name+"调用完成", args...)
+	}
+	if r.Audit != nil {
+		r.Audit(ctx, role, started, *err)
+	}
+}
 
 func (r Remote) Space() string {
 	sum := sha256.Sum256([]byte(r.URL + "\n" + r.Model))
@@ -43,7 +86,7 @@ func (r Remote) post(ctx context.Context, body, out any) error {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.URL, bytes.NewReader(b))
 	if err != nil {
-		return ErrProvider
+		return ProviderError{Reason: "模型接口地址无效"}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if r.Key != "" {
@@ -51,20 +94,36 @@ func (r Remote) post(ctx context.Context, body, out any) error {
 	}
 	resp, err := r.Client.Do(req)
 	if err != nil {
-		return ErrProvider
+		var timeout net.Error
+		if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout() {
+			return ProviderError{Reason: "请求超时"}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return ProviderError{Reason: "无法连接服务，请检查地址和网络"}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ErrProvider
+		return ProviderError{Status: resp.StatusCode, Reason: "服务返回错误状态"}
 	}
 	const limit = 4 << 20
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil || len(data) > limit || json.Unmarshal(data, out) != nil {
-		return ErrProvider
+	if err != nil {
+		if ctx.Err() != nil {
+			return ProviderError{Reason: "读取响应超时或已取消"}
+		}
+		return ProviderError{Status: resp.StatusCode, Reason: "读取模型响应失败"}
+	}
+	if len(data) > limit || json.Unmarshal(data, out) != nil {
+		return ProviderError{Status: resp.StatusCode, Reason: "模型响应不是有效 JSON 或超出大小限制"}
 	}
 	return nil
 }
-func (r Remote) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+func (r Remote) Embed(ctx context.Context, texts []string) (out [][]float32, err error) {
+	started, dim := time.Now(), 0
+	slog.InfoContext(ctx, "向量模型调用开始", "model", r.Model, "items", len(texts))
+	defer r.observe(ctx, "embedding", len(texts), &dim, started, &err)
 	if len(texts) == 0 || len(texts) > 32 {
 		return nil, ErrProvider
 	}
@@ -74,12 +133,15 @@ func (r Remote) Embed(ctx context.Context, texts []string) ([][]float32, error) 
 			Embedding []float32
 		}
 	}
-	err := r.post(ctx, map[string]any{"model": r.Model, "input": texts}, &reply)
-	if err != nil || len(reply.Data) != len(texts) {
+	err = r.post(ctx, map[string]any{"model": r.Model, "input": texts}, &reply)
+	if err != nil {
+		return nil, err
+	}
+	if len(reply.Data) != len(texts) {
 		return nil, ErrProvider
 	}
-	out := make([][]float32, len(texts))
-	dim := len(reply.Data[0].Embedding)
+	out = make([][]float32, len(texts))
+	dim = len(reply.Data[0].Embedding)
 	for _, item := range reply.Data {
 		if item.Index == nil || *item.Index < 0 || *item.Index >= len(out) || out[*item.Index] != nil || len(item.Embedding) != dim || !ValidVector(item.Embedding) {
 			return nil, ErrProvider
@@ -99,17 +161,23 @@ func ValidVector(v []float32) bool {
 	}
 	return n > 0 && !math.IsNaN(n) && !math.IsInf(n, 0)
 }
-func (r Remote) Rank(ctx context.Context, query string, docs []string, k int) ([]int, error) {
+func (r Remote) Rank(ctx context.Context, query string, docs []string, k int) (out []int, err error) {
+	started := time.Now()
+	slog.InfoContext(ctx, "重排模型调用开始", "model", r.Model, "items", len(docs))
+	defer r.observe(ctx, "reranker", len(docs), nil, started, &err)
 	if k < 1 || k > len(docs) || len(docs) > 32 {
 		return nil, ErrProvider
 	}
 	var reply struct{ Results []struct{ Index *int } }
-	err := r.post(ctx, map[string]any{"model": r.Model, "query": query, "documents": docs, "top_n": k}, &reply)
-	if err != nil || len(reply.Results) != k {
+	err = r.post(ctx, map[string]any{"model": r.Model, "query": query, "documents": docs, "top_n": k}, &reply)
+	if err != nil {
+		return nil, err
+	}
+	if len(reply.Results) != k {
 		return nil, ErrProvider
 	}
 	seen := make(map[int]bool, k)
-	out := make([]int, 0, k)
+	out = make([]int, 0, k)
 	for _, v := range reply.Results {
 		if v.Index == nil || *v.Index < 0 || *v.Index >= len(docs) || seen[*v.Index] {
 			return nil, ErrProvider

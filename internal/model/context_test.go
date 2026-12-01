@@ -31,7 +31,7 @@ func TestNamedVisionAndNaturalExtraction(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Error(err)
 		}
-		reply := "庆祝"
+		reply := `{"is_meme":true,"tags":["庆祝"],"description":"开心庆祝"}`
 		switch req.Model {
 		case "extract":
 			if r.Header.Get("Authorization") != "Bearer notes-key" || !strings.Contains(string(req.Messages[len(req.Messages)-1].Content), statement) {
@@ -64,7 +64,7 @@ func TestNamedVisionAndNaturalExtraction(t *testing.T) {
 		t.Fatal("remote classifier", n, keep, err)
 	}
 	label, err := g.StickerTag(ctx, "data:image/png;base64,c3ludGhldGlj", allowed)
-	if err != nil || label != "庆祝" || len(l.calls) != 2 || l.calls[0].Purpose != "memory" || l.calls[1].Target.Provider != "pictures" {
+	if err != nil || !strings.Contains(label, `"is_meme":true`) || len(l.calls) != 2 || l.calls[0].Purpose != "memory" || l.calls[1].Target.Provider != "pictures" {
 		t.Fatal("independent vision binding", label, l.calls, err)
 	}
 	if _, modified := legacy["vision"]; modified {

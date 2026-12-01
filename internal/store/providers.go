@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"sort"
@@ -171,37 +172,16 @@ func (p Providers) MemoryResolver(base MemoryServices, client *http.Client) func
 				}
 				continue
 			}
-			provider, err := p.Resolve(ctx, target.Provider)
+			remote, err := p.RetrievalRemote(ctx, role, target, revision.ID, client)
 			if err != nil {
-				return result, err
-			}
-			endpoint, err := url.Parse(provider.BaseURL)
-			if err != nil {
-				return result, err
-			}
-			path := target.Path
-			if path == "" {
+				slog.WarnContext(ctx, "检索模型配置不可用，使用关键词回退", "role", role, "reason", model.Code(err))
 				if role == "embedding" {
-					path = "embeddings"
+					result.Encoder = nil
 				} else {
-					path = "rerank"
+					result.Reranker = nil
 				}
+				continue
 			}
-			relative, err := url.Parse(path)
-			if err != nil {
-				return result, err
-			}
-			if strings.HasPrefix(relative.Path, "/") {
-				endpoint.Path = relative.Path
-			} else {
-				endpoint.Path = strings.TrimRight(endpoint.Path, "/") + "/" + relative.Path
-			}
-			query := endpoint.Query()
-			for key, values := range relative.Query() {
-				query[key] = values
-			}
-			endpoint.RawQuery = query.Encode()
-			remote := retriever.Remote{Endpoint: retriever.Endpoint{URL: endpoint.String(), Model: target.Model}, Client: client, Key: provider.Key}
 			if role == "embedding" {
 				result.Encoder = remote
 			} else {
@@ -211,4 +191,40 @@ func (p Providers) MemoryResolver(base MemoryServices, client *http.Client) func
 		result.Resolve = nil
 		return result, nil
 	}
+}
+
+// RetrievalRemote is shared by live retrieval and panel probes, including query parameters.
+func (p Providers) RetrievalRemote(ctx context.Context, role string, target model.Target, revision int64, client *http.Client) (retriever.Remote, error) {
+	provider, err := p.Resolve(ctx, target.Provider)
+	if err != nil {
+		return retriever.Remote{}, err
+	}
+	endpoint, err := url.Parse(provider.BaseURL)
+	if err != nil {
+		return retriever.Remote{}, model.Failure{Code: "invalid_endpoint"}
+	}
+	path := target.Path
+	if path == "" {
+		if role == "embedding" {
+			path = "embeddings"
+		} else {
+			path = "rerank"
+		}
+	}
+	relative, err := url.Parse(path)
+	if err != nil || relative.IsAbs() || relative.Host != "" {
+		return retriever.Remote{}, model.Failure{Code: "invalid_endpoint"}
+	}
+	if strings.HasPrefix(relative.Path, "/") {
+		endpoint.Path = relative.Path
+	} else {
+		endpoint.Path = strings.TrimRight(endpoint.Path, "/") + "/" + relative.Path
+	}
+	query := endpoint.Query()
+	for key, values := range relative.Query() {
+		query[key] = values
+	}
+	endpoint.RawQuery = query.Encode()
+	remote := retriever.Remote{Endpoint: retriever.Endpoint{URL: endpoint.String(), Model: target.Model}, Client: client, Key: provider.Key}
+	return (Models{Pool: p.Pool}).ObserveRetrieval(remote, target, revision), nil
 }

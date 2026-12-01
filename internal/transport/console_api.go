@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"lunarvow/internal/memory"
 	"lunarvow/internal/qq"
 	"net/http"
 	"sort"
@@ -125,23 +126,40 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 			}
 			ctx, stop := context.WithTimeout(c.Request.Context(), 19*time.Second)
 			defer stop()
+			if in.Bindings == nil {
+				active, err := a.Gateway.Active(ctx)
+				if err != nil {
+					apiResult(c, nil, err)
+					return
+				}
+				in.Bindings = active.Bindings
+			}
 			if !a.Gateway.ValidateContext(ctx, in.Bindings) {
 				c.JSON(400, gin.H{"error": "模型绑定无效"})
 				return
 			}
-			groups := map[model.Target][]string{}
-			for _, role := range model.Roles {
+			type probeKey struct {
+				Target   model.Target
+				Protocol string
+			}
+			groups := map[probeKey][]string{}
+			for _, role := range model.BindingRoles {
 				t := in.Bindings[role]
-				if in.Role != "" && in.Role != role || t.Model == "" || t.Provider == "disabled" {
+				if in.Role != "" && in.Role != role || t.Provider == "disabled" || (t.Model == "" && role != "embedding" && role != "reranker") {
 					continue
 				}
-				groups[t] = append(groups[t], role)
+				protocol := "chat"
+				if role == "embedding" || role == "reranker" {
+					protocol = role
+				}
+				key := probeKey{t, protocol}
+				groups[key] = append(groups[key], role)
 			}
 			results := make(chan []model.ProbeResult, len(groups))
 			var wg sync.WaitGroup
 			for target, roles := range groups {
 				wg.Go(func() {
-					result, _ := a.Gateway.ProbeDetailed(ctx, model.Revision{}, target, roles[0])
+					result, _ := a.Gateway.ProbeDetailed(ctx, model.Revision{}, target.Target, roles[0])
 					list := make([]model.ProbeResult, 0, len(roles))
 					for _, role := range roles {
 						r := result
@@ -166,7 +184,7 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 				byRole[result.Role] = result
 			}
 			probes = nil
-			for _, role := range model.Roles {
+			for _, role := range model.BindingRoles {
 				if result, ok := byRole[role]; ok {
 					probes = append(probes, result)
 				}
@@ -215,7 +233,8 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 		admin.GET("/triggers", func(c *gin.Context) { v, err := a.Triggers(c.Request.Context()); apiResult(c, v, err) })
 		admin.POST("/triggers", func(c *gin.Context) {
 			var in struct {
-				Kind string `json:"kind"`
+				Kind   string `json:"kind"`
+				Target string `json:"target"`
 			}
 			if !apiInput(c, &in) {
 				return
@@ -225,7 +244,7 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 				apiResult(c, nil, err)
 				return
 			}
-			id, err := s.QueueAdminTrigger(c.Request.Context(), in.Kind, actor)
+			id, err := s.QueueAdminTrigger(c.Request.Context(), in.Kind, actor, in.Target)
 			if err != nil {
 				c.JSON(400, gin.H{"error": "请选择 memory、group、dm 或 rsi"})
 				return
@@ -246,6 +265,27 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 		})
 	}
 	if a := o.Relations; a != nil {
+		admin.GET("/dm/config", func(c *gin.Context) { v, err := a.DMConfig(c.Request.Context()); apiResult(c, v, err) })
+		admin.POST("/dm/config", func(c *gin.Context) {
+			var in store.DMConfig
+			if !apiInput(c, &in) {
+				return
+			}
+			apiResult(c, gin.H{"saved": true}, a.SaveDMConfig(c.Request.Context(), in))
+		})
+		admin.POST("/dm/reset", func(c *gin.Context) {
+			var in struct {
+				ID string `json:"id"`
+			}
+			if !apiInput(c, &in) {
+				return
+			}
+			if !qq.ID(in.ID).Positive() {
+				c.JSON(400, gin.H{"error": "请填写有效 QQ"})
+				return
+			}
+			apiResult(c, gin.H{"saved": true}, a.ResetProactive(c.Request.Context(), in.ID))
+		})
 		admin.GET("/users", func(c *gin.Context) { v, err := a.Friends(c.Request.Context(), c.Query("id")); apiResult(c, v, err) })
 		admin.GET("/groups", func(c *gin.Context) {
 			groups, err := a.Groups(c.Request.Context(), c.Query("id"))
@@ -361,10 +401,19 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 }
 
 func registerLibraryAPI(admin *gin.RouterGroup, a *store.Library) {
+	admin.GET("/library/:id/chunks", func(c *gin.Context) {
+		id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+		if err != nil || id < 1 {
+			c.Status(400)
+			return
+		}
+		rows, err := a.Chunks(c.Request.Context(), id)
+		apiResult(c, rows, err)
+	})
 	admin.POST("/library/upload", func(c *gin.Context) {
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 20<<10)
-		if c.Request.ParseMultipartForm(20<<10) != nil {
-			c.JSON(400, gin.H{"error": "请上传不超过 16 KiB 的 TXT / Markdown"})
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, memory.MaxArtifactBytes+(64<<10))
+		if c.Request.ParseMultipartForm(memory.MaxArtifactBytes) != nil {
+			c.JSON(400, gin.H{"error": "请上传不超过 256 KiB 的 TXT / Markdown"})
 			return
 		}
 		defer c.Request.MultipartForm.RemoveAll()
@@ -374,24 +423,26 @@ func registerLibraryAPI(admin *gin.RouterGroup, a *store.Library) {
 			return
 		}
 		defer file.Close()
-		raw, err := io.ReadAll(io.LimitReader(file, (16<<10)+1))
-		if err != nil || len(raw) > 16<<10 {
-			c.Status(400)
+		raw, err := io.ReadAll(io.LimitReader(file, memory.MaxArtifactBytes+1))
+		if err != nil || len(raw) > memory.MaxArtifactBytes {
+			c.JSON(400, gin.H{"error": "文件超过 256 KiB 或读取失败"})
 			return
 		}
-		external := c.PostForm("external_allowed") != "false"
-		friend := strings.TrimSpace(c.PostForm("friend"))
-		var id int64
-		if friend != "" {
-			id, err = a.ImportTemporary(c.Request.Context(), friend, h.Filename, strings.TrimPrefix(string(raw), "\ufeff"), external)
-		} else {
-			id, err = a.Import(c.Request.Context(), h.Filename, strings.TrimPrefix(string(raw), "\ufeff"), external)
+		if c.PostForm("friend") != "" {
+			c.JSON(400, gin.H{"error": "此入口仅管理全局知识库，请在 QQ 对话中发送个人资料"})
+			return
 		}
+		id, err := a.Import(c.Request.Context(), h.Filename, strings.TrimPrefix(string(raw), "\ufeff"), c.PostForm("external_allowed") != "false", c.PostForm("enhance_summary") == "true")
 		apiResult(c, gin.H{"id": id}, err)
 	})
 	admin.GET("/stickers", func(c *gin.Context) {
 		v, err := a.Stickers(c.Request.Context())
-		apiResult(c, gin.H{"rows": v, "tags": store.StickerTags}, err)
+		if err != nil {
+			apiResult(c, nil, err)
+			return
+		}
+		config, err := a.StickerConfig(c.Request.Context())
+		apiResult(c, gin.H{"rows": v, "config": config}, err)
 	})
 	admin.GET("/stickers/:id/image", func(c *gin.Context) {
 		id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
@@ -401,6 +452,13 @@ func registerLibraryAPI(admin *gin.RouterGroup, a *store.Library) {
 			return
 		}
 		c.Data(200, http.DetectContentType(v), v)
+	})
+	admin.POST("/stickers/config", func(c *gin.Context) {
+		var in store.StickerConfig
+		if !apiInput(c, &in) {
+			return
+		}
+		apiResult(c, gin.H{"saved": true}, a.SetStickerConfig(c.Request.Context(), in))
 	})
 	admin.POST("/stickers/scope", func(c *gin.Context) {
 		var in struct {
@@ -414,14 +472,15 @@ func registerLibraryAPI(admin *gin.RouterGroup, a *store.Library) {
 	})
 	admin.POST("/stickers/update", func(c *gin.Context) {
 		var in struct {
-			ID     int64
-			Tag    string
-			Revoke bool
+			ID          int64
+			Tag         string
+			Description string
+			Revoke      bool
 		}
 		if !apiInput(c, &in) {
 			return
 		}
-		apiResult(c, gin.H{"saved": true}, a.UpdateSticker(c.Request.Context(), in.ID, in.Tag, in.Revoke))
+		apiResult(c, gin.H{"saved": true}, a.UpdateSticker(c.Request.Context(), in.ID, in.Tag, in.Revoke, in.Description))
 	})
 	admin.POST("/stickers/upload", func(c *gin.Context) {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, store.MaxStickerBytes+(64<<10))
@@ -441,7 +500,7 @@ func registerLibraryAPI(admin *gin.RouterGroup, a *store.Library) {
 			c.Status(400)
 			return
 		}
-		apiResult(c, gin.H{"saved": true}, a.ImportSticker(c.Request.Context(), c.PostForm("kind"), c.PostForm("target"), c.PostForm("tag"), raw, true))
+		apiResult(c, gin.H{"saved": true}, a.ImportSticker(c.Request.Context(), c.PostForm("kind"), c.PostForm("target"), c.PostForm("tag"), raw, true, c.PostForm("description")))
 	})
 }
 func registerTraceAPI(admin *gin.RouterGroup, ring *trace.Ring) {

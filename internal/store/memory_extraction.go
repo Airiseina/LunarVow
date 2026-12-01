@@ -136,6 +136,9 @@ func (s *QQStore) CompleteExtraction(ctx context.Context, x *Extraction, accept 
 		return err
 	}
 	if eligible {
+		if err = s.saveFollowup(ctx, tx, x); err != nil {
+			return err
+		}
 		if x.Decision.Action != "" {
 			err = applyMemoryDecision(ctx, tx, x.Scope, x.Event, x.Decision, x.Input)
 		} else if x.Note.Key != "" {

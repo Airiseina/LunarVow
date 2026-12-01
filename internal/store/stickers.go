@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"lunarvow/internal/qq"
@@ -27,17 +28,17 @@ const MaxStickerBytes = sticker.MaxBytes
 var ErrSticker = errors.New("invalid sticker or quota exceeded")
 
 type Sticker struct {
-	ID                      int64
-	Scope, Kind, Tag, State string
-	VisionState, Suggestion string
-	HasImage                bool
+	ID                          int64
+	Scope, Kind, Tag, State     string
+	VisionState, Suggestion     string
+	HasImage                    bool
+	Tags                        []string
+	Description, StorageBackend string
 }
 
 func validStickerTag(tag string) bool {
 	return sticker.ValidTag(tag)
 }
-
-var StickerTags = sticker.Tags
 
 func (l Library) stickerScope(ctx context.Context, tx pgx.Tx, kind, target string) (source, thread string, err error) {
 	if err = tx.QueryRow(ctx, `SELECT id::text FROM sources WHERE kind='qq_onebot11' AND account_id=$1 AND enabled`, l.Account).Scan(&source); err != nil {
@@ -74,14 +75,23 @@ func (l Library) SetStickerScope(ctx context.Context, kind, target string, colle
 	return tx.Commit(ctx)
 }
 
-func (l Library) ImportSticker(ctx context.Context, kind, target, tag string, raw []byte, vision bool) error {
-	if !validStickerTag(tag) || len(raw) == 0 || len(raw) > MaxStickerBytes {
+func (l Library) ImportSticker(ctx context.Context, kind, target, tag string, raw []byte, vision bool, description ...string) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if !validStickerTag(tag) {
 		return ErrSticker
 	}
 	clean, err := stickerPixels(raw)
 	if err != nil {
-		return ErrSticker
+		return err
 	}
+	blob, err := putSticker(ctx, l.blobStore(), clean)
+	if err != nil {
+		return err
+	}
+	// Rollback (if any), release the object lock, then clean an unreferenced upload.
+	defer l.cleanupStickerBlob(ctx, blob.backend, blob.key)
+	defer blob.release()
 	tx, err := l.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -91,17 +101,15 @@ func (l Library) ImportSticker(ctx context.Context, kind, target, tag string, ra
 	if err != nil {
 		return err
 	}
-	digest, err := saveStickerBlob(ctx, tx, clean)
-	if err != nil {
-		return err
+	tags := sticker.ParseTags(tag)
+	desc := ""
+	if len(description) > 0 {
+		desc = sticker.Bound(description[0], 500)
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO qq_media_items(source_id,thread_id,asset_key,blob_sha,tag,state,vision_state)
-      VALUES($1,NULLIF($2,'')::uuid,'sha:'||$3,$3,$4,'ready',CASE WHEN $5 THEN 'queued' ELSE '' END)
-      ON CONFLICT(source_id,thread_id,asset_key) DO NOTHING`, source, thread, digest, tag, vision)
+	_, err = tx.Exec(ctx, `INSERT INTO qq_media_items(source_id,thread_id,asset_key,blob_sha,tag,tags,description,state,vision_state,storage_backend,storage_key)
+ VALUES($1,NULLIF($2,'')::uuid,'sha:'||$3,NULLIF($4,''),$5,$6,$7,CASE WHEN $8 THEN 'pending' ELSE 'ready' END,CASE WHEN $8 THEN 'queued' ELSE '' END,$9,$10)
+ ON CONFLICT(source_id,thread_id,asset_key) DO NOTHING`, source, thread, blob.sha, blob.pgSHA, tags[0], tags, desc, vision, blob.backend, blob.key)
 	if err != nil {
-		return err
-	}
-	if _, err = tx.Exec(ctx, `DELETE FROM qq_media_blobs b WHERE b.sha256=$1 AND NOT EXISTS(SELECT 1 FROM qq_media_items m WHERE m.blob_sha=b.sha256)`, digest); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -109,7 +117,7 @@ func (l Library) ImportSticker(ctx context.Context, kind, target, tag string, ra
 
 func (l Library) Stickers(ctx context.Context) ([]Sticker, error) {
 	rows, err := l.Pool.Query(ctx, `SELECT m.id,COALESCE(t.kind||':'||COALESCE(t.group_id,t.owner_id),'public'),
-      CASE WHEN m.face_id IS NOT NULL THEN 'face' ELSE coalesce(m.platform_ref->>'type','image') END,m.tag,CASE WHEN m.platform_ref->>'type'='image' AND m.state<>'revoked' THEN CASE WHEN m.capture_attempts>=3 AND m.capture_after<=now() THEN 'capture_failed' ELSE 'capturing' END ELSE m.state END,m.vision_state,m.vision_suggestion,m.blob_sha IS NOT NULL
+      CASE WHEN m.face_id IS NOT NULL THEN 'face' ELSE coalesce(m.platform_ref->>'type','image') END,m.tag,CASE WHEN m.platform_ref->>'type'='image' AND m.state<>'revoked' THEN CASE WHEN m.capture_attempts>=3 AND m.capture_after<=now() THEN 'capture_failed' ELSE 'capturing' END ELSE m.state END,m.vision_state,m.vision_suggestion,(m.blob_sha IS NOT NULL OR m.storage_key<>'') AND m.state<>'revoked',m.tags,m.description,m.storage_backend
       FROM qq_media_items m JOIN sources s ON s.id=m.source_id LEFT JOIN threads t ON t.id=m.thread_id
       WHERE s.kind='qq_onebot11' AND s.account_id=$1 ORDER BY m.id DESC LIMIT 100`, l.Account)
 	if err != nil {
@@ -119,7 +127,7 @@ func (l Library) Stickers(ctx context.Context) ([]Sticker, error) {
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[Sticker])
 }
 
-func (l Library) UpdateSticker(ctx context.Context, id int64, tag string, revoke bool) error {
+func (l Library) UpdateSticker(ctx context.Context, id int64, tag string, revoke bool, description ...string) error {
 	if !revoke && !validStickerTag(tag) {
 		return ErrSticker
 	}
@@ -128,27 +136,37 @@ func (l Library) UpdateSticker(ctx context.Context, id int64, tag string, revoke
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(64021)`); err != nil {
-		return err
-	}
-	result, err := tx.Exec(ctx, `UPDATE qq_media_items m SET tag=$3,state=CASE WHEN $4 THEN 'revoked' ELSE 'ready' END,
-       blob_sha=CASE WHEN $4 THEN NULL ELSE m.blob_sha END,platform_ref=CASE WHEN $4 THEN NULL ELSE m.platform_ref END,revision=revision+1,
-       vision_state=CASE WHEN $4 OR m.vision_state='running' THEN '' ELSE m.vision_state END,
-       vision_suggestion=CASE WHEN $4 THEN '' ELSE m.vision_suggestion END FROM sources s
-       WHERE m.id=$1 AND m.source_id=s.id AND s.kind='qq_onebot11' AND s.account_id=$2 AND m.state<>'revoked'`,
-		id, l.Account, tag, revoke)
+	var backend, key string
+	err = tx.QueryRow(ctx, `SELECT m.storage_backend,CASE WHEN m.storage_backend='pg' THEN coalesce(m.blob_sha,'') ELSE m.storage_key END
+  FROM qq_media_items m JOIN sources s ON s.id=m.source_id WHERE m.id=$1 AND s.kind='qq_onebot11' AND s.account_id=$2 AND m.state<>'revoked' FOR UPDATE OF m`, id, l.Account).Scan(&backend, &key)
 	if err != nil {
 		return err
 	}
-	if result.RowsAffected() != 1 {
-		return ErrSticker
+	tags := sticker.ParseTags(tag)
+	first := ""
+	if len(tags) > 0 {
+		first = tags[0]
+	}
+	var desc *string
+	if len(description) > 0 {
+		v := sticker.Bound(description[0], 500)
+		desc = &v
+	}
+	_, err = tx.Exec(ctx, `UPDATE qq_media_items SET tag=$2,tags=$3,description=coalesce($4,description),
+  state=CASE WHEN $5 THEN 'revoked' WHEN face_id IS NOT NULL OR platform_ref->>'type'='mface' THEN 'ready' ELSE state END,
+  blob_sha=CASE WHEN $5 THEN NULL ELSE blob_sha END,platform_ref=CASE WHEN $5 THEN NULL ELSE platform_ref END,
+  revision=revision+1,vision_state=CASE WHEN $5 THEN '' WHEN vision_state='running' THEN 'queued' ELSE vision_state END,vision_until=NULL
+  WHERE id=$1`, id, first, tags, desc, revoke)
+	if err != nil {
+		return err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return err
 	}
 	if revoke {
-		if _, err = tx.Exec(ctx, `DELETE FROM qq_media_blobs b WHERE NOT EXISTS(SELECT 1 FROM qq_media_items m WHERE m.blob_sha=b.sha256)`); err != nil {
-			return err
-		}
+		return l.cleanupStickerBlob(ctx, backend, key)
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 func stickerPixels(raw []byte) ([]byte, error) {
@@ -241,27 +259,6 @@ func gifWithinBudget(raw []byte) bool {
 	return false
 }
 
-func saveStickerBlob(ctx context.Context, tx pgx.Tx, clean []byte) (string, error) {
-	sum := sha256.Sum256(clean)
-	digest := hex.EncodeToString(sum[:])
-	var err error
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(64021)`); err != nil {
-		return "", err
-	}
-	var room bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM qq_media_blobs WHERE sha256=$1)
-      OR (SELECT COALESCE(sum(octet_length(body)),0) FROM qq_media_blobs)+$2<=512*1024*1024`, digest, len(clean)).Scan(&room); err != nil || !room {
-		if err != nil {
-			return "", err
-		}
-		return "", ErrSticker
-	}
-	if _, err = tx.Exec(ctx, `INSERT INTO qq_media_blobs(sha256,body) VALUES($1,$2) ON CONFLICT DO NOTHING`, digest, clean); err != nil {
-		return "", err
-	}
-	return digest, nil
-}
-
 func (s *QQStore) collectStickers(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread string) error {
 	if m.Anonymous || (m.Kind != "dm" && m.Kind != "group") {
 		return nil
@@ -273,7 +270,8 @@ func (s *QQStore) collectStickers(ctx context.Context, tx pgx.Tx, m qq.Message, 
 			continue
 		}
 		if !collect {
-			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM qq_media_scopes WHERE thread_id=$1 AND collect)`, thread).Scan(&collect); err != nil || !collect {
+			if err := tx.QueryRow(ctx, `SELECT auto_collect AND (CASE WHEN $2='dm' THEN true ELSE EXISTS(SELECT FROM qq_group_activity WHERE thread_id=$1 AND score>=60 AND (muted_until IS NULL OR muted_until<=now())) END)
+ FROM sticker_global_config`, thread, m.Kind).Scan(&collect); err != nil || !collect {
 				return err
 			}
 		}
@@ -284,8 +282,13 @@ func (s *QQStore) collectStickers(ctx context.Context, tx pgx.Tx, m qq.Message, 
 	return nil
 }
 
-func (s *QQStore) saveStickerReference(ctx context.Context, tx pgx.Tx, event, thread, key string, ref qq.Segment, tag string) (bool, error) {
+func (s *QQStore) saveStickerReference(ctx context.Context, tx pgx.Tx, event, thread, key string, ref qq.Segment, tag string, description ...string) (bool, error) {
 	var face string
+	var desc *string
+	if len(description) > 0 {
+		value := sticker.Bound(description[0], 500)
+		desc = &value
+	}
 	var platform []byte
 	if ref.Type == "face" {
 		face = ref.Data["id"]
@@ -298,26 +301,38 @@ func (s *QQStore) saveStickerReference(ctx context.Context, tx pgx.Tx, event, th
 	}
 	var saved bool
 	err := tx.QueryRow(ctx, `WITH item AS (
-		INSERT INTO qq_media_items(source_id,thread_id,asset_key,face_id,platform_ref,tag,state)
-		SELECT $1,$2,$3,nullif($4,''),$5::jsonb,$6,CASE WHEN $6='' THEN 'pending' ELSE 'ready' END
+		INSERT INTO qq_media_items(source_id,thread_id,asset_key,face_id,platform_ref,tag,tags,description,state)
+		SELECT $1,$2,$3,nullif($4,''),$5::jsonb,$6,$8,coalesce($9,''),CASE WHEN $6='' OR $5::jsonb->>'type'='image' THEN 'pending' ELSE 'ready' END
 		WHERE EXISTS(SELECT FROM qq_media_items WHERE source_id=$1 AND thread_id=$2 AND asset_key=$3)
 		   OR (SELECT count(*) FROM qq_media_items WHERE thread_id=$2)<128
 		ON CONFLICT(source_id,thread_id,asset_key) DO UPDATE SET
 		tag=CASE WHEN $6='' THEN qq_media_items.tag ELSE $6 END,
-		state=CASE WHEN $6='' THEN qq_media_items.state ELSE 'ready' END,
+ tags=CASE WHEN $6='' THEN qq_media_items.tags ELSE $8 END,
+ description=coalesce($9,qq_media_items.description),
+ vision_state=CASE WHEN $6<>'' AND qq_media_items.vision_state='running' THEN 'queued' ELSE qq_media_items.vision_state END,
+ vision_until=CASE WHEN $6<>'' AND qq_media_items.vision_state='running' THEN NULL ELSE qq_media_items.vision_until END,
+		state=CASE WHEN $6='' OR qq_media_items.vision_state<>'done' AND (qq_media_items.blob_sha IS NOT NULL OR qq_media_items.storage_key<>'' OR qq_media_items.platform_ref->>'type'='image') THEN qq_media_items.state ELSE 'ready' END,
 		revision=qq_media_items.revision+CASE WHEN $6='' OR qq_media_items.tag=$6 THEN 0 ELSE 1 END,
 		platform_ref=CASE WHEN qq_media_items.platform_ref IS NULL THEN NULL ELSE excluded.platform_ref END,
 		capture_attempts=CASE WHEN qq_media_items.capture_attempts>=3 AND ($6<>'' OR qq_media_items.platform_ref IS DISTINCT FROM excluded.platform_ref) THEN 0 ELSE qq_media_items.capture_attempts END
 		WHERE qq_media_items.state<>'revoked' RETURNING id
 	), evidence AS (INSERT INTO qq_media_origins(media_id,event_id) SELECT id,$7 FROM item ON CONFLICT DO NOTHING)
-	SELECT EXISTS(SELECT FROM item)`, s.SourceID, thread, key, face, platform, tag, event).Scan(&saved)
+	SELECT EXISTS(SELECT FROM item)`, s.SourceID, thread, key, face, platform, tag, event, sticker.ParseTags(tag), desc).Scan(&saved)
 	return saved, err
 }
 
 func (s *QQStore) bookmarkSticker(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread, tag string) error {
 	reply := func(body string) error { return s.participationReply(ctx, tx, m, event, thread, body) }
+	var description []string
+	var desc *string
+	if labels, body, ok := strings.Cut(tag, "|"); ok {
+		tag = strings.TrimSpace(labels)
+		value := sticker.Bound(body, 500)
+		description = []string{value}
+		desc = &value
+	}
 	if !validStickerTag(tag) || m.ReplyID == "" {
-		return reply("请引用同会话的表情或图片，并指定标签：" + strings.Join(sticker.Tags, "、") + "。")
+		return reply("请引用同会话的表情或图片，标签可用空格或逗号分隔。")
 	}
 	var origin string
 	var raw []byte
@@ -337,7 +352,7 @@ func (s *QQStore) bookmarkSticker(ctx context.Context, tx pgx.Tx, m qq.Message, 
 			if key == "" {
 				continue
 			}
-			saved, err := s.saveStickerReference(ctx, tx, origin, thread, key, ref, tag)
+			saved, err := s.saveStickerReference(ctx, tx, origin, thread, key, ref, tag, description...)
 			if err != nil {
 				return err
 			}
@@ -349,8 +364,9 @@ func (s *QQStore) bookmarkSticker(ctx context.Context, tx pgx.Tx, m qq.Message, 
 		// A queue eviction can clear the ingress payload after an authorized capture.
 		var saved bool
 		if err = tx.QueryRow(ctx, `WITH picked AS(SELECT min(m.id) AS id FROM qq_media_items m JOIN qq_media_origins o ON o.media_id=m.id WHERE m.source_id=$1 AND m.thread_id=$2 AND o.event_id=$3 AND m.state<>'revoked'),
-			tagged AS(UPDATE qq_media_items SET state='ready',tag=$4,revision=revision+1 FROM picked WHERE qq_media_items.id=picked.id RETURNING 1)
-			SELECT EXISTS(SELECT FROM tagged)`, s.SourceID, thread, origin, tag).Scan(&saved); err != nil {
+			tagged AS(UPDATE qq_media_items SET tag=$4,tags=$5,description=coalesce($6,description),revision=revision+1,
+ vision_state=CASE WHEN vision_state='running' THEN 'queued' ELSE vision_state END,vision_until=NULL FROM picked WHERE qq_media_items.id=picked.id RETURNING 1)
+			SELECT EXISTS(SELECT FROM tagged)`, s.SourceID, thread, origin, tag, sticker.ParseTags(tag), desc).Scan(&saved); err != nil {
 			return err
 		}
 		if saved {
@@ -360,36 +376,33 @@ func (s *QQStore) bookmarkSticker(ctx context.Context, tx pgx.Tx, m qq.Message, 
 	return reply("没有找到同会话中可收藏的表情或图片。")
 }
 
-func (s *QQStore) chooseSticker(ctx context.Context, tx pgx.Tx, t *Turn, reply string) (id, version int64, err error) {
+func (s *QQStore) chooseStickerByQuery(ctx context.Context, tx pgx.Tx, t *Turn, query string) (id, version int64, err error) {
+	if query == "" {
+		return
+	}
 	var user string
 	if err = tx.QueryRow(ctx, `SELECT text_body FROM qq_messages WHERE event_id=$1`, t.Event).Scan(&user); err != nil {
 		return
 	}
-	tag := sticker.Emotion(user, reply)
-	if tag == "" {
-		return
-	}
-	var lock bool
-	if err = tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1,603))`, s.SourceID).Scan(&lock); err != nil || !lock {
-		return
-	}
-	err = tx.QueryRow(ctx, `SELECT m.id,m.revision FROM qq_media_items m
-      WHERE m.source_id=$1 AND (m.thread_id IS NULL OR m.thread_id=$2) AND m.state='ready' AND m.tag=$4 AND coalesce(m.platform_ref->>'type','')<>'image'
-      AND NOT EXISTS(SELECT FROM qq_media_scopes scope WHERE scope.thread_id=$2 AND NOT scope.send)
-      AND NOT EXISTS(SELECT 1 FROM qq_relations r WHERE r.source_id=$1 AND r.actor_id=$3 AND r.media_optout)
-      AND (m.asset_key LIKE 'sha:%' OR EXISTS(SELECT 1 FROM qq_media_origins r WHERE r.media_id=m.id
-        AND NOT EXISTS(SELECT 1 FROM memory_hidden_events h WHERE h.event_id=r.event_id)))
-      AND NOT EXISTS(SELECT 1 FROM actions a JOIN outbox o ON o.action_id=a.id
-        WHERE a.thread_id=$2 AND a.qq_media_id IS NOT NULL AND o.status IN ('pending','sending','confirmed','unknown','needs_attention')
-        AND (a.created_at>now()-interval '2 minutes' OR (a.qq_media_id=m.id AND a.created_at>now()-interval '30 minutes')))
-      AND (SELECT count(*) FROM actions a JOIN outbox o ON o.action_id=a.id WHERE a.source_id=$1 AND a.qq_media_id IS NOT NULL
-        AND a.created_at>now()-interval '10 minutes' AND o.status IN ('pending','sending','confirmed','unknown','needs_attention'))<10
-      ORDER BY (m.thread_id=$2) DESC NULLS LAST,random() LIMIT 1`, s.SourceID, t.Thread, t.Message.Actor, tag).Scan(&id, &version)
+	var tags []string
+	var backend string
+	err = tx.QueryRow(ctx, `SELECT m.id,m.revision,m.tags,m.storage_backend FROM qq_media_items m
+ WHERE m.source_id=$1 AND (m.thread_id IS NULL OR m.thread_id=$2) AND m.state='ready' AND coalesce(m.platform_ref->>'type','')<>'image'
+ AND (EXISTS(SELECT FROM unnest(m.tags) tag WHERE tag ILIKE '%'||$4||'%' OR $4 ILIKE '%'||tag||'%') OR m.description ILIKE '%'||$4||'%')
+ AND (SELECT auto_send FROM sticker_global_config)
+ AND NOT EXISTS(SELECT FROM qq_media_scopes scope WHERE scope.thread_id=$2 AND NOT scope.send)
+ AND NOT EXISTS(SELECT FROM qq_relations r WHERE r.source_id=$1 AND r.actor_id=$3 AND r.media_optout)
+ AND (m.asset_key LIKE 'sha:%' OR EXISTS(SELECT FROM qq_media_origins o WHERE o.media_id=m.id AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=o.event_id)))
+ AND ($5 OR NOT EXISTS(SELECT FROM actions a JOIN outbox o ON o.action_id=a.id WHERE a.thread_id=$2 AND a.qq_media_id IS NOT NULL
+   AND a.created_at>now()-interval '2 minutes' AND o.status IN ('pending','sending','confirmed','unknown','needs_attention')))
+ ORDER BY CASE WHEN $4=ANY(m.tags) THEN 0 WHEN EXISTS(SELECT FROM unnest(m.tags) tag WHERE tag ILIKE '%'||$4||'%' OR $4 ILIKE '%'||tag||'%') THEN 1 ELSE 2 END,random() LIMIT 1`, s.SourceID, t.Thread, t.Message.Actor, query, sticker.Requested(user)).Scan(&id, &version, &tags, &backend)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = nil
 	}
 	if err == nil && id > 0 {
-		slog.InfoContext(ctx, "聊天表情已选中", "id", id, "tag", tag, "thread", t.Thread)
+		slog.InfoContext(ctx, "聊天表情已选中", "query", query, "id", id, "tags", tags, "storage_backend", backend)
+	} else if err == nil {
+		slog.InfoContext(ctx, "聊天表情未命中可用素材", "query", query)
 	}
 	return
 }
@@ -401,16 +414,17 @@ func (s *QQStore) StickerSegment(ctx context.Context, d *QQDelivery, p qq.Policy
 		return nil, nil
 	}
 	var raw, platform []byte
-	var face, hash string
-	err := s.Pool.QueryRow(ctx, `SELECT b.body,COALESCE(m.face_id,''),COALESCE(b.sha256,''),m.platform_ref FROM qq_media_items m
+	var face, hash, backend, key string
+	err := s.Pool.QueryRow(ctx, `SELECT b.body,COALESCE(m.face_id,''),COALESCE(b.sha256,''),m.platform_ref,m.storage_backend,m.storage_key FROM qq_media_items m
       LEFT JOIN qq_media_blobs b ON b.sha256=m.blob_sha
       WHERE m.id=$1 AND m.revision=$2 AND m.source_id=$4 AND m.state='ready' AND (m.thread_id IS NULL OR m.thread_id=$3)
-      AND NOT EXISTS(SELECT FROM qq_media_scopes scope WHERE scope.thread_id=$3 AND NOT scope.send)
+      AND (SELECT auto_send FROM sticker_global_config)
+ AND NOT EXISTS(SELECT FROM qq_media_scopes scope WHERE scope.thread_id=$3 AND NOT scope.send)
       AND NOT EXISTS(SELECT 1 FROM events e JOIN qq_relations r ON r.source_id=e.source_id AND r.actor_id=e.actor_id
         WHERE e.id=$5 AND r.media_optout)
       AND (m.asset_key LIKE 'sha:%' OR EXISTS(SELECT 1 FROM qq_media_origins r WHERE r.media_id=m.id
         AND NOT EXISTS(SELECT 1 FROM memory_hidden_events h WHERE h.event_id=r.event_id)))`,
-		d.MediaID, d.MediaVersion, d.ThreadID, s.SourceID, d.EventID).Scan(&raw, &face, &hash, &platform)
+		d.MediaID, d.MediaVersion, d.ThreadID, s.SourceID, d.EventID).Scan(&raw, &face, &hash, &platform, &backend, &key)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -430,6 +444,12 @@ func (s *QQStore) StickerSegment(ctx context.Context, d *QQDelivery, p qq.Policy
 	if face != "" {
 		return json.Marshal(qq.Segment{Type: "face", Data: map[string]string{"id": face}})
 	}
+	if backend == "seaweedfs" && key != "" {
+		if s.Blobs == nil || s.Blobs.Backend() != "seaweedfs" {
+			return nil, nil
+		}
+		return json.Marshal(qq.Segment{Type: "image", Data: map[string]string{"file": s.Blobs.NapCatURL(key)}})
+	}
 	sum := sha256.Sum256(raw)
 	if len(raw) == 0 || len(raw) > MaxStickerBytes || hex.EncodeToString(sum[:]) != hash {
 		return nil, nil
@@ -444,21 +464,20 @@ type StickerVision struct {
 
 func (s *QQStore) ClaimStickerVision(ctx context.Context) (*StickerVision, error) {
 	job := &StickerVision{}
-	var raw []byte
-	err := s.Pool.QueryRow(ctx, `WITH abandoned AS (
-       UPDATE qq_media_items SET vision_state='failed',vision_until=NULL
-       WHERE source_id=$1 AND vision_state='running' AND vision_until<=now()
-     ), candidate AS (
-       SELECT m.id FROM qq_media_items m JOIN qq_media_blobs b ON b.sha256=m.blob_sha
-       WHERE m.source_id=$1 AND m.state IN ('ready','pending') AND m.vision_state='queued'
-       ORDER BY m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED
-     ) UPDATE qq_media_items m SET vision_state='running',vision_until=now()+interval '30 seconds'
-       FROM candidate c,qq_media_blobs b WHERE m.id=c.id AND b.sha256=m.blob_sha RETURNING m.id,m.revision,b.body`,
-		s.SourceID).Scan(&job.ID, &job.Revision, &raw)
+	var backend, key string
+	err := s.Pool.QueryRow(ctx, `WITH abandoned AS(UPDATE qq_media_items SET vision_state='failed',vision_until=NULL WHERE source_id=$1 AND vision_state='running' AND vision_until<=now()),
+ candidate AS(SELECT id FROM qq_media_items WHERE source_id=$1 AND state IN ('ready','pending') AND vision_state='queued' AND (blob_sha IS NOT NULL OR storage_key<>'') ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
+ UPDATE qq_media_items m SET vision_state='running',vision_until=now()+interval '30 seconds' FROM candidate c WHERE m.id=c.id
+ RETURNING m.id,m.revision,m.storage_backend,CASE WHEN m.storage_backend='pg' THEN m.blob_sha ELSE m.storage_key END`, s.SourceID).Scan(&job.ID, &job.Revision, &backend, &key)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
+		return nil, err
+	}
+	raw, err := getStickerBlob(ctx, s.Pool, s.Blobs, backend, key)
+	if err != nil {
+		_ = s.CompleteStickerVision(ctx, job, "", err)
 		return nil, err
 	}
 	job.Data = "data:" + http.DetectContentType(raw) + ";base64," + base64.StdEncoding.EncodeToString(raw)
@@ -474,28 +493,64 @@ func (s *QQStore) StickerVisionActive(ctx context.Context, job *StickerVision) b
 }
 
 func (s *QQStore) CompleteStickerVision(ctx context.Context, job *StickerVision, label string, callErr error) error {
-	state := "done"
-	if callErr != nil || !validStickerTag(label) {
-		if label != "跳过" || callErr != nil {
-			state = "failed"
+	vision, parseErr := sticker.ParseVision(label)
+	if callErr != nil || parseErr != nil {
+		reason := "视觉返回 JSON 无效"
+		if callErr != nil {
+			reason = "视觉模型调用失败"
 		}
-		label = ""
+		slog.WarnContext(ctx, "表情视觉打标失败", "id", job.ID, "reason", reason)
+		_, err := s.Pool.Exec(ctx, `UPDATE qq_media_items SET vision_state='failed',vision_until=NULL WHERE id=$1 AND revision=$2 AND source_id=$3 AND vision_state='running'`, job.ID, job.Revision, s.SourceID)
+		return err
 	}
-	_, err := s.Pool.Exec(ctx, `UPDATE qq_media_items SET vision_suggestion=$4,vision_state=$5,vision_until=NULL,
-      tag=CASE WHEN $4<>'' THEN $4 ELSE tag END,state=CASE WHEN $4<>'' THEN 'ready' ELSE state END,
-      revision=revision+CASE WHEN $4<>'' AND tag<>$4 THEN 1 ELSE 0 END
-      WHERE id=$1 AND revision=$2 AND source_id=$3 AND state IN ('ready','pending') AND vision_state='running' AND vision_until>now()`,
-		job.ID, job.Revision, s.SourceID, label, state)
-	if err == nil {
-		slog.InfoContext(ctx, "表情视觉打标完成", "id", job.ID, "tag", label, "state", state)
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
 	}
-	return err
+	defer tx.Rollback(ctx)
+	var backend, key, description string
+	var existingTags []string
+	err = tx.QueryRow(ctx, `SELECT storage_backend,CASE WHEN storage_backend='pg' THEN coalesce(blob_sha,'') ELSE storage_key END,tags,description FROM qq_media_items
+ WHERE id=$1 AND revision=$2 AND source_id=$3 AND state IN ('ready','pending') AND vision_state='running' AND vision_until>now() FOR UPDATE`, job.ID, job.Revision, s.SourceID).Scan(&backend, &key, &existingTags, &description)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	tags := sticker.ParseTags(strings.Join(append(existingTags, vision.Tags...), " "))
+	if description != "" {
+		vision.Description = description
+	}
+	tag := ""
+	if len(tags) > 0 {
+		tag = tags[0]
+	}
+	_, err = tx.Exec(ctx, `UPDATE qq_media_items SET vision_state='done',vision_until=NULL,vision_suggestion=$4,
+ tag=$4,tags=$5,description=$6,state=CASE WHEN $7 THEN 'ready' ELSE 'revoked' END,
+ asset_key=CASE WHEN $7 AND thread_id IS NOT NULL THEN asset_key||':pool:'||id::text ELSE asset_key END,
+ thread_id=CASE WHEN $7 THEN NULL ELSE thread_id END,
+ blob_sha=CASE WHEN $7 THEN blob_sha ELSE NULL END,revision=revision+1 WHERE id=$1 AND revision=$2 AND source_id=$3`, job.ID, job.Revision, s.SourceID, tag, tags, vision.Description, vision.IsMeme)
+	if err != nil {
+		return err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return err
+	}
+	slog.InfoContext(ctx, "表情视觉打标完成", "id", job.ID, "is_meme", vision.IsMeme, "tags", tags)
+	if !vision.IsMeme {
+		return (Library{Pool: s.Pool, Account: s.Account, Blobs: s.Blobs}).cleanupStickerBlob(ctx, backend, key)
+	}
+	return nil
 }
 
 func (l Library) StickerPreview(ctx context.Context, id int64) ([]byte, error) {
-	var raw []byte
-	err := l.Pool.QueryRow(ctx, `SELECT b.body FROM qq_media_items m JOIN sources s ON s.id=m.source_id
-		JOIN qq_media_blobs b ON b.sha256=m.blob_sha
-		WHERE m.id=$1 AND s.account_id=$2 AND s.kind='qq_onebot11' AND m.state<>'revoked'`, id, l.Account).Scan(&raw)
-	return raw, err
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var backend, key string
+	err := l.Pool.QueryRow(ctx, `SELECT m.storage_backend,CASE WHEN m.storage_backend='pg' THEN coalesce(m.blob_sha,'') ELSE m.storage_key END FROM qq_media_items m JOIN sources s ON s.id=m.source_id WHERE m.id=$1 AND s.account_id=$2 AND s.kind='qq_onebot11' AND m.state<>'revoked'`, id, l.Account).Scan(&backend, &key)
+	if err != nil {
+		return nil, err
+	}
+	return getStickerBlob(ctx, l.Pool, l.Blobs, backend, key)
 }

@@ -12,17 +12,18 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"lunarvow/internal/memory"
 	"lunarvow/internal/store"
 )
 
 var libraryPage = template.Must(template.New("library").Parse(`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
  <meta name="viewport" content="width=device-width,initial-scale=1"><title>资料库</title>
  <nav><a href="/">状态页</a></nav><h1>全局公开资料</h1>
- <p>指定好友的临时资料仅供该好友私聊使用。</p>
+ <p>管理员全局知识库，支持 256 KiB TXT / Markdown 与结构切片。</p>
  <form action="/library" method="post" enctype="multipart/form-data">
  <input type="hidden" name="csrf" value="{{.CSRF}}">
  <input type="file" name="file" accept=".txt,.md,.markdown" required>
- <label>临时资料接收 QQ（留空导入全局） <input name="friend" inputmode="numeric"></label>
+ <label><input name="enhance_summary" type="checkbox" value="yes">启用 LLM 切片背景摘要增强</label>
  <label><input name="external" type="checkbox" value="yes" checked>允许发送给聊天模型</label>
  <button>导入</button></form>
  <h2>公开事实</h2>
@@ -70,9 +71,9 @@ func registerLibrary(admin *gin.RouterGroup, l *store.Library) {
 		}{token, rows})
 	})
 	admin.POST("/library", func(c *gin.Context) {
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 20<<10)
-		if err := c.Request.ParseMultipartForm(20 << 10); err != nil {
-			c.String(http.StatusBadRequest, "请上传不超过 16 KiB 的 TXT 或 Markdown。")
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, memory.MaxArtifactBytes+(64<<10))
+		if err := c.Request.ParseMultipartForm(memory.MaxArtifactBytes); err != nil {
+			c.String(http.StatusBadRequest, "请上传不超过 256 KiB 的 TXT 或 Markdown。")
 			return
 		}
 		defer c.Request.MultipartForm.RemoveAll()
@@ -86,25 +87,20 @@ func registerLibrary(admin *gin.RouterGroup, l *store.Library) {
 			return
 		}
 		defer file.Close()
-		raw, err := io.ReadAll(io.LimitReader(file, (16<<10)+1))
-		if err != nil || len(raw) > 16<<10 {
+		raw, err := io.ReadAll(io.LimitReader(file, memory.MaxArtifactBytes+1))
+		if err != nil || len(raw) > memory.MaxArtifactBytes {
 			c.Status(http.StatusBadRequest)
 			return
 		}
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 28*time.Second)
 		defer cancel()
-		body := strings.TrimPrefix(string(raw), "\ufeff")
-		friend := strings.TrimSpace(c.Request.PostForm.Get("friend"))
-		if friend != "" {
-			id, err := l.ImportTemporary(ctx, friend, h.Filename, body, c.Request.PostForm.Get("external") == "yes")
-			if err != nil {
-				c.String(http.StatusBadRequest, "无法保存临时资料，请确认是已接入的好友私聊。")
-				return
-			}
-			c.String(http.StatusCreated, "已保存临时资料 %d，允许模型使用时将按相关性带入该好友私聊。", id)
+		if c.Request.PostForm.Get("friend") != "" {
+			c.String(400, "此入口只管理全局知识库，请在 QQ 对话中发送个人资料。")
 			return
 		}
-		if _, err = l.Import(ctx, h.Filename, body, c.Request.PostForm.Get("external") == "yes"); err != nil {
+		body := strings.TrimPrefix(string(raw), "\ufeff")
+
+		if _, err = l.Import(ctx, h.Filename, body, c.Request.PostForm.Get("external") == "yes", c.Request.PostForm.Get("enhance_summary") == "yes"); err != nil {
 			c.String(http.StatusBadRequest, "无法导入，请确认文件格式、资料配额和已接入的 QQ 账号。")
 			return
 		}

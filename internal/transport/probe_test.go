@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"lunarvow/internal/memory/retriever"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
@@ -49,7 +51,31 @@ func TestProbeAPIDeduplicatesTargetsAndRunsThemConcurrently(t *testing.T) {
 	bindings := model.Uniform(model.Target{Provider: "test", Model: "shared"})
 	bindings["vision"] = model.Target{Provider: "test", Model: "optional"}
 	bindings["critic"] = bindings["vision"]
+	bindings["embedding"], bindings["reranker"] = bindings["chat"], bindings["chat"]
+	var retrievalCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		retrievalCalls.Add(1)
+		var body map[string]json.RawMessage
+		if json.NewDecoder(r.Body).Decode(&body) != nil {
+			t.Error("invalid retrieval payload")
+		}
+		if r.URL.Path == "/embedding" {
+			if !strings.Contains(string(body["input"]), "连通性测试") {
+				t.Error("missing embedding probe input")
+			}
+			_, _ = io.WriteString(w, `{"data":[{"index":0,"embedding":[1,0]}]}`)
+		} else {
+			if r.URL.Path != "/reranker" || !strings.Contains(string(body["documents"]), "测试文档") {
+				t.Error("wrong rerank probe")
+			}
+			_, _ = io.WriteString(w, `{"results":[{"index":0}]}`)
+		}
+	}))
+	defer upstream.Close()
 	g := model.New(ledger, adapter, bindings, map[string]bool{"test": true})
+	g.Retrieval = func(_ context.Context, role string, target model.Target) (retriever.Remote, error) {
+		return retriever.Remote{Endpoint: retriever.Endpoint{URL: upstream.URL + "/" + role, Model: target.Model}, Client: upstream.Client()}, nil
+	}
 	h := NewHTTP(app.StatusService{}, "admin", "fixture-password", slog.New(slog.NewTextHandler(io.Discard, nil)), Options{Models: &ModelAdmin{Gateway: g}})
 	r := httptest.NewRequest("GET", "/api/auth/session", nil)
 	r.SetBasicAuth("admin", "fixture-password")
@@ -70,7 +96,13 @@ func TestProbeAPIDeduplicatesTargetsAndRunsThemConcurrently(t *testing.T) {
 		Results []model.ProbeResult `json:"results"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &result)
-	if w.Code != 200 || len(result.Results) != 6 || ledger.calls.Load() != 2 || adapter.max.Load() != 2 {
+	if w.Code != 200 || len(result.Results) != 8 || ledger.calls.Load() != 2 || adapter.max.Load() != 2 || retrievalCalls.Load() != 2 {
 		t.Fatal("deduplication/concurrency", w.Code, len(result.Results), ledger.calls.Load(), adapter.max.Load())
 	}
+	for _, probe := range result.Results {
+		if probe.Role == "embedding" && (probe.Dimension != 2 || probe.State != "ok") {
+			t.Fatalf("embedding result: %+v", probe)
+		}
+	}
+
 }

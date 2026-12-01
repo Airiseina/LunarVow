@@ -189,12 +189,17 @@ func (c Console) Triggers(ctx context.Context) ([]map[string]any, error) {
 }
 
 func (c Console) LibraryItems(ctx context.Context) ([]map[string]any, error) {
-	return consoleRows(ctx, c.Pool, `SELECT d.id,d.name,d.body,d.external_allowed,d.expires_at,d.version,c.scope,c.owner_id,c.thread_id::text FROM memory_artifacts d JOIN memory_collections c ON c.id=d.collection_id JOIN sources s ON s.id=c.source_id WHERE s.account_id=$1 ORDER BY d.id DESC LIMIT 200`, c.Account)
+	return consoleRows(ctx, c.Pool, `SELECT d.id,d.name,d.external_allowed,d.version,c.scope,
+  (SELECT count(*) FROM memory_artifact_chunks WHERE artifact_id=d.id) chunk_count,
+  (SELECT count(*) FROM memory_artifact_chunks WHERE artifact_id=d.id AND context_summary<>'') enhanced_count,
+  (SELECT count(*) FROM memory_artifact_chunks WHERE artifact_id=d.id AND embedding IS NOT NULL) vector_count
+ FROM memory_artifacts d JOIN memory_collections c ON c.id=d.collection_id JOIN sources s ON s.id=c.source_id WHERE s.account_id=$1 AND s.kind='qq_onebot11' AND c.scope='BOT_PUBLIC' ORDER BY d.id DESC LIMIT 64`, c.Account)
 }
+
 func (c Console) EditLibrary(ctx context.Context, id int64, external, remove bool) error {
-	query := `UPDATE memory_artifacts d SET external_allowed=$3,version=version+1 FROM memory_collections c,sources s WHERE d.id=$1 AND c.id=d.collection_id AND s.id=c.source_id AND s.account_id=$2`
+	query := `UPDATE memory_artifacts d SET external_allowed=$3,version=version+1 FROM memory_collections c,sources s WHERE d.id=$1 AND c.id=d.collection_id AND s.id=c.source_id AND s.account_id=$2 AND c.scope='BOT_PUBLIC'`
 	if remove {
-		query = `DELETE FROM memory_artifacts d USING memory_collections c,sources s WHERE d.id=$1 AND c.id=d.collection_id AND s.id=c.source_id AND s.account_id=$2 AND $3::boolean IS NOT NULL`
+		query = `DELETE FROM memory_artifacts d USING memory_collections c,sources s WHERE d.id=$1 AND c.id=d.collection_id AND s.id=c.source_id AND s.account_id=$2 AND c.scope='BOT_PUBLIC' AND $3::boolean IS NOT NULL`
 	}
 	_, err := c.Pool.Exec(ctx, query, id, c.Account, external)
 	return err

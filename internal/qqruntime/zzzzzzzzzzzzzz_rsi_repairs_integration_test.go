@@ -33,7 +33,7 @@ func TestRSIRealDMOpeningHasNoUserMemoryEvidence(t *testing.T) {
 	}
 	now := time.Now().In(time.FixedZone("CST", 8*3600))
 	noon := time.Date(now.Year(), now.Month(), now.Day()+1, 12, 0, 0, 0, now.Location())
-	if err := f.s.SchedulePrivateChat(f.ctx, f.p, []string{actor}, noon); err != nil {
+	if _, _, err := f.s.SchedulePrivateChat(f.ctx, f.p, []string{actor}, noon, true); err != nil {
 		t.Fatal(err)
 	}
 	turn := f.turn(true, true)

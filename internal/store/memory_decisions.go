@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"lunarvow/internal/memory"
@@ -25,7 +26,7 @@ const manageableMemoryEvent = `(` + eligibleMemoryEvent + ` OR EXISTS(
 	  AND m.thread_id=e.thread_id AND m.active AND ` + admittedMemoryFact + `)))`
 
 func memoryInput(ctx context.Context, q memoryReader, a AccessScope, event, text string) (memory.Input, error) {
-	in := memory.Input{Text: text}
+	in := memory.Input{Text: text, Kind: a.Kind, Now: time.Now().In(beijing).Format(time.RFC3339)}
 	rows, err := q.Query(ctx, `SELECT e.id::text,c.role,left(c.text_body,800) FROM conversation_messages c JOIN events e ON e.id=c.event_id
 		WHERE e.source_id=$1 AND e.thread_id=$2 AND e.actor_id=$3 AND c.seq<(SELECT seq FROM events WHERE id=$4)
 		AND `+eligibleMemoryEvent+` AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id)
@@ -63,7 +64,28 @@ func memoryInput(ctx context.Context, q memoryReader, a AccessScope, event, text
 		}
 		in.Facts = append(in.Facts, v)
 	}
-	return in, rows.Err()
+	if err = rows.Err(); err != nil {
+		return in, err
+	}
+	rows.Close()
+	if a.Kind == "group" {
+		groupRows, e := q.Query(ctx, `SELECT newer.id::text,coalesce(nullif(body.sender_name,''),'群友'),'['||coalesce(nullif(body.sender_name,''),'群友')||'] '||left(body.text_body,300) FROM events newer JOIN qq_messages body ON body.event_id=newer.id JOIN events original ON original.id=$3 JOIN qq_group_activity g ON g.thread_id=newer.thread_id WHERE newer.source_id=$1 AND newer.thread_id=$2 AND g.score>=60 AND newer.received_at BETWEEN original.received_at AND original.received_at+interval '10 minutes' AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=newer.id) ORDER BY newer.seq DESC LIMIT 12`, a.Source, a.Thread, event)
+		if e != nil {
+			return in, e
+		}
+		defer groupRows.Close()
+		for groupRows.Next() {
+			var v memory.Statement
+			if e = groupRows.Scan(&v.Event, &v.Role, &v.Text); e != nil {
+				return in, e
+			}
+			in.GroupActivity = append(in.GroupActivity, v)
+		}
+		if e = groupRows.Err(); e != nil {
+			return in, e
+		}
+	}
+	return in, nil
 }
 
 func recordMemoryCommand(ctx context.Context, tx pgx.Tx, event, key string) error {
@@ -199,6 +221,9 @@ func applyMemoryDecision(ctx context.Context, tx pgx.Tx, a AccessScope, event st
 	case "set_visibility":
 		return setMemoryVisibility(ctx, tx, a, d.MemoryID, d.Key, d.Visibility)
 	case "forget":
+		if _, err := tx.Exec(ctx, `UPDATE proactive_followups f SET state='cancelled' WHERE f.source_id=$1 AND f.actor_id=$2 AND f.state IN ('pending','triggered') AND (f.topic=$3 OR f.source_event_id IN (SELECT me.event_id FROM memory_evidence me JOIN user_memories m ON m.id=me.memory_id WHERE m.source_id=$1 AND m.subject=$2 AND m.fact_key=$3 AND m.active))`, a.Source, a.Actor, d.Key); err != nil {
+			return err
+		}
 		if err := retireMemoryFact(ctx, tx, a, d.Key); err != nil {
 			return err
 		}

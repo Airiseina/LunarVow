@@ -287,7 +287,7 @@ func TestRSIOnlineOnlyProactiveAndFailureAllowsDraft(t *testing.T) {
 		worker.Friends = func(context.Context) ([]string, error) { return []string{actor}, nil }
 		day := time.Now().In(time.FixedZone("CST", 8*3600))
 		noon := time.Date(day.Year(), day.Month(), day.Day()+1, 12, 0, 0, 0, day.Location())
-		if err := f.s.SchedulePrivateChat(f.ctx, f.p, []string{actor}, noon); err != nil {
+		if _, _, err := f.s.SchedulePrivateChat(f.ctx, f.p, []string{actor}, noon, true); err != nil {
 			t.Fatal(err)
 		}
 		turn := f.turn(true, true)

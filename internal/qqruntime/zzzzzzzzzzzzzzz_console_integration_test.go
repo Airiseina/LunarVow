@@ -205,7 +205,7 @@ func TestConsoleCuratedMemoryRecallDiagnosticAndLibraryScope(t *testing.T) {
 	for i, item := range []struct {
 		actor, group string
 		visible      bool
-	}{{actor, "", true}, {other, "", false}, {actor, group, false}} {
+	}{{actor, "", false}, {other, "", false}, {actor, group, false}} {
 		f.receive(i+10, item.actor, item.group, "远足路线的终点在哪？", item.group != "", qq.GroupRoster{SenderIsFriend: true}, true)
 		turn := f.turn(false, true)
 		messages, err := f.s.PrepareContext(f.ctx, turn)
@@ -257,17 +257,17 @@ func TestConsoleManualDMAndRSIKeepRealClockAndBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	if err := f.s.SchedulePrivateChat(f.ctx, f.p, []string{actor}, now, true); err != nil {
+	if _, _, err := f.s.SchedulePrivateChat(f.ctx, f.p, []string{actor}, now, true); err != nil {
 		t.Fatal(err)
 	}
 	if f.n(`SELECT count(*) FROM events WHERE source_id=$1 AND kind='qq_dm_open' AND proactive_until>clock_timestamp()`, f.s.SourceID) != 1 {
 		t.Fatal("manual DM expired at the automatic window boundary")
 	}
-	if err := f.s.SchedulePrivateChat(f.ctx, f.p, []string{actor}, time.Now(), true); err != nil {
+	if _, _, err := f.s.SchedulePrivateChat(f.ctx, f.p, []string{actor}, time.Now(), true); err != nil {
 		t.Fatal(err)
 	}
 	if f.n(`SELECT count(*) FROM events WHERE source_id=$1 AND kind='qq_dm_open'`, f.s.SourceID) != 1 {
-		t.Fatal("manual DM bypassed cooldown")
+		t.Fatal("manual DM bypassed the global two-minute interval")
 	}
 	turn := f.turn(true, true)
 	f.finish(turn, "今天过得怎么样？")

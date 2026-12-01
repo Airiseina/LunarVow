@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -49,7 +50,7 @@ func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time, ignoreWindo
 	if err != nil {
 		return false, err
 	}
-	if s.Memory.Encoder == nil || s.Memory.Transform == nil {
+	if s.Memory.Transform == nil {
 		return progress, nil
 	}
 	// Revisit decay in bounded batches even if a quiet scope receives no new facts.
@@ -60,7 +61,10 @@ func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time, ignoreWindo
 		UPDATE memory_watermarks w SET generation=generation+1,next_review_at='infinity' FROM due WHERE w.source_id=$1 AND w.scope_key=due.scope_key`, s.SourceID, now); err != nil {
 		return progress, err
 	}
-	j := memoryJob{space: s.Memory.Encoder.Space()}
+	j := memoryJob{}
+	if s.Memory.Encoder != nil {
+		j.space = s.Memory.Encoder.Space()
+	}
 	err = s.Pool.QueryRow(ctx, `WITH pick AS (
 		SELECT w.source_id,w.scope_key,CASE WHEN compressed<>generation OR vector_space<>$2 THEN 'base'
 		   WHEN $3 AND raptor<>generation AND (NOT $4 OR graph=generation OR mod(fence,2)=0) THEN 'tree'
@@ -75,7 +79,7 @@ func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time, ignoreWindo
 		FROM pick p WHERE w.source_id=p.source_id AND w.scope_key=p.scope_key
 		RETURNING w.scope_key,w.generation,w.fence,p.kind)
 	SELECT c.scope_key,c.generation,c.fence,c.kind FROM claimed c`,
-		s.SourceID, j.space, s.Memory.Raptor, s.Memory.Graph).Scan(&j.scope, &j.generation, &j.fence, &j.kind)
+		s.SourceID, j.space, s.Memory.Raptor && j.space != "", s.Memory.Graph && j.space != "").Scan(&j.scope, &j.generation, &j.fence, &j.kind)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return progress, nil
 	}
@@ -91,6 +95,7 @@ func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time, ignoreWindo
 		err = s.buildMemory(work, now, j)
 	}
 	if err != nil {
+		slog.WarnContext(ctx, "夜间记忆整理失败", "kind", j.kind, "reason", err.Error())
 		release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		_, _ = s.Pool.Exec(release, `UPDATE memory_watermarks SET lease_until=NULL,retry_at=CASE WHEN generation=$4 THEN now()+interval '1 minute' ELSE now() END,updated_at=now()
@@ -134,6 +139,7 @@ func (s *QQStore) buildMemory(ctx context.Context, now time.Time, j memoryJob) e
 	var nav compression.Node
 	var edges []compression.Edge
 	var err error
+	fallback := false
 	if j.kind == "base" {
 		items, err = s.scopeItems(ctx, j, now)
 		if err == nil {
@@ -141,12 +147,35 @@ func (s *QQStore) buildMemory(ctx context.Context, now time.Time, j memoryJob) e
 				reviewed = append(reviewed, item.ID)
 			}
 			items, discarded = compression.Select(items, now)
-			err = fillEmbeddings(ctx, items, embed)
+			if s.Memory.Encoder == nil {
+				fallback = true
+			} else {
+				vectorErr := fillEmbeddings(ctx, items, embed)
+				if vectorErr != nil {
+					if ctx.Err() != nil || !active(ctx) {
+						return context.Canceled
+					}
+					fallback = true
+				}
+			}
+			if fallback {
+				slog.WarnContext(ctx, "向量模型不可用，本次记忆整理跳过聚类并直接刷新 L3 画像")
+				j.space = ""
+				var recent []compression.Item
+				recent, err = s.navigationItems(ctx, j, now, discarded)
+				if err == nil && len(recent) > 0 {
+					var input []compression.Node
+					for _, i := range recent {
+						input = append(input, compression.Node{Body: i.Key + "：" + i.Body, Evidence: []int64{i.ID}, Topics: []string{i.Topic}})
+					}
+					nav, err = compression.Navigation(ctx, input, analyze)
+				}
+			}
 		}
-		if err == nil {
+		if err == nil && !fallback {
 			leaves, err = compression.Leaves(ctx, items, analyze)
 		}
-		if err == nil {
+		if err == nil && !fallback {
 			var previous []compression.Node
 			previous, err = s.untouchedSummaries(ctx, j, reviewed, 16-len(leaves))
 			if err == nil && len(leaves)+len(previous) > 0 {
@@ -200,7 +229,12 @@ func (s *QQStore) buildMemory(ctx context.Context, now time.Time, j memoryJob) e
 		// Rebuild only clusters touched by this batch. A remaining member of a
 		// replaced cluster will be selected again until it has a current summary.
 		if _, err = tx.Exec(ctx, `DELETE FROM topic_summaries d WHERE source_id=$1 AND scope_key=$2
-			AND (evidence && coalesce($3::bigint[],'{}') OR NOT (`+nightSummaryAllowed+`))`, s.SourceID, j.scope, reviewed); err != nil {
+			AND (evidence && coalesce($3::bigint[],'{}') OR NOT (`+nightSummaryAllowed+`))`, s.SourceID, j.scope, func() []int64 {
+			if fallback {
+				return nil
+			}
+			return reviewed
+		}()); err != nil {
 			return err
 		}
 		if _, err = tx.Exec(ctx, `UPDATE topic_summaries SET generation=$3 WHERE source_id=$1 AND scope_key=$2 AND generation<>$3`, s.SourceID, j.scope, generation); err != nil {
@@ -212,6 +246,9 @@ func (s *QQStore) buildMemory(ctx context.Context, now time.Time, j memoryJob) e
 			}
 		}
 		for _, i := range items {
+			if fallback {
+				break
+			}
 			if _, err = tx.Exec(ctx, `INSERT INTO memory_embeddings(memory_id,revision,space,embedding) VALUES($1,$2,$3,$4) ON CONFLICT(memory_id) DO UPDATE
 				SET revision=excluded.revision,space=excluded.space,embedding=excluded.embedding`, i.ID, i.Revision, j.space, i.Vector); err != nil {
 				return err
@@ -250,11 +287,22 @@ func (s *QQStore) buildMemory(ctx context.Context, now time.Time, j memoryJob) e
 	update := map[string]string{"base": `compressed=generation,raptor=0,graph=0,vector_space=$3,
 		next_review_at=CASE WHEN EXISTS(SELECT 1 ` + pendingNightFacts + `) THEN $4 ELSE coalesce(
 			(SELECT min(m.review_after) FROM user_memories m WHERE ` + nightEligible + `), 'infinity') END`, "tree": "raptor=generation", "graph": "graph=generation"}[j.kind]
+	if j.kind == "base" && fallback {
+		update = "compressed=generation,raptor=0,graph=0,vector_space=$3,next_review_at=$4"
+	}
 	args := []any{s.SourceID, j.scope}
 	if j.kind == "base" {
-		args = append(args, j.space, now)
+		reviewAt := now
+		if fallback {
+			reviewAt = now.AddDate(0, 0, 7)
+		}
+		args = append(args, j.space, reviewAt)
 	}
-	if _, err = tx.Exec(ctx, "UPDATE memory_watermarks SET "+update+",lease_until=NULL,updated_at=now(),retry_at='-infinity' WHERE source_id=$1 AND scope_key=$2", args...); err != nil {
+	retry := "'-infinity'::timestamptz"
+	if fallback && s.Memory.Encoder != nil {
+		retry = "now()+interval '1 minute'"
+	}
+	if _, err = tx.Exec(ctx, "UPDATE memory_watermarks SET "+update+",lease_until=NULL,updated_at=now(),retry_at="+retry+" WHERE source_id=$1 AND scope_key=$2", args...); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -492,4 +540,35 @@ func (s *QQStore) stageTrajectories(ctx context.Context, now time.Time) (bool, e
 		}
 	}
 	return len(batch) > 0 || archived > 0 || replyTag.RowsAffected() > 0 || expiredReplies.RowsAffected() > 0 || tag.RowsAffected() > 0, tx.Commit(ctx)
+}
+
+// Keep navigation independent of vector availability, with the same SQL admission and scope.
+func (s *QQStore) navigationItems(ctx context.Context, j memoryJob, now time.Time, discarded []int64) ([]compression.Item, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT m.id,m.fact_key,m.full_body,m.valid_from,m.hits,coalesce(tm.topic_id::text,'')
+  FROM memory_fact_contents m LEFT JOIN qq_topic_members tm ON tm.event_id=m.source_event_id
+  WHERE `+nightEligible+` AND NOT(m.id=ANY(coalesce($3::bigint[],'{}'))) ORDER BY m.valid_from DESC,m.id DESC LIMIT 80`, s.SourceID, j.scope, discarded)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []compression.Item
+	for rows.Next() {
+		var i compression.Item
+		if err = rows.Scan(&i.ID, &i.Key, &i.Body, &i.Created, &i.Hits, &i.Topic); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	kept, _ := compression.Select(items, now)
+	kept = kept[:min(20, len(kept))]
+	slices.SortStableFunc(kept, func(a, b compression.Item) int {
+		if v := strings.Compare(a.Topic, b.Topic); v != 0 {
+			return v
+		}
+		return a.Created.Compare(b.Created)
+	})
+	return kept, nil
 }

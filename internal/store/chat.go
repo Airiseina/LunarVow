@@ -10,6 +10,7 @@ import (
 	"lunarvow/internal/model"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/task"
+	"lunarvow/internal/worker/sticker"
 )
 
 type Turn struct {
@@ -24,6 +25,7 @@ type Turn struct {
 	Proactive                bool
 	ParticipationScore       int
 	ParticipationDetail      string
+	SendMedia                bool
 	received                 time.Time
 	topic                    topicReference
 }
@@ -250,6 +252,7 @@ func (s *QQStore) TurnRunning(ctx context.Context, t *Turn) bool {
 	return err == nil && running
 }
 func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p qq.Policy) error {
+	text, stickerQuery := sticker.ExtractIntent(text)
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -265,7 +268,7 @@ func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p 
 			return err
 		}
 		if epoch != t.MemoryEpoch {
-			text = ""
+			text, stickerQuery = "", ""
 			code = "memory_scope_changed"
 		}
 	}
@@ -279,7 +282,7 @@ func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p 
 	if err != nil {
 		return err
 	}
-	if status != "expired" && text != "" && p.CanSend(t.Message.Kind, t.Message.Group) {
+	if status != "expired" && (text != "" || (code == "" && p.SendMedia && stickerQuery != "")) && p.CanSend(t.Message.Kind, t.Message.Group) {
 		if allowed, err := s.replyAllowed(ctx, tx, t.Message.Kind, t.Message.Actor, t.Message.Group, p.AdminID, p.CheckText(text)); err != nil || !allowed {
 			if err != nil {
 				return err
@@ -303,11 +306,14 @@ func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p 
 		if p.SendMedia && status == "completed" && t.Message.Actor != "anonymous" {
 			if err = pgx.BeginFunc(ctx, tx, func(choice pgx.Tx) error {
 				var pickErr error
-				meta.MediaID, meta.MediaVersion, pickErr = s.chooseSticker(ctx, choice, t, text)
+				meta.MediaID, meta.MediaVersion, pickErr = s.chooseStickerByQuery(ctx, choice, t, stickerQuery)
 				return pickErr
 			}); err != nil {
 				meta.MediaID, meta.MediaVersion = 0, 0
 			}
+		}
+		if text == "" && meta.MediaID == 0 {
+			return tx.Commit(ctx)
 		}
 		if err = s.enqueue(ctx, tx, t.Message, t.Event, t.Thread, t.ID, text, t.Deadline, meta); err != nil {
 			return err

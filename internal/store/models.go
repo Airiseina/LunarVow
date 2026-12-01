@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"lunarvow/internal/memory/retriever"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"lunarvow/internal/model"
@@ -158,4 +161,24 @@ func (s Models) Calls(ctx context.Context) ([]model.Record, error) {
 		list = append(list, r)
 	}
 	return list, rows.Err()
+}
+
+// ObserveRetrieval writes usage after remote IO, even if the request deadline expired.
+func (s Models) ObserveRetrieval(remote retriever.Remote, target model.Target, revision int64) retriever.Remote {
+	remote.Audit = func(ctx context.Context, role string, started time.Time, callErr error) {
+		finished := time.Now()
+		db, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		code := model.Code(callErr)
+		var failure retriever.ProviderError
+		if errors.As(callErr, &failure) {
+			code = failure.Error()
+		}
+		_, err := s.Pool.Exec(db, `INSERT INTO model_calls(revision_id,role,provider,model,purpose,attempt,state,error_code,started_at,finished_at)
+    VALUES(NULLIF($1,0),$2,$3,$4,$2,1,CASE WHEN $5='' THEN 'ok' ELSE 'error' END,NULLIF($5,''),$6,$7)`, revision, role, target.Provider, remote.Model, code, started, finished)
+		if err != nil {
+			slog.WarnContext(ctx, "检索模型用量记录失败", "role", role, "reason", "数据库写入失败")
+		}
+	}
+	return remote
 }

@@ -19,11 +19,13 @@ type Worker struct {
 	Policy   qq.Policy
 	Friends  func(context.Context) ([]string, error)
 	Download func(context.Context, qq.Segment) ([]byte, error)
+	ReadFile readFile
 	Log      *slog.Logger
 	RSI      *store.RSI
 }
 
 func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
+	t.SendMedia = w.Policy.SendMedia
 	run, stop := context.WithTimeout(ctx, 50*time.Second)
 	if t.Deadline != nil {
 		withDeadline, cancelDeadline := context.WithDeadline(run, *t.Deadline)
@@ -42,11 +44,14 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 		}
 	}
 	var input []model.Message
+	var files map[string]string
 	if err == nil && permitted {
 		cancel()
-		w.analyzeMemory(run, ledger, t)
-		db, cancel = context.WithTimeout(run, 5*time.Second)
+		files = w.readFiles(run, ledger, t)
+		w.analyzeMemory(run, ledger, t, files)
+		db, cancel = context.WithTimeout(run, 8*time.Second)
 		input, err = ledger.PrepareContext(db, t)
+		input = withFileContext(input, files)
 		if len(input) > 0 && t.Proactive && t.Message.Kind == "group" {
 			input = append([]model.Message{{Role: "system", Text: "你正在像真人群友一样旁听最近十分钟的聊天。参与分只作参考，由你自主决定是否接话。只挑真正感兴趣或能自然接茬的一点简短回应；话题已聊完、属于他人对话或插嘴生硬时，只输出「保持沉默」。"}}, input...)
 		}
@@ -130,7 +135,7 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 	}
 }
 
-func (w Worker) analyzeMemory(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
+func (w Worker) analyzeMemory(ctx context.Context, ledger *store.QQStore, t *store.Turn, files map[string]string) {
 	for ctx.Err() == nil {
 		call, stop := context.WithTimeout(ctx, 20*time.Second)
 		x, err := ledger.ClaimTurnExtraction(call, "chat-memory:"+t.ID, t)
@@ -152,6 +157,9 @@ func (w Worker) analyzeMemory(ctx context.Context, ledger *store.QQStore, t *sto
 			case <-timer.C:
 			}
 			continue
+		}
+		if text := files[x.Event]; text != "" {
+			x.Input.Attachments = []string{text}
 		}
 		x.Decision, err = w.Gateway.AnalyzeMemory(call, x.Event, x.Input, func(c context.Context) bool { return ledger.ExtractionActive(c, x) })
 		stop()

@@ -22,7 +22,7 @@ func RunMemory(ctx context.Context, ledger NightMemory, log *slog.Logger) {
 			progress, err := ledger.RunMemoryBatch(work, now)
 			stop()
 			if err != nil && ctx.Err() == nil {
-				log.Warn("夜间记忆整理延后", "code", "memory_batch_incomplete")
+				log.Warn("夜间记忆整理延后", "code", "memory_batch_incomplete", "reason", err.Error())
 			}
 			if err == nil && progress {
 				next = 250 * time.Millisecond

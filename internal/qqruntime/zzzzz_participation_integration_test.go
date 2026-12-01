@@ -306,7 +306,7 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 	if !noon.After(local) {
 		noon = noon.AddDate(0, 0, 1)
 	}
-	if err := ledger.SchedulePrivateChat(ctx, p, []string{friendOnlyInGroup, justBelow}, noon); err != nil {
+	if _, _, err := ledger.SchedulePrivateChat(ctx, p, []string{friendOnlyInGroup, justBelow}, noon, true); err != nil {
 		t.Fatal(err)
 	}
 	opener := turn(true, true)
@@ -320,7 +320,7 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 		t.Fatal("a 60-point friend who never sent a DM did not receive the opener")
 	}
 	confirm(d)
-	if err := ledger.SchedulePrivateChat(ctx, p, []string{friendOnlyInGroup, justBelow}, noon); err != nil {
+	if _, _, err := ledger.SchedulePrivateChat(ctx, p, []string{friendOnlyInGroup, justBelow}, noon, true); err != nil {
 		t.Fatal(err)
 	}
 	if count(`SELECT count(*) FROM events WHERE source_id=$1 AND kind='qq_dm_open'`, ledger.SourceID) != 1 {
@@ -344,7 +344,7 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 	}
 	finish(x, "")
 
-	// One collection setting covers both faces and images, even if it predates image capture.
+	// Collection is global; the conversation entry is only a send exception.
 	exec(`INSERT INTO qq_media_scopes(thread_id,collect,send) SELECT id,true,true FROM threads WHERE logical_key=$1`, groupKey)
 	face := qq.Segment{Type: "face", Data: map[string]string{"id": "88"}}
 	received := makeMessage(user, group, "", "", false, face)
@@ -402,7 +402,7 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 	if err != nil || job == nil || !strings.HasPrefix(job.Data, "data:image/png;base64,") || !ledger.StickerVisionActive(ctx, job) {
 		t.Fatalf("authorized local image was not eligible for vision: %v", err)
 	}
-	if err := ledger.CompleteStickerVision(ctx, job, "安慰", nil); err != nil {
+	if err := ledger.CompleteStickerVision(ctx, job, `{"is_meme":true,"tags":["安慰"],"description":"通用表情"}`, nil); err != nil {
 		t.Fatal(err)
 	}
 	if count(`SELECT count(*) FROM qq_media_items WHERE id=$1 AND tag='安慰' AND state='ready' AND vision_suggestion='安慰'`, job.ID) != 1 {
@@ -413,15 +413,15 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 	if err := library.SetStickerScope(ctx, "group", secondGroup, false, true); err != nil {
 		t.Fatal(err)
 	}
-	accept(makeMessage(user, secondGroup, "好消息，我通过了考试", "", true), true)
-	finish(turn(false, true), "恭喜你！")
+	accept(makeMessage(user, secondGroup, "来张安慰表情包", "", true), true)
+	finish(turn(false, true), "抱抱你！[[sticker:安慰]]")
 	d = claim()
-	if d.MediaID != 0 {
-		t.Fatal("a conversation's collected sticker escaped into a different group")
+	if d.MediaID == 0 || bytes.Contains(d.Payload, []byte("[[sticker:")) {
+		t.Fatal("approved public sticker was not shared cleanly across conversations")
 	}
 	confirm(d)
-	accept(makeMessage(user, group, "好消息，我通过了考试", "", true), true)
-	finish(turn(false, true), "恭喜你！")
+	accept(makeMessage(user, group, "发个安慰表情包", "", true), true)
+	finish(turn(false, true), "抱抱！[[sticker:安慰]]")
 	d = claim()
 	segment, err := ledger.StickerSegment(ctx, d, p)
 	if err != nil || !bytes.Contains(segment, []byte("base64://")) || d.MediaID == 0 {
@@ -430,8 +430,16 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 	accept(makeMessage(user, "", "关闭配图", "", false), true)
 	finish(turn(false, true), "好呀，先聊文字。")
 	confirm(claim())
+	if segment, err = ledger.StickerSegment(ctx, d, p); len(segment) == 0 || err != nil {
+		t.Fatalf("ordinary chat changed the media switch: %v", err)
+	}
+	relations := store.Relations{Pool: pool, Account: account}
+	optedOut := true
+	if err = relations.SetControls(ctx, user, &optedOut, nil, nil, "admin:"+admin); err != nil {
+		t.Fatal(err)
+	}
 	if segment, err = ledger.StickerSegment(ctx, d, p); len(segment) != 0 || err != nil {
-		t.Fatalf("pending sticker ignored per-user opt-out: %v", err)
+		t.Fatalf("administrator opt-out was ignored: %v", err)
 	}
 	accept(makeMessage(user, "", "开启配图", "", false), true)
 	finish(turn(false, true), "遇到合适的再发给你。")

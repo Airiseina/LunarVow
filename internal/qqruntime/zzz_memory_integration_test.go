@@ -220,7 +220,7 @@ func TestA5MemoryScopesRevocationAndSummary(t *testing.T) {
 	finish(x, "")
 	put(actor, "", "私有资料内容是什么？")
 	x, msg = turn()
-	contextCheck(msg, "LOCAL_ARTIFACT_BODY", "")
+	contextCheck(msg, "", "LOCAL_ARTIFACT_BODY")
 	finish(x, "资料读到了")
 	drain()
 

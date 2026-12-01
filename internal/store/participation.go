@@ -59,7 +59,7 @@ func (s *QQStore) adminParticipation(ctx context.Context, tx pgx.Tx, m qq.Messag
 	}
 	switch words[1] {
 	case "help":
-		return true, s.participationReply(ctx, tx, m, event, thread, "管理员命令：\n/bot status\n/bot stop [dm|group QQ号或群号]\n/bot relation <QQ号> [分数|刷屏|辱骂|恢复|禁图|开图|禁主动|开主动]\n/bot group <群号> [分数|恢复|静默|解除静默]\n/bot todo <add|list|done>\n/bot interest <add|list|remove>\n/bot trigger <memory|group|dm|rsi>\n引用消息后发送 收藏表情：标签")
+		return true, s.participationReply(ctx, tx, m, event, thread, "管理员命令：\n/bot status\n/bot stop [dm|group QQ号或群号]\n/bot relation <QQ号> [分数|刷屏|辱骂|恢复|禁图|开图|禁主动|开主动]\n/bot group <群号> [分数|恢复|静默|解除静默]\n/bot todo <add|list|done>\n/bot interest <add|list|remove>\n/bot trigger <memory|group|dm|rsi>\n引用消息后发送 收藏表情：标签1 标签2 | 可选描述")
 	case "stop":
 		target := thread
 		if len(words) == 4 && (words[2] == "dm" || words[2] == "group") && qq.ID(words[3]).Positive() {
@@ -76,10 +76,14 @@ func (s *QQStore) adminParticipation(ctx context.Context, tx pgx.Tx, m qq.Messag
 	case "status":
 		return true, s.participationReply(ctx, tx, m, event, thread, "服务正常。管理面板可查看模型、记忆与任务状态。")
 	case "trigger":
-		if len(words) != 3 || !validTrigger(words[2]) {
-			return true, s.participationReply(ctx, tx, m, event, thread, "格式为 /bot trigger <memory|group|dm|rsi>。")
+		target := ""
+		if len(words) == 4 && words[2] == "dm" && qq.ID(words[3]).Positive() {
+			target = words[3]
 		}
-		if _, err := queueAdminTrigger(ctx, tx, s.SourceID, words[2], m.Actor, event); err != nil {
+		if len(words) < 3 || len(words) > 4 || !validTrigger(words[2]) || len(words) == 4 && target == "" {
+			return true, s.participationReply(ctx, tx, m, event, thread, "格式为 /bot trigger <memory|group|dm|rsi> [dm 可选好友QQ]。")
+		}
+		if _, err := queueAdminTrigger(ctx, tx, s.SourceID, words[2], m.Actor, event, target); err != nil {
 			return true, err
 		}
 		return true, s.participationReply(ctx, tx, m, event, thread, "已触发 "+words[2]+"，完成后回报结果。")

@@ -12,22 +12,29 @@ import (
 func validTrigger(kind string) bool {
 	return kind == "memory" || kind == "group" || kind == "dm" || kind == "rsi"
 }
-func queueAdminTrigger(ctx context.Context, tx pgx.Tx, source, kind, actor, event string) (int64, error) {
+func queueAdminTrigger(ctx context.Context, tx pgx.Tx, source, kind, actor, event string, target ...string) (int64, error) {
 	if !validTrigger(kind) {
 		return 0, errors.New("unknown trigger")
 	}
+	selected := ""
+	if len(target) > 0 {
+		selected = target[0]
+	}
+	if selected != "" && (kind != "dm" || !qq.ID(selected).Positive()) {
+		return 0, InputError("请选择有效的好友 QQ")
+	}
 	var id int64
-	err := tx.QueryRow(ctx, `INSERT INTO admin_triggers(source_id,kind,actor,event_id) VALUES($1,$2,$3,NULLIF($4,'')::uuid)
-		ON CONFLICT(event_id) DO UPDATE SET event_id=excluded.event_id RETURNING id`, source, kind, actor, event).Scan(&id)
+	err := tx.QueryRow(ctx, `INSERT INTO admin_triggers(source_id,kind,actor,event_id,target_actor) VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5)
+		ON CONFLICT(event_id) DO UPDATE SET event_id=excluded.event_id RETURNING id`, source, kind, actor, event, selected).Scan(&id)
 	return id, err
 }
-func (s *QQStore) QueueAdminTrigger(ctx context.Context, kind, actor string) (int64, error) {
+func (s *QQStore) QueueAdminTrigger(ctx context.Context, kind, actor string, target ...string) (int64, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback(ctx)
-	id, err := queueAdminTrigger(ctx, tx, s.SourceID, kind, actor, "")
+	id, err := queueAdminTrigger(ctx, tx, s.SourceID, kind, actor, "", target...)
 	if err != nil {
 		return 0, err
 	}
@@ -35,8 +42,8 @@ func (s *QQStore) QueueAdminTrigger(ctx context.Context, kind, actor string) (in
 }
 
 type AdminTrigger struct {
-	ID, Fence   int64
-	Kind, Event string
+	ID, Fence           int64
+	Kind, Event, Target string
 }
 
 func (s *QQStore) ClaimAdminTrigger(ctx context.Context) (*AdminTrigger, error) {
@@ -44,7 +51,7 @@ func (s *QQStore) ClaimAdminTrigger(ctx context.Context) (*AdminTrigger, error) 
 	err := s.Pool.QueryRow(ctx, `WITH pick AS (SELECT id FROM admin_triggers WHERE source_id=$1 AND
 		(state='queued' OR state='running' AND lease_until<now()) ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
 		UPDATE admin_triggers t SET state='running',lease_until=now()+interval '5 minutes',fence=fence+1 FROM pick p
-		WHERE t.id=p.id RETURNING t.id,t.fence,t.kind,coalesce(t.event_id::text,'')`, s.SourceID).Scan(&t.ID, &t.Fence, &t.Kind, &t.Event)
+		WHERE t.id=p.id RETURNING t.id,t.fence,t.kind,coalesce(t.event_id::text,''),t.target_actor`, s.SourceID).Scan(&t.ID, &t.Fence, &t.Kind, &t.Event, &t.Target)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

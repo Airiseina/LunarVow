@@ -22,6 +22,7 @@ import (
 	"lunarvow/internal/redline"
 	"lunarvow/internal/router"
 	"lunarvow/internal/scheduler"
+	"lunarvow/internal/storage"
 	"lunarvow/internal/store"
 	"lunarvow/internal/task"
 	"lunarvow/internal/worker/chat"
@@ -38,6 +39,7 @@ type Runtime struct {
 	Lookup     task.Lookup
 	AdminID    string
 	Memory     store.MemoryServices
+	Blobs      storage.BlobStore
 	RSI        *store.RSI
 	searchFlow *search.Flow
 }
@@ -61,6 +63,7 @@ func (r Runtime) Run(ctx context.Context) {
 			if ledger != nil {
 				ledger.AdminID = r.AdminID
 				ledger.Memory = r.Memory
+				ledger.Blobs = r.Blobs
 				ledger.RSI = r.RSI
 				ledger.Memory.ClassifyConversations = r.Chat != nil
 				if err := ledger.ConfigurePrivateChat(attempt, r.Policy); err != nil {
@@ -238,6 +241,8 @@ func (r Runtime) labelSticker(ctx context.Context, ledger *store.QQStore) {
 		cancel()
 		return
 	}
+	cancel()
+	db, cancel = context.WithTimeout(ctx, 12*time.Second)
 	job, err := ledger.ClaimStickerVision(db)
 	cancel()
 	if err != nil || job == nil {
@@ -360,7 +365,7 @@ func (r Runtime) chatLoop(ctx context.Context, ledger *store.QQStore, allowProac
 	worker := "chat:" + rand.Text()
 	imageClient := &http.Client{Timeout: 8 * time.Second}
 	defer imageClient.CloseIdleConnections()
-	generator := chat.Worker{Gateway: r.Chat, Policy: r.Policy, Friends: r.Client.FriendIDs, Log: r.Log, RSI: r.RSI,
+	generator := chat.Worker{ReadFile: r.Client.TextFile, Gateway: r.Chat, Policy: r.Policy, Friends: r.Client.FriendIDs, Log: r.Log, RSI: r.RSI,
 		Download: func(ctx context.Context, ref qq.Segment) ([]byte, error) {
 			return sticker.Download(ctx, imageClient, ref, r.Client.ImageURL)
 		}}
@@ -445,13 +450,24 @@ func (r Runtime) sendLoop(ctx context.Context, ledger *store.QQStore) {
 		} else if !active {
 			code = "task_revision_revoked"
 		} else if decoder.Decode(&params) == nil {
+			mediaReady := false
 			if segments, ok := params["message"].([]any); ok && delivery.MediaID != 0 {
 				media, cancel := context.WithTimeout(ctx, time.Second)
 				segment, err := ledger.StickerSegment(media, delivery, r.Policy)
 				cancel()
 				if err == nil && len(segment) != 0 {
+					mediaReady = true
+					if delivery.Text == "" {
+						segments = nil
+					}
 					params["message"] = append(segments, segment)
 				}
+			}
+			if delivery.MediaID != 0 && delivery.Text == "" && !mediaReady {
+				db, cancel := context.WithTimeout(ctx, 2*time.Second)
+				_ = ledger.Finish(db, delivery.ActionID, delivery.Fence, "not_sent", "media_unavailable", "")
+				cancel()
+				continue
 			}
 			send, cancel := context.WithDeadline(ctx, *delivery.ExpiresAt)
 			response, attempted, err := r.Client.Send(send, delivery.Operation, params, "action:"+delivery.ActionID)

@@ -23,10 +23,14 @@ type Relations struct {
 }
 
 type FriendScore struct {
-	MediaOptout     bool `json:"media_optout"`
-	ProactiveOptout bool `json:"proactive_optout"`
-	ID              string
-	Score           int
+	ProactiveSuspended bool       `json:"proactive_suspended"`
+	UnansweredCount    int        `json:"unanswered_proactive_count"`
+	NextProactiveAfter *time.Time `json:"next_proactive_after"`
+	LastGroupActive    *time.Time `json:"last_group_active_at"`
+	MediaOptout        bool       `json:"media_optout"`
+	ProactiveOptout    bool       `json:"proactive_optout"`
+	ID                 string
+	Score              int
 }
 
 type GroupScore struct {
@@ -65,7 +69,7 @@ func (r Relations) Available(ctx context.Context) (bool, error) {
 }
 
 func (r Relations) Friends(ctx context.Context, selected string) ([]FriendScore, error) {
-	rows, err := r.Pool.Query(ctx, `SELECT r.media_optout,r.proactive_optout,r.actor_id,r.score FROM qq_relations r JOIN sources s ON s.id=r.source_id
+	rows, err := r.Pool.Query(ctx, `SELECT r.proactive_suspended,r.unanswered_proactive_count,r.next_proactive_after,r.last_group_active_at,r.media_optout,r.proactive_optout,r.actor_id,r.score FROM qq_relations r JOIN sources s ON s.id=r.source_id
       WHERE s.kind='qq_onebot11' AND s.account_id=$1 AND r.actor_id<>$1
       ORDER BY (r.actor_id=$2) DESC,r.last_interaction_at DESC NULLS LAST,r.actor_id LIMIT 50`,
 		r.Account, selected)

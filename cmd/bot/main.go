@@ -26,6 +26,7 @@ import (
 	"lunarvow/internal/qq"
 	"lunarvow/internal/qqruntime"
 	"lunarvow/internal/scheduler"
+	"lunarvow/internal/storage"
 	"lunarvow/internal/store"
 	"lunarvow/internal/task"
 	"lunarvow/internal/trace"
@@ -178,17 +179,37 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	mem := store.MemoryServices{Raptor: cfg.Memory.StructuredIndex.Raptor, Graph: cfg.Memory.StructuredIndex.Graph,
 		Transform: gateway.TransformMemory, CheckModel: gateway.CheckMemoryModel}
 	if cfg.Memory.Embedding.URL != "" {
-		mem.Encoder = retriever.Remote{Endpoint: cfg.Memory.Embedding, Client: client, Key: os.Getenv("LUNARVOW_MEMORY_EMBEDDING_API_KEY")}
+		mem.Encoder = modelStore.ObserveRetrieval(retriever.Remote{Endpoint: cfg.Memory.Embedding, Client: client, Key: os.Getenv("LUNARVOW_MEMORY_EMBEDDING_API_KEY")}, model.Target{Provider: "deployment", Model: cfg.Memory.Embedding.Model}, 0)
 	}
 	if cfg.Memory.Reranker.URL != "" {
-		mem.Reranker = retriever.Remote{Endpoint: cfg.Memory.Reranker, Client: client, Key: os.Getenv("LUNARVOW_MEMORY_RERANKER_API_KEY")}
+		mem.Reranker = modelStore.ObserveRetrieval(retriever.Remote{Endpoint: cfg.Memory.Reranker, Client: client, Key: os.Getenv("LUNARVOW_MEMORY_RERANKER_API_KEY")}, model.Target{Provider: "deployment", Model: cfg.Memory.Reranker.Model}, 0)
 	}
 
+	gateway.Retrieval = func(ctx context.Context, role string, target model.Target) (retriever.Remote, error) {
+		if target.Provider != "" {
+			return providerStore.RetrievalRemote(ctx, role, target, 0, client)
+		}
+		var remote retriever.Remote
+		var ok bool
+		if role == "embedding" {
+			remote, ok = mem.Encoder.(retriever.Remote)
+		} else {
+			remote, ok = mem.Reranker.(retriever.Remote)
+		}
+		if !ok {
+			return remote, model.Failure{Code: "未配置部署端点"}
+		}
+		return remote, nil
+	}
 	mem.Resolve = providerStore.MemoryResolver(mem, client)
+	var blobs storage.BlobStore = storage.PGBlobStore{Pool: pool}
+	if cfg.Storage.SeaweedFS.FilerURL != "" {
+		blobs = storage.SeaweedFSBlobStore{FilerURL: cfg.Storage.SeaweedFS.FilerURL, Prefix: cfg.Storage.SeaweedFS.Prefix, NapCatBase: cfg.Storage.SeaweedFS.NapCatURL, Client: client}
+	}
 	options := transport.Options{
 		Models:    &transport.ModelAdmin{Store: modelStore, Gateway: gateway, Providers: names, Sources: providerStore},
 		Tasks:     &store.Tasks{Pool: pool},
-		Library:   &store.Library{Pool: pool, Account: cfg.QQ.AccountID},
+		Library:   &store.Library{Pool: pool, Account: cfg.QQ.AccountID, Blobs: blobs, Memory: mem},
 		Relations: &store.Relations{Pool: pool, Account: cfg.QQ.AccountID, QQAdminID: cfg.QQ.AdminID},
 		Plugins:   plugins,
 		RSI:       rsiService,
@@ -229,7 +250,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 			defer close(qqDone)
 			qqruntime.Runtime{
 				Client: qqClient, Pool: pool, Policy: policy, Log: log, Chat: gateway, Lookup: lookup, Memory: mem,
-				AdminID: cfg.QQ.AdminID, RSI: rsiService,
+				AdminID: cfg.QQ.AdminID, RSI: rsiService, Blobs: blobs,
 			}.Run(qqCtx)
 		}()
 		defer func() { stopQQ(); <-qqDone }()

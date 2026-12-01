@@ -10,11 +10,10 @@ import (
 	"lunarvow/internal/qq"
 )
 
-// A quoted bookmark authorizes just that asset. Automatic collection needs the
-// current conversation grant and at least one visible origin at claim and commit.
+// Explicit bookmarks remain collectable independently of the global automatic switch.
 const captureAllowed = `m.state<>'revoked' AND m.platform_ref->>'type'='image'
-	AND (m.tag<>'' OR EXISTS(SELECT FROM qq_media_scopes s WHERE s.thread_id=m.thread_id AND s.collect))
-	AND EXISTS(SELECT FROM qq_media_origins o WHERE o.media_id=m.id AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=o.event_id))`
+ AND (m.tag<>'' OR (SELECT auto_collect FROM sticker_global_config))
+ AND EXISTS(SELECT FROM qq_media_origins o WHERE o.media_id=m.id AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=o.event_id))`
 
 func (s *QQStore) CaptureSticker(ctx context.Context, download func(context.Context, qq.Segment) ([]byte, error)) (bool, error) {
 	var id, revision int64
@@ -43,12 +42,18 @@ func (s *QQStore) CaptureSticker(ctx context.Context, download func(context.Cont
 	if err != nil {
 		return false, err
 	}
+	blob, err := putSticker(ctx, (Library{Pool: s.Pool, Blobs: s.Blobs}).blobStore(), clean)
+	if err != nil {
+		return false, err
+	}
+	defer (Library{Pool: s.Pool, Account: s.Account, Blobs: s.Blobs}).cleanupStickerBlob(ctx, blob.backend, blob.key)
+	defer blob.release()
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback(ctx)
-	// Blob imports, revocations and GC take the same lock before locking an item.
+	// The upload has completed; only metadata is changed in this transaction.
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(64021)`); err != nil {
 		return false, err
 	}
@@ -56,11 +61,7 @@ func (s *QQStore) CaptureSticker(ctx context.Context, download func(context.Cont
 	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM qq_media_items m WHERE id=$1 AND source_id=$2 AND revision=$3 AND capture_attempts=$4 AND `+captureAllowed+` FOR UPDATE OF m)`, id, s.SourceID, revision, attempt).Scan(&live); err != nil || !live {
 		return false, err
 	}
-	digest, err := saveStickerBlob(ctx, tx, clean)
-	if err != nil {
-		return false, err
-	}
-	if _, err = tx.Exec(ctx, `UPDATE qq_media_items SET blob_sha=$2,platform_ref=NULL,revision=revision+1,vision_state='queued' WHERE id=$1`, id, digest); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE qq_media_items SET blob_sha=NULLIF($2,''),storage_backend=$3,storage_key=$4,platform_ref=NULL,revision=revision+1,vision_state='queued',state='pending' WHERE id=$1`, id, blob.pgSHA, blob.backend, blob.key); err != nil {
 		return false, err
 	}
 	if err = tx.Commit(ctx); err != nil {

@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"log/slog"
+	"math"
+	"math/rand/v2"
 	"strconv"
 	"time"
 
@@ -106,68 +108,173 @@ func (s *QQStore) adminRelation(ctx context.Context, tx pgx.Tx, m qq.Message, ev
 	return reply(fmt.Sprintf("已记录好感分调整。当前 %d 分。", score))
 }
 
-// SchedulePrivateChat takes a fresh, authenticated OneBot friend snapshot.
-// A user may reach the threshold through group interactions alone.
-func (s *QQStore) SchedulePrivateChat(ctx context.Context, p qq.Policy, friends []string, now time.Time, ignoreWindow ...bool) error {
-	local := now.In(time.FixedZone("Beijing", 8*60*60))
-	if !p.ProactiveDM || len(friends) == 0 || (!(len(ignoreWindow) > 0 && ignoreWindow[0]) && (local.Hour() < 9 || local.Hour() >= 21)) {
-		return nil
+// SchedulePrivateChat uses an authenticated friend snapshot; all state changes are short SQL transactions.
+func (s *QQStore) SchedulePrivateChat(ctx context.Context, p qq.Policy, friends []string, now time.Time, manualFlag ...bool) (string, string, error) {
+	manual := len(manualFlag) > 0 && manualFlag[0]
+	if !p.ProactiveDM {
+		return "", "全站主动私聊已关闭（部署开关）", nil
+	}
+	cfg, err := readDMConfig(ctx, s.Pool)
+	if err != nil {
+		return "", "", err
+	}
+	if !cfg.Enabled {
+		return "", "全站主动私聊已关闭（面板开关）", nil
+	}
+	end, inside := cfg.window(now)
+	if !manual && !inside {
+		return "", "当前不在主动私聊作息窗内", nil
+	}
+	// Initial eligibility receives one persisted sliding delay, rather than redrawing it each tick.
+	if !manual {
+		if _, err = s.Pool.Exec(ctx, `UPDATE qq_relations r SET next_proactive_after=
+    greatest($3,coalesce(r.last_interaction_at,'-infinity'::timestamptz)+CASE WHEN score>=90 THEN $4::int WHEN score>=80 THEN $5::int ELSE $6::int END*interval '1 hour')+
+    ($7::int+random()*($8::int-$7::int))*interval '1 minute'
+    WHERE source_id=$1 AND actor_id=ANY($2::text[]) AND score>=60 AND NOT proactive_optout AND NOT proactive_suspended AND next_proactive_after IS NULL`, s.SourceID, friends, now, cfg.Cooldown90Hours, cfg.Cooldown80Hours, cfg.Cooldown60Hours, cfg.JitterMinMinutes, cfg.JitterMaxMinutes); err != nil {
+			return "", "", err
+		}
 	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	defer tx.Rollback(ctx)
+	skip := func(reason string) (string, string, error) { return "", reason, tx.Commit(ctx) }
 	var locked bool
-	if err = tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1,604))`, s.SourceID).Scan(&locked); err != nil || !locked {
-		return err
+	if err = tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1,604))`, s.SourceID).Scan(&locked); err != nil {
+		return "", "", err
 	}
-	var actor string
-	err = tx.QueryRow(ctx, `SELECT r.actor_id FROM qq_relations r JOIN qq_dm_mode mode USING(source_id)
-      JOIN sources s ON s.id=r.source_id AND s.enabled
-      LEFT JOIN threads t ON t.logical_key='qq:'||s.account_id||':dm:'||r.actor_id
-      WHERE r.source_id=$1 AND r.actor_id=ANY($2::text[]) AND r.actor_id<>s.account_id
-      AND mode.enabled AND r.score>=60 AND NOT r.proactive_optout
-      AND NOT EXISTS(SELECT 1 FROM events e WHERE e.thread_id=t.id AND e.kind='qq_message'
-        AND (e.received_at>now()-interval '12 hours' OR e.chat_pending))
-      AND NOT EXISTS(SELECT 1 FROM turns tr WHERE tr.thread_id=t.id AND tr.status='running')
-      AND NOT EXISTS(SELECT 1 FROM events e WHERE e.thread_id=t.id AND e.kind='qq_dm_open' AND e.received_at>now()-
-          CASE WHEN r.score>=90 THEN interval '12 hours' WHEN r.score>=80 THEN interval '24 hours' ELSE interval '48 hours' END)
-      AND (SELECT count(*) FROM events e WHERE e.source_id=$1 AND e.kind='qq_dm_open'
-        AND e.received_at>=date_trunc('day',now(),'Asia/Shanghai'))<5
-      ORDER BY (SELECT max(e.received_at) FROM events e WHERE e.thread_id=t.id AND e.kind='qq_dm_open') NULLS FIRST,r.actor_id LIMIT 1`,
-		s.SourceID, friends).Scan(&actor)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+	if !locked {
+		return skip("其他主动私聊调度正在处理")
 	}
+	var count int
+	var last *time.Time
+	day := time.Date(now.In(beijing).Year(), now.In(beijing).Month(), now.In(beijing).Day(), 0, 0, 0, 0, beijing)
+	if err = tx.QueryRow(ctx, `SELECT count(*) FILTER(WHERE received_at>=$2 AND received_at<$3),max(received_at) FROM events WHERE source_id=$1 AND kind='qq_dm_open'`, s.SourceID, day, day.AddDate(0, 0, 1)).Scan(&count, &last); err != nil {
+		return "", "", err
+	}
+	if count >= cfg.DailyGlobalLimit {
+		return skip("已达到今日主动私聊上限")
+	}
+	if last != nil && now.Sub(*last) < 2*time.Minute {
+		return skip("距离上一条主动私聊不足两分钟")
+	}
+	if len(friends) == 0 {
+		return skip("暂无可验证的 QQ 好友，请检查 QQ 连接")
+	}
+	if _, err = tx.Exec(ctx, `UPDATE proactive_followups SET state='expired' WHERE source_id=$1 AND state='pending' AND expires_at<=$2`, s.SourceID, now); err != nil {
+		return "", "", err
+	}
+	rows, err := tx.Query(ctx, `SELECT r.actor_id,r.score,r.last_group_active_at,
+  coalesce(f.id,0),
+  CASE WHEN (SELECT count(*) FROM events e WHERE e.source_id=r.source_id AND e.actor_id=r.actor_id AND e.kind='qq_message')<20 THEN 1.0
+   WHEN (SELECT count(*) FILTER(WHERE extract(hour FROM e.received_at AT TIME ZONE 'Asia/Shanghai')=$4) > count(*)/24.0 FROM events e WHERE e.source_id=r.source_id AND e.actor_id=r.actor_id AND e.kind='qq_message') THEN 1.8 ELSE 0.3 END::float8,
+  coalesce((SELECT max(e.received_at) FROM events e WHERE e.thread_id=t.id AND e.kind='qq_message'),r.last_interaction_at,$3::timestamptz-interval '30 days')
+ FROM qq_relations r JOIN qq_dm_mode mode USING(source_id) JOIN sources s ON s.id=r.source_id AND s.enabled
+ LEFT JOIN threads t ON t.logical_key='qq:'||s.account_id||':dm:'||r.actor_id
+ LEFT JOIN LATERAL(SELECT f.* FROM proactive_followups f WHERE f.source_id=r.source_id AND f.actor_id=r.actor_id AND f.state='pending' AND f.due_after<=$3 AND f.expires_at>$3
+   AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=f.source_event_id)
+   AND (f.source_kind<>'group_spillover' OR EXISTS(SELECT FROM events origin JOIN qq_group_activity g ON g.thread_id=origin.thread_id WHERE origin.id=f.source_event_id AND g.score>=60))
+   ORDER BY f.due_after LIMIT 1) f ON true
+ WHERE r.source_id=$1 AND r.actor_id=ANY($2::text[]) AND r.actor_id<>s.account_id AND mode.enabled
+ AND r.score>=60 AND NOT r.proactive_optout AND NOT r.proactive_suspended
+ AND NOT EXISTS(SELECT FROM events e WHERE e.thread_id=t.id AND (e.chat_pending OR (NOT $5 AND f.id IS NULL AND e.kind='qq_message' AND e.received_at>$3::timestamptz-$6::int*interval '1 hour')))
+ AND NOT EXISTS(SELECT FROM turns tr WHERE tr.thread_id=t.id AND tr.status IN ('running','queued'))
+ AND NOT EXISTS(SELECT FROM actions a JOIN outbox o ON o.action_id=a.id WHERE a.thread_id=t.id AND o.status IN ('pending','sending'))
+ AND ($5 OR f.id IS NOT NULL OR r.next_proactive_after<=$3)
+ ORDER BY (NOT $5 AND f.id IS NOT NULL) DESC,CASE WHEN NOT $5 THEN f.due_after END,r.score DESC,r.actor_id LIMIT 64`, s.SourceID, friends, now, now.In(beijing).Hour(), manual, cfg.MinIdleHours)
 	if err != nil {
-		return err
+		return "", "", err
 	}
-	key := "qq:" + s.Account + ":dm:" + actor
+	type candidate struct {
+		actor    string
+		score    int
+		group    *time.Time
+		followup int64
+		active   float64
+		last     time.Time
+	}
+	var all []candidate
+	for rows.Next() {
+		var c candidate
+		if err = rows.Scan(&c.actor, &c.score, &c.group, &c.followup, &c.active, &c.last); err != nil {
+			rows.Close()
+			return "", "", err
+		}
+		all = append(all, c)
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return "", "", err
+	}
+	if len(all) == 0 {
+		return skip("暂无满足好感度、禁主动/挂起状态和当前聊天条件的好友")
+	}
+	selected := -1
+	if manual {
+		selected = 0
+	}
+	for i, c := range all {
+		if !manual && c.followup > 0 {
+			selected = i
+			break
+		}
+	}
+	if selected < 0 {
+		best := math.Inf(1)
+		for i, c := range all {
+			weight := (.04 + float64(c.score-60)*.002) * min(2.0, max(1.0, now.Sub(c.last).Hours()/float64(max(1, cfg.MinIdleHours)))) * c.active
+			if c.group != nil && now.Sub(*c.group) <= 30*time.Minute {
+				weight *= 2.5
+			}
+			if rand.Float64() >= min(.85, weight) {
+				continue
+			}
+			draw := -math.Log(max(rand.Float64(), 1e-9)) / weight
+			if draw < best {
+				best, selected = draw, i
+			}
+		}
+	}
+	if selected < 0 {
+		return skip("本轮概率心跳选择保持安静")
+	}
+	c := all[selected]
 	var thread string
-	if err = tx.QueryRow(ctx, `INSERT INTO threads(logical_key,kind,owner_id) VALUES($1,'dm',$2)
-      ON CONFLICT(logical_key) DO UPDATE SET logical_key=EXCLUDED.logical_key RETURNING id::text`, key, actor).Scan(&thread); err != nil {
-		return err
+	if err = tx.QueryRow(ctx, `INSERT INTO threads(logical_key,kind,owner_id) VALUES($1,'dm',$2) ON CONFLICT(logical_key) DO UPDATE SET logical_key=excluded.logical_key RETURNING id::text`, "qq:"+s.Account+":dm:"+c.actor, c.actor).Scan(&thread); err != nil {
+		return "", "", err
 	}
+	// Locking the thread serializes the final idle check with inbound messages.
 	var idle bool
-	if err = tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM events WHERE thread_id=$1 AND kind='qq_message'
-      AND (received_at>now()-interval '12 hours' OR chat_pending))
-      AND NOT EXISTS(SELECT 1 FROM turns WHERE thread_id=$1 AND status='running')`, thread).Scan(&idle); err != nil || !idle {
-		return err
+	if err = tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM events WHERE thread_id=$1 AND chat_pending) AND NOT EXISTS(SELECT FROM turns WHERE thread_id=$1 AND status IN ('running','queued'))`, thread).Scan(&idle); err != nil {
+		return "", "", err
 	}
-	dayEnd := time.Date(local.Year(), local.Month(), local.Day(), 21, 0, 0, 0, local.Location())
-	expires := minTime(now.Add(2*time.Minute), dayEnd)
-	if len(ignoreWindow) > 0 && ignoreWindow[0] {
-		expires = now.Add(2 * time.Minute)
+	if !idle {
+		return skip("该好友正在聊天，本次跳过")
 	}
-	_, err = tx.Exec(ctx, `WITH position AS (
-		UPDATE threads SET next_seq=next_seq+1 WHERE id=$2 RETURNING next_seq-1 AS seq
-	) INSERT INTO events(source_id,thread_id,seq,actor_id,dedup_key,kind,occurred_at,chat_pending,proactive_until)
-	SELECT $1,$2,seq,$3,'qq-dm-open:'||$2::text||':'||seq,'qq_dm_open',now(),true,$4 FROM position`, s.SourceID, thread, actor, expires)
-	if err != nil {
-		return err
+	expires := now.Add(2 * time.Minute)
+	if !manual {
+		expires = minTime(expires, end)
 	}
-	return tx.Commit(ctx)
+	var event string
+	if err = tx.QueryRow(ctx, `WITH position AS(UPDATE threads SET next_seq=next_seq+1 WHERE id=$2 RETURNING next_seq-1 seq)
+ INSERT INTO events(source_id,thread_id,seq,actor_id,dedup_key,kind,occurred_at,received_at,chat_pending,proactive_until,proactive_manual)
+ SELECT $1,$2,seq,$3,'qq-dm-open:'||$2::text||':'||seq,'qq_dm_open',$4,$4,true,$5,$6 FROM position RETURNING id::text`, s.SourceID, thread, c.actor, now, expires, manual).Scan(&event); err != nil {
+		return "", "", err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE qq_relations SET next_proactive_after=$3 WHERE source_id=$1 AND actor_id=$2`, s.SourceID, c.actor, now.Add(cfg.base(c.score)+cfg.jitter())); err != nil {
+		return "", "", err
+	}
+	if c.followup > 0 {
+		if _, err = tx.Exec(ctx, `UPDATE proactive_followups SET state='triggered',trigger_event_id=$2 WHERE id=$1`, c.followup, event); err != nil {
+			return "", "", err
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return "", "", err
+	}
+	slog.InfoContext(ctx, "主动私聊已发起评估", "actor", c.actor, "manual", manual, "followup", c.followup > 0)
+	return c.actor, "已发起主动私聊评估", nil
 }
 
 func minTime(a, b time.Time) time.Time {
@@ -186,7 +293,10 @@ func (s *QQStore) proactiveDMActive(ctx context.Context, q taskQuery, d *QQDeliv
       SELECT 1 FROM events e JOIN qq_dm_mode mode ON mode.source_id=e.source_id
       JOIN qq_relations r ON r.source_id=e.source_id AND r.actor_id=e.actor_id
       WHERE e.id=$1 AND e.source_id=$2 AND e.thread_id=$3 AND e.actor_id=$4 AND e.kind='qq_dm_open'
-      AND (e.proactive_until IS NULL OR e.proactive_until>clock_timestamp()) AND mode.enabled AND e.received_at>=mode.reset_at AND r.score>=60 AND NOT r.proactive_optout
+      AND (e.proactive_until IS NULL OR e.proactive_until>clock_timestamp()) AND mode.enabled AND e.received_at>=mode.reset_at AND r.score>=60 AND NOT r.proactive_optout AND NOT r.proactive_suspended
+      AND (SELECT enabled FROM proactive_dm_config)
+      AND NOT EXISTS(SELECT FROM proactive_followups f WHERE f.trigger_event_id=e.id AND (f.state='cancelled' OR EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=f.source_event_id)))
+      AND NOT EXISTS(SELECT FROM proactive_followups f JOIN events origin ON origin.id=f.source_event_id JOIN qq_group_activity g ON g.thread_id=origin.thread_id WHERE f.trigger_event_id=e.id AND f.source_kind='group_spillover' AND g.score<60)
       AND NOT EXISTS(SELECT 1 FROM events newer WHERE newer.thread_id=e.thread_id AND newer.seq>e.seq AND newer.kind='qq_message')
       )`, d.EventID, s.SourceID, d.ThreadID, d.Owner).Scan(&ok)
 	return ok, err

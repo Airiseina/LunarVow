@@ -19,12 +19,12 @@ var stickersPage = template.Must(template.New("stickers").Parse(`<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>表情库</title>
 <nav><a href="/">状态页</a> · <a href="/library">资料库</a></nav>
 <h1>表情库</h1>
-<h2>会话设置</h2>
+<h2>会话发送例外</h2>
 <form method="post" action="/stickers/scope">
 <input type="hidden" name="csrf" value="{{.Token}}">
 <label>会话 <select name="kind"><option value="group">群聊</option><option value="dm">私聊</option></select></label>
 <label>群号或好友 QQ <input name="target" required inputmode="numeric"></label>
-<label><input type="checkbox" name="collect" value="yes">收录本会话的表情和图片候选</label>
+
 <label><input type="checkbox" name="send" value="yes" checked>发送应景表情</label>
 <button>保存会话设置</button>
 </form>
@@ -34,8 +34,8 @@ var stickersPage = template.Must(template.New("stickers").Parse(`<!doctype html>
 <label>素材 <input type="file" name="file" accept="image/png,image/jpeg,image/gif" required></label>
 <label>来源 <select name="kind"><option value="dm">好友私聊</option><option value="group">群聊</option><option value="public">通用素材</option></select></label>
 <label>群号或好友 QQ（公开留空） <input name="target" inputmode="numeric"></label>
-<label>标签 <select name="tag">{{range .Tags}}<option>{{.}}</option>{{end}}</select></label>
-<button>上传</button>
+<label>标签 <input name="tag" placeholder="标签用空格或逗号分隔" required></label>
+<label>描述 <input name="description"></label><button>上传</button>
 </form>
 <h2>素材记录</h2>
 <ul>{{range .Rows}}<li>{{.ID}} · {{.Scope}} · {{.Kind}} · {{.Tag}} · {{.State}}
@@ -43,8 +43,8 @@ var stickersPage = template.Must(template.New("stickers").Parse(`<!doctype html>
 {{if .VisionState}} · 视觉 {{.VisionState}}{{if .Suggestion}} · 建议 {{.Suggestion}}{{end}}{{end}}
 {{if ne .State "revoked"}}<form method="post" action="/stickers/update">
 <input type="hidden" name="csrf" value="{{$.Token}}"><input type="hidden" name="id" value="{{.ID}}">
-<label>标签 <select name="tag">{{range $.Tags}}<option>{{.}}</option>{{end}}</select></label>
-<button name="command" value="tag">更新标签</button><button name="command" value="revoke">撤回素材</button>
+<label>标签 <input name="tag" value="{{range .Tags}}{{.}} {{end}}" required></label>
+<label>描述 <input name="description" value="{{.Description}}"></label><button name="command" value="tag">更新标签</button><button name="command" value="revoke">撤回素材</button>
 </form>{{end}}</li>{{else}}<li>暂无素材</li>{{end}}</ul></html>`))
 
 func registerStickers(admin *gin.RouterGroup, library *store.Library) {
@@ -61,8 +61,7 @@ func registerStickers(admin *gin.RouterGroup, library *store.Library) {
 		_ = stickersPage.Execute(c.Writer, struct {
 			Token string
 			Rows  []store.Sticker
-			Tags  []string
-		}{token, rows, store.StickerTags})
+		}{token, rows})
 	})
 	admin.GET("/stickers/:id/image", func(c *gin.Context) {
 		id, err := strconv.ParseInt(c.Param("id"), 10, 64)
@@ -119,7 +118,7 @@ func registerStickers(admin *gin.RouterGroup, library *store.Library) {
 			id, parseErr := strconv.ParseInt(form.Get("id"), 10, 64)
 			command := form.Get("command")
 			if parseErr == nil && id > 0 && (command == "tag" || command == "revoke") {
-				err = library.UpdateSticker(ctx, id, form.Get("tag"), command == "revoke")
+				err = library.UpdateSticker(ctx, id, form.Get("tag"), command == "revoke", form.Get("description"))
 			}
 		case "upload":
 			file, _, fileErr := c.Request.FormFile("file")
@@ -127,7 +126,7 @@ func registerStickers(admin *gin.RouterGroup, library *store.Library) {
 				defer file.Close()
 				raw, readErr := io.ReadAll(io.LimitReader(file, store.MaxStickerBytes+1))
 				if readErr == nil {
-					err = library.ImportSticker(ctx, form.Get("kind"), target, form.Get("tag"), raw, true)
+					err = library.ImportSticker(ctx, form.Get("kind"), target, form.Get("tag"), raw, true, form.Get("description"))
 				}
 			}
 		}

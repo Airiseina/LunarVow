@@ -48,7 +48,11 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		if !eligible {
 			return nil, nil
 		}
-		hot.messages = append(hot.messages, model.Message{Role: "user", Text: "【主动私聊任务】这次由你发起好友私聊。结合已有称呼、兴趣或上次话题，自然地开启一句对话。没有合适的话题可输出「保持沉默」。"})
+		var followup string
+		if err = s.Pool.QueryRow(ctx, `SELECT coalesce((SELECT '回访主题：'||topic||'。由头：'||context_summary FROM proactive_followups f WHERE f.source_id=$1 AND f.actor_id=$2 AND f.trigger_event_id=$3 AND f.expires_at>now() AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=f.source_event_id)), '')`, s.SourceID, scope.Actor, t.Event).Scan(&followup); err != nil {
+			return nil, err
+		}
+		hot.messages = append(hot.messages, model.Message{Role: "user", Text: followup + "\n【主动私聊任务】这次由你发起好友私聊。结合已有称呼、兴趣或上次话题，自然地开启一句对话。没有合适的话题可输出「保持沉默」。"})
 	}
 	if len(hot.messages) == 0 || (t.Message.Kind == "group" && !hot.hasTrigger) {
 		return nil, nil
@@ -86,8 +90,9 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 	for _, line := range intro {
 		body.WriteString(line + "\n")
 	}
+	var queryVector []float32
 	if eligible && !dmOpen && !memory.Greeting(query) {
-		facts, navigation, err := s.recall(ctx, scope, query, epoch)
+		facts, navigation, err := s.recall(ctx, scope, query, epoch, &queryVector)
 		if err != nil {
 			return nil, err
 		}
@@ -119,21 +124,21 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 			}
 			body.WriteString("- " + f.Key + "：" + f.Body + "\n")
 		}
-		docs, err := s.documents(ctx, scope, query)
+	}
+	// Administrator public knowledge is independent of personal long-term memory admission.
+	if !dmOpen && !memory.Greeting(query) {
+		docs, err := s.documents(ctx, scope, query, queryVector)
 		if err != nil {
 			return nil, err
 		}
 		for _, d := range docs {
-			if body.Len()+len(d.Key)+len(d.Body) > 3000 {
-				break
-			}
-			if _, err = s.Pool.Exec(ctx, `INSERT INTO memory_dependencies(kind,derived_id,resource_kind,resource_id,resource_revision)
-      VALUES('turn',$1,'artifact',$2,$3) ON CONFLICT DO NOTHING`, t.ID, d.ID, d.Revision); err != nil {
+			if _, err = s.Pool.Exec(ctx, `INSERT INTO memory_dependencies(kind,derived_id,resource_kind,resource_id,resource_revision) VALUES('turn',$1,'artifact',$2,$3) ON CONFLICT DO NOTHING`, t.ID, d.ID, d.Revision); err != nil {
 				return nil, err
 			}
-			body.WriteString("资料 [" + d.Key + "]：" + d.Body + "\n")
+			body.WriteString("知识库资料：\n" + d.Body + "\n")
 		}
 	}
+
 	if !s.MemoryCurrent(ctx, t.Thread, t.Message.Actor, epoch) {
 		return nil, context.Canceled
 	}
@@ -141,6 +146,13 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		if presence := s.presence(ctx, t, query); presence != "" {
 			body.WriteString(presence)
 		}
+	}
+	stickerHint, err := s.stickerHint(ctx, t)
+	if err != nil {
+		return nil, err
+	}
+	if stickerHint != "" {
+		history = append([]model.Message{{Role: "system", Text: stickerHint}}, history...)
 	}
 	if body.Len() == 0 {
 		return history, nil
@@ -208,30 +220,6 @@ func (s *QQStore) summarizeTopic(ctx context.Context, t *Turn, hot historyWindow
 	return excerpt.String()
 }
 
-func (s *QQStore) documents(ctx context.Context, a AccessScope, query string) ([]memory.Fact, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT d.id,d.version,d.name,left(d.body,250) FROM memory_artifacts d
- JOIN memory_collections c ON c.id=d.collection_id WHERE c.source_id=$1 AND d.external_allowed
- AND (d.expires_at IS NULL OR d.expires_at>now())
- AND (c.scope='BOT_PUBLIC' OR (c.thread_id=$2 AND c.owner_id=$3))
- ORDER BY d.id DESC LIMIT 64`, a.Source, a.Thread, a.Actor)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var docs []memory.Fact
-	for rows.Next() {
-		var f memory.Fact
-		if err = rows.Scan(&f.ID, &f.Revision, &f.Key, &f.Body); err != nil {
-			return nil, err
-		}
-		docs = append(docs, f)
-	}
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-	return memory.Rank(query, docs, 2), nil
-}
-
 func (s *QQStore) summarizeHistory(ctx context.Context, t *Turn, epoch int64) (string, error) {
 	if t.Watermark <= 16 {
 		return "", nil
@@ -295,4 +283,35 @@ func (s *QQStore) summarizeHistory(ctx context.Context, t *Turn, epoch int64) (s
 		return body, nil
 	}
 	return next, nil
+}
+
+func (s *QQStore) stickerHint(ctx context.Context, t *Turn) (string, error) {
+	if !t.SendMedia || t.Message.Actor == "anonymous" {
+		return "", nil
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT label FROM qq_media_items m CROSS JOIN LATERAL unnest(m.tags) label
+ WHERE m.source_id=$1 AND (m.thread_id IS NULL OR m.thread_id=$2) AND m.state='ready' AND coalesce(m.platform_ref->>'type','')<>'image'
+ AND (SELECT auto_send FROM sticker_global_config)
+ AND NOT EXISTS(SELECT FROM qq_media_scopes WHERE thread_id=$2 AND NOT send)
+ AND NOT EXISTS(SELECT FROM qq_relations WHERE source_id=$1 AND actor_id=$3 AND media_optout)
+ GROUP BY label ORDER BY count(*) DESC,label LIMIT 25`, s.SourceID, t.Thread, t.Message.Actor)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var labels []string
+	for rows.Next() {
+		var label string
+		if err = rows.Scan(&label); err != nil {
+			return "", err
+		}
+		labels = append(labels, label)
+	}
+	if err = rows.Err(); err != nil {
+		return "", err
+	}
+	if len(labels) == 0 {
+		return "", nil
+	}
+	return "你拥有自己的表情包收藏（常见标签如：" + strings.Join(labels, "、") + "）。如果你觉得这句回复配一张表情包更自然，或者对方明确想让你发表情，请在回复正文最末尾附加标记 [[sticker:标签或关键词]]（例如 [[sticker:庆祝]]），不要在正文中解释该标记；不需要发表情时则完全不加。", nil
 }

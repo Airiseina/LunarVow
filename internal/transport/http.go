@@ -57,7 +57,11 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 			c.Next()
 			return
 		}
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
+		timeout := 20 * time.Second
+		if c.Request.URL.Path == "/api/admin/library/upload" {
+			timeout = 28 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 		defer cancel()
 		c.Request = c.Request.WithContext(ctx)
 		c.Next()

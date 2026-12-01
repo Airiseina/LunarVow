@@ -51,10 +51,10 @@ func scopeArgs(a AccessScope, query string) []any {
 	return []any{a.Source, a.Thread, a.Actor, a.Kind, a.Group, "", days}
 }
 
-func (s *QQStore) recall(ctx context.Context, a AccessScope, query string, epoch int64) ([]memory.Fact, []string, error) {
-	return s.recallMode(ctx, a, query, epoch, nil)
+func (s *QQStore) recall(ctx context.Context, a AccessScope, query string, epoch int64, queryVector ...*[]float32) ([]memory.Fact, []string, error) {
+	return s.recallMode(ctx, a, query, epoch, nil, queryVector...)
 }
-func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, epoch int64, diagnostic *RecallDiagnostic) ([]memory.Fact, []string, error) {
+func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, epoch int64, diagnostic *RecallDiagnostic, queryVector ...*[]float32) ([]memory.Fact, []string, error) {
 	started := time.Now()
 
 	args := scopeArgs(a, query)
@@ -127,6 +127,9 @@ func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, e
 				return nil, nil, err
 			}
 		}
+	}
+	if len(queryVector) > 0 {
+		*queryVector[0] = vector
 	}
 	if err = capture("向量", started, nonNilIDs(semantic)); err != nil {
 		return nil, nil, err
@@ -254,14 +257,16 @@ func (s *QQStore) queryEmbedding(ctx context.Context, a AccessScope, args []any,
 	if !s.MemoryCurrent(ctx, a.Thread, a.Actor, epoch) {
 		return nil, context.Canceled
 	}
-	call, stop := context.WithTimeout(ctx, 1200*time.Millisecond)
+	call, stop := context.WithTimeout(ctx, 3500*time.Millisecond)
 	vecs, err := s.Memory.Encoder.Embed(call, texts)
 	stop()
 	if err != nil || len(vecs) != len(texts) {
+		slog.WarnContext(ctx, "在线向量召回失败，降级至 BM25", "reason", retrievalReason(err))
 		return nil, nil
 	}
 	for _, v := range vecs {
 		if len(v) != len(vecs[0]) || !retriever.ValidVector(v) {
+			slog.WarnContext(ctx, "在线向量召回失败，降级至 BM25", "reason", "向量维度不一致或包含无效数值")
 			return nil, nil
 		}
 	}
@@ -436,4 +441,11 @@ func hasPhrase(s string, phrases ...string) bool {
 		}
 	}
 	return false
+}
+
+func retrievalReason(err error) string {
+	if err == nil {
+		return "向量结果格式错误"
+	}
+	return err.Error()
 }

@@ -18,18 +18,29 @@ type KnownFact struct {
 	Key      string `json:"key"`
 	Body     string `json:"body"`
 }
+type Followup struct {
+	Topic          string  `json:"topic"`
+	Summary        string  `json:"summary"`
+	DelayHours     float64 `json:"delay_hours"`
+	GroupSpillover bool    `json:"group_spillover,omitempty"`
+}
 type Input struct {
-	Text    string      `json:"message"`
-	History []Statement `json:"recent_messages,omitempty"`
-	Facts   []KnownFact `json:"memories,omitempty"`
+	Attachments   []string    `json:"current_attachments,omitempty"`
+	Kind          string      `json:"conversation_kind,omitempty"`
+	Now           string      `json:"current_time,omitempty"`
+	GroupActivity []Statement `json:"group_activity,omitempty"`
+	Text          string      `json:"message"`
+	History       []Statement `json:"recent_messages,omitempty"`
+	Facts         []KnownFact `json:"memories,omitempty"`
 }
 type Decision struct {
-	Action     string `json:"action"`
-	MemoryID   int64  `json:"memory_id,omitempty"`
-	Key        string `json:"key,omitempty"`
-	Value      string `json:"value,omitempty"`
-	Visibility string `json:"visibility,omitempty"`
-	Private    bool   `json:"private_request,omitempty"`
+	Followup   *Followup `json:"followup,omitempty"`
+	Action     string    `json:"action"`
+	MemoryID   int64     `json:"memory_id,omitempty"`
+	Key        string    `json:"key,omitempty"`
+	Value      string    `json:"value,omitempty"`
+	Visibility string    `json:"visibility,omitempty"`
+	Private    bool      `json:"private_request,omitempty"`
 }
 
 func ParseDecision(raw string, in Input) (Decision, error) {
@@ -48,6 +59,7 @@ func ParseDecision(raw string, in Input) (Decision, error) {
 		if err != nil {
 			return d, err
 		}
+		followup := d.Followup
 		d.Action = "none"
 		if keep {
 			d = Decision{Action: "upsert", Key: n.Key, Value: n.Body, Visibility: "private_only"}
@@ -55,12 +67,20 @@ func ParseDecision(raw string, in Input) (Decision, error) {
 				d.Visibility = "chat_shareable"
 			}
 		}
+		d.Followup = followup
+	}
+	if f := d.Followup; f != nil {
+		f.Topic = Normalize(f.Topic)
+		f.Summary = strings.TrimSpace(f.Summary)
+		if f.Topic == "" || len([]rune(f.Topic)) > 60 || f.Summary == "" || len([]rune(f.Summary)) > 240 || f.DelayHours < 0 || f.DelayHours > 120 || HardSensitive(f.Topic+" "+f.Summary) {
+			d.Followup = nil
+		}
 	}
 	d.Key = Normalize(d.Key)
 	d.Value = strings.TrimSpace(d.Value)
 	switch d.Action {
 	case "none":
-		return Decision{Action: "none"}, nil
+		return Decision{Action: "none", Followup: d.Followup}, nil
 	case "upsert":
 		if d.Key == "" || len([]rune(d.Key)) > 50 || d.Value == "" || len(d.Value) > 1200 {
 			return d, errors.New("invalid memory value")

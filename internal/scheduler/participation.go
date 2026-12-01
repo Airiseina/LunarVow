@@ -56,7 +56,7 @@ func (p Participation) Friends(ctx context.Context) {
 				continue
 			}
 			db, cancel := context.WithTimeout(ctx, 3*time.Second)
-			err = p.Ledger.SchedulePrivateChat(db, p.Policy, friends, now)
+			_, _, err = p.Ledger.SchedulePrivateChat(db, p.Policy, friends, now)
 			cancel()
 			if err != nil && ctx.Err() == nil {
 				p.Log.Warn("主动私聊调度失败", "code", "database_unavailable")

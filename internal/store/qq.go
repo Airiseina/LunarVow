@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/redline"
+	"lunarvow/internal/storage"
 	"lunarvow/internal/worker/sticker"
 )
 
@@ -24,6 +25,7 @@ type QQStore struct {
 	SourceID, Account string
 	AdminID           string
 	Memory            MemoryServices
+	Blobs             storage.BlobStore
 	RSI               *RSI
 }
 
@@ -150,6 +152,9 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 		if blocked {
 			return drop("redline")
 		}
+	}
+	if err = s.privateActivity(ctx, tx, m.Kind, m.Actor, thread, friend); err != nil {
+		return false, err
 	}
 	if m.Observed {
 		var eligible bool
@@ -531,6 +536,12 @@ func (s *QQStore) Finish(ctx context.Context, action string, fence int64, state,
 		return err
 	}
 	if state == "confirmed" {
+		if _, err = tx.Exec(ctx, `SELECT id FROM threads WHERE id=$1 FOR UPDATE`, thread); err != nil {
+			return err
+		}
+		if err = s.recordProactiveDelivery(ctx, tx, action); err != nil {
+			return err
+		}
 		if err = s.recordInteraction(ctx, tx, action); err != nil {
 			return err
 		}

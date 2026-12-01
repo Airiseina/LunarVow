@@ -273,7 +273,7 @@ func TestAutomaticStickerTagsAndPreview(t *testing.T) {
 	if err != nil || job == nil {
 		t.Fatal("automatic capture was not queued for vision", err)
 	}
-	if err = f.s.CompleteStickerVision(f.ctx, job, "庆祝", nil); err != nil {
+	if err = f.s.CompleteStickerVision(f.ctx, job, `{"is_meme":true,"tags":["庆祝"],"description":"通用表情"}`, nil); err != nil {
 		t.Fatal(err)
 	}
 	if f.n(`SELECT count(*) FROM qq_media_items WHERE id=$1 AND state='ready' AND tag='庆祝'`, job.ID) != 1 {

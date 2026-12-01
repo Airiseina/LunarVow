@@ -6,12 +6,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"lunarvow/internal/memory"
 	"lunarvow/internal/qq"
+	"lunarvow/internal/storage"
 )
 
 var errArtifact = errors.New("invalid artifact or quota exceeded")
@@ -20,7 +22,7 @@ func validArtifact(name, body string) bool {
 	name = strings.ToLower(name)
 	return len(name) > 0 && len(name) <= 180 && !strings.ContainsAny(name, "/\\\x00\r\n") &&
 		(strings.HasSuffix(name, ".txt") || strings.HasSuffix(name, ".md") || strings.HasSuffix(name, ".markdown")) &&
-		strings.TrimSpace(body) != "" && len(body) <= 16384 && utf8.ValidString(body) && !strings.ContainsRune(body, 0)
+		strings.TrimSpace(body) != "" && len(body) <= memory.MaxArtifactBytes && utf8.ValidString(body) && !strings.ContainsRune(body, 0)
 }
 func saveArtifact(ctx context.Context, tx pgx.Tx, a AccessScope, name, body, event string, global, external bool) (int64, error) {
 	if !validArtifact(name, body) {
@@ -59,6 +61,8 @@ func saveArtifact(ctx context.Context, tx pgx.Tx, a AccessScope, name, body, eve
 type Library struct {
 	Pool    *pgxpool.Pool
 	Account string
+	Blobs   storage.BlobStore
+	Memory  MemoryServices
 }
 type PublicArtifact struct {
 	ID       int64
@@ -101,7 +105,14 @@ func (l Library) PublicFact(ctx context.Context, key, body string, external bool
 	return tx.Commit(ctx)
 }
 
-func (l Library) Import(ctx context.Context, name, body string, external bool) (int64, error) {
+func (l Library) Import(ctx context.Context, name, body string, external bool, enhanceSummary ...bool) (int64, error) {
+	if !validArtifact(name, body) {
+		return 0, errArtifact
+	}
+	enhance := len(enhanceSummary) > 0 && enhanceSummary[0]
+	chunks := l.prepareArtifact(ctx, name, body, external, enhance)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	tx, err := l.Pool.Begin(ctx)
 	if err != nil {
 		return 0, err
@@ -113,6 +124,9 @@ func (l Library) Import(ctx context.Context, name, body string, external bool) (
 	}
 	id, err := saveArtifact(ctx, tx, AccessScope{Source: source}, name, body, "", true, external)
 	if err != nil {
+		return 0, err
+	}
+	if err = saveArtifactChunks(ctx, tx, id, chunks); err != nil {
 		return 0, err
 	}
 	return id, tx.Commit(ctx)
