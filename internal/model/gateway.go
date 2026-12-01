@@ -109,15 +109,16 @@ type ProviderSource interface {
 var BindingRoles = append(append([]string{}, Roles...), "embedding", "reranker")
 
 type Gateway struct {
-	Providers   ProviderSource
-	Retrieval   func(context.Context, string, Target) (retriever.Remote, error)
-	ledger      Ledger
-	adapter     Adapter
-	defaults    Bindings
-	providers   map[string]bool
-	slots       chan struct{}
-	criticSlots chan struct{}
-	Styles      StyleSource
+	Providers       ProviderSource
+	Retrieval       func(context.Context, string, Target) (retriever.Remote, error)
+	ledger          Ledger
+	adapter         Adapter
+	defaults        Bindings
+	providers       map[string]bool
+	slots           chan struct{}
+	criticSlots     chan struct{}
+	Styles          StyleSource
+	PublicInterests func(context.Context) ([]string, error)
 }
 
 func New(l Ledger, a Adapter, defaults Bindings, providers map[string]bool) *Gateway {
@@ -282,8 +283,17 @@ func (g *Gateway) StickerTag(ctx context.Context, image string, permitted func(c
 		return "", Failure{Code: "disabled"}
 	}
 	prompt := sticker.VisionPrompt
+	var interests []string
+	if g.PublicInterests != nil {
+		interests, err = g.PublicInterests(ctx)
+		if err != nil {
+			return "", Failure{Code: "ledger_unavailable"}
+		}
+	}
+	data, _ := json.Marshal(interests)
+	prompt += "\n核心人设：" + Personality + "\n当前公开兴趣：" + string(data)
 	result, err := g.generate(ctx, Call{Revision: r.ID, Role: "vision", Purpose: "vision",
-		Target: target}, []Message{{Role: "user", Text: prompt, ImageData: image}}, 240, 1, 8*time.Second, permitted)
+		Target: target}, []Message{{Role: "user", Text: prompt, ImageData: image}}, 384, 1, 8*time.Second, permitted)
 	return result.Text, err
 }
 func (g *Gateway) ExtractNote(ctx context.Context, event, source string, permitted func(context.Context) bool) (memory.Note, bool, error) {
@@ -331,7 +341,7 @@ func (g *Gateway) Route(ctx context.Context, event, text string, permitted func(
 		return task.Decision{Kind: "chat"}, nil
 	}
 	in := []Message{{Role: "system", Text: `Output JSON only. Choose {"kind":"lookup","query":"short public topic keywords"} if answering needs current or external public facts, even if not explicitly asked to search. Otherwise choose {"kind":"chat"}. Lookup is read-only. Never include credentials, personal details, conversation excerpts, links or private terms in a query. If public keywords cannot be separated, choose chat. Do not choose tools, endpoints, permissions, or recipients.`}, {Role: "user", Text: task.Text(text)}}
-	got, err := g.generate(ctx, Call{Revision: r.ID, EventID: event, Role: "router", Purpose: "route", Target: target}, in, 100, 1, 6*time.Second, permitted)
+	got, err := g.generate(ctx, Call{Revision: r.ID, EventID: event, Role: "router", Purpose: "route", Target: target}, in, 512, 1, 12*time.Second, permitted)
 	if err != nil {
 		return task.Decision{}, err
 	}

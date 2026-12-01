@@ -25,11 +25,17 @@ type Config struct {
 	QQ       QQ            `json:"qq"`
 	Model    Model         `json:"model"`
 	Storage  Storage       `json:"storage"`
+	Search   Search        `json:"search"`
 	Memory   Memory        `json:"memory"`
 	RSI      RSI           `json:"rsi"`
 	Log      Log           `json:"log"`
 	Redline  redline.Terms `json:"redline"`
 	dir      string
+}
+type Search struct {
+	BraveBaseURL    string `json:"brave_base_url"`
+	OpenSERPURL     string `json:"openserp_url"`
+	OpenSERPEngines string `json:"openserp_engines"`
 }
 type Storage struct {
 	SeaweedFS struct {
@@ -138,6 +144,9 @@ func Load(path string) (Config, error) {
 	}
 	for name, target := range map[string]*string{
 		"STORAGE_SEAWEEDFS_FILER_URL":  &c.Storage.SeaweedFS.FilerURL,
+		"SEARCH_BRAVE_BASE_URL":        &c.Search.BraveBaseURL,
+		"SEARCH_OPENSERP_URL":          &c.Search.OpenSERPURL,
+		"SEARCH_OPENSERP_ENGINES":      &c.Search.OpenSERPEngines,
 		"STORAGE_SEAWEEDFS_PREFIX":     &c.Storage.SeaweedFS.Prefix,
 		"STORAGE_SEAWEEDFS_NAPCAT_URL": &c.Storage.SeaweedFS.NapCatURL,
 		"LOG_LEVEL":                    &c.Log.Level, "LOG_FORMAT": &c.Log.Format,
@@ -209,9 +218,9 @@ func Load(path string) (Config, error) {
 	if (c.RSI.CriticProvider != "" && c.RSI.CriticProvider != "disabled" && c.RSI.CriticModel == "") || len(c.RSI.CriticModel) > 128 {
 		return c, invalid("rsi.critic_model is required for a configured critic provider (maximum 128 bytes)")
 	}
-	for name, value := range map[string]string{"filer_url": c.Storage.SeaweedFS.FilerURL, "napcat_url": c.Storage.SeaweedFS.NapCatURL} {
+	for name, value := range map[string]string{"storage.seaweedfs.filer_url": c.Storage.SeaweedFS.FilerURL, "storage.seaweedfs.napcat_url": c.Storage.SeaweedFS.NapCatURL, "search.brave_base_url": c.Search.BraveBaseURL, "search.openserp_url": c.Search.OpenSERPURL} {
 		if value != "" && !endpoint(value) {
-			return c, invalid("storage.seaweedfs." + name + " requires an HTTP(S) URL")
+			return c, invalid(name + " requires an HTTP(S) URL")
 		}
 	}
 	c.Log.Level = strings.ToLower(strings.TrimSpace(c.Log.Level))

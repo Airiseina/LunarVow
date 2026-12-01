@@ -34,6 +34,11 @@ type Sticker struct {
 	HasImage                    bool
 	Tags                        []string
 	Description, StorageBackend string
+	TasteScore                  int
+	TasteReason                 string
+	IsManual                    bool
+	UseCount                    int
+	LastUsedAt                  *time.Time
 }
 
 func validStickerTag(tag string) bool {
@@ -106,9 +111,9 @@ func (l Library) ImportSticker(ctx context.Context, kind, target, tag string, ra
 	if len(description) > 0 {
 		desc = sticker.Bound(description[0], 500)
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO qq_media_items(source_id,thread_id,asset_key,blob_sha,tag,tags,description,state,vision_state,storage_backend,storage_key)
- VALUES($1,NULLIF($2,'')::uuid,'sha:'||$3,NULLIF($4,''),$5,$6,$7,CASE WHEN $8 THEN 'pending' ELSE 'ready' END,CASE WHEN $8 THEN 'queued' ELSE '' END,$9,$10)
- ON CONFLICT(source_id,thread_id,asset_key) DO NOTHING`, source, thread, blob.sha, blob.pgSHA, tags[0], tags, desc, vision, blob.backend, blob.key)
+	_, err = tx.Exec(ctx, `INSERT INTO qq_media_items(source_id,thread_id,asset_key,blob_sha,tag,tags,description,state,vision_state,storage_backend,storage_key,is_manual,taste_score)
+ VALUES($1,NULLIF($2,'')::uuid,'sha:'||$3,NULLIF($4,''),$5,$6,$7,CASE WHEN $8 THEN 'pending' ELSE 'ready' END,CASE WHEN $8 THEN 'queued' ELSE '' END,$9,$10,true,10)
+ ON CONFLICT(source_id,thread_id,asset_key) DO UPDATE SET is_manual=true`, source, thread, blob.sha, blob.pgSHA, tags[0], tags, desc, vision, blob.backend, blob.key)
 	if err != nil {
 		return err
 	}
@@ -118,7 +123,7 @@ func (l Library) ImportSticker(ctx context.Context, kind, target, tag string, ra
 func (l Library) Stickers(ctx context.Context) ([]Sticker, error) {
 	rows, err := l.Pool.Query(ctx, `SELECT m.id,COALESCE(t.kind||':'||COALESCE(t.group_id,t.owner_id),'public'),
       CASE WHEN m.face_id IS NOT NULL THEN 'face' ELSE coalesce(m.platform_ref->>'type','image') END,m.tag,CASE WHEN m.platform_ref->>'type'='image' AND m.state<>'revoked' THEN CASE WHEN m.capture_attempts>=3 AND m.capture_after<=now() THEN 'capture_failed' ELSE 'capturing' END ELSE m.state END,m.vision_state,m.vision_suggestion,(m.blob_sha IS NOT NULL OR m.storage_key<>'') AND m.state<>'revoked',m.tags,m.description,m.storage_backend
-      FROM qq_media_items m JOIN sources s ON s.id=m.source_id LEFT JOIN threads t ON t.id=m.thread_id
+      ,m.taste_score,m.taste_reason,m.is_manual,m.use_count,m.last_used_at FROM qq_media_items m JOIN sources s ON s.id=m.source_id LEFT JOIN threads t ON t.id=m.thread_id
       WHERE s.kind='qq_onebot11' AND s.account_id=$1 ORDER BY m.id DESC LIMIT 100`, l.Account)
 	if err != nil {
 		return nil, err
@@ -301,11 +306,12 @@ func (s *QQStore) saveStickerReference(ctx context.Context, tx pgx.Tx, event, th
 	}
 	var saved bool
 	err := tx.QueryRow(ctx, `WITH item AS (
-		INSERT INTO qq_media_items(source_id,thread_id,asset_key,face_id,platform_ref,tag,tags,description,state)
-		SELECT $1,$2,$3,nullif($4,''),$5::jsonb,$6,$8,coalesce($9,''),CASE WHEN $6='' OR $5::jsonb->>'type'='image' THEN 'pending' ELSE 'ready' END
+		INSERT INTO qq_media_items(source_id,thread_id,asset_key,face_id,platform_ref,tag,tags,description,state,is_manual,taste_score)
+		SELECT $1,$2,$3,nullif($4,''),$5::jsonb,$6,$8,coalesce($9,''),CASE WHEN $6='' OR $5::jsonb->>'type'='image' THEN 'pending' ELSE 'ready' END,$6<>'',CASE WHEN $6<>'' THEN 10 ELSE 0 END
 		WHERE EXISTS(SELECT FROM qq_media_items WHERE source_id=$1 AND thread_id=$2 AND asset_key=$3)
 		   OR (SELECT count(*) FROM qq_media_items WHERE thread_id=$2)<128
 		ON CONFLICT(source_id,thread_id,asset_key) DO UPDATE SET
+		is_manual=qq_media_items.is_manual OR excluded.is_manual,
 		tag=CASE WHEN $6='' THEN qq_media_items.tag ELSE $6 END,
  tags=CASE WHEN $6='' THEN qq_media_items.tags ELSE $8 END,
  description=coalesce($9,qq_media_items.description),
@@ -364,7 +370,7 @@ func (s *QQStore) bookmarkSticker(ctx context.Context, tx pgx.Tx, m qq.Message, 
 		// A queue eviction can clear the ingress payload after an authorized capture.
 		var saved bool
 		if err = tx.QueryRow(ctx, `WITH picked AS(SELECT min(m.id) AS id FROM qq_media_items m JOIN qq_media_origins o ON o.media_id=m.id WHERE m.source_id=$1 AND m.thread_id=$2 AND o.event_id=$3 AND m.state<>'revoked'),
-			tagged AS(UPDATE qq_media_items SET tag=$4,tags=$5,description=coalesce($6,description),revision=revision+1,
+			tagged AS(UPDATE qq_media_items SET is_manual=true,tag=$4,tags=$5,description=coalesce($6,description),revision=revision+1,
  vision_state=CASE WHEN vision_state='running' THEN 'queued' ELSE vision_state END,vision_until=NULL FROM picked WHERE qq_media_items.id=picked.id RETURNING 1)
 			SELECT EXISTS(SELECT FROM tagged)`, s.SourceID, thread, origin, tag, sticker.ParseTags(tag), desc).Scan(&saved); err != nil {
 			return err
@@ -508,10 +514,15 @@ func (s *QQStore) CompleteStickerVision(ctx context.Context, job *StickerVision,
 		return err
 	}
 	defer tx.Rollback(ctx)
+	var minimum, capacity int
+	if err = tx.QueryRow(ctx, `SELECT min_taste_score,max_items FROM sticker_global_config FOR UPDATE`).Scan(&minimum, &capacity); err != nil {
+		return err
+	}
 	var backend, key, description string
+	var manual bool
 	var existingTags []string
-	err = tx.QueryRow(ctx, `SELECT storage_backend,CASE WHEN storage_backend='pg' THEN coalesce(blob_sha,'') ELSE storage_key END,tags,description FROM qq_media_items
- WHERE id=$1 AND revision=$2 AND source_id=$3 AND state IN ('ready','pending') AND vision_state='running' AND vision_until>now() FOR UPDATE`, job.ID, job.Revision, s.SourceID).Scan(&backend, &key, &existingTags, &description)
+	err = tx.QueryRow(ctx, `SELECT storage_backend,CASE WHEN storage_backend='pg' THEN coalesce(blob_sha,'') ELSE storage_key END,tags,description,is_manual FROM qq_media_items
+ WHERE id=$1 AND revision=$2 AND source_id=$3 AND state IN ('ready','pending') AND vision_state='running' AND vision_until>now() FOR UPDATE`, job.ID, job.Revision, s.SourceID).Scan(&backend, &key, &existingTags, &description, &manual)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -526,21 +537,34 @@ func (s *QQStore) CompleteStickerVision(ctx context.Context, job *StickerVision,
 	if len(tags) > 0 {
 		tag = tags[0]
 	}
-	_, err = tx.Exec(ctx, `UPDATE qq_media_items SET vision_state='done',vision_until=NULL,vision_suggestion=$4,
+	accepted := manual || (vision.IsMeme && vision.TasteScore >= minimum)
+	_, err = tx.Exec(ctx, `UPDATE qq_media_items SET vision_state='done',vision_until=NULL,vision_suggestion=$4,taste_score=$8,taste_reason=$9,
  tag=$4,tags=$5,description=$6,state=CASE WHEN $7 THEN 'ready' ELSE 'revoked' END,
  asset_key=CASE WHEN $7 AND thread_id IS NOT NULL THEN asset_key||':pool:'||id::text ELSE asset_key END,
  thread_id=CASE WHEN $7 THEN NULL ELSE thread_id END,
- blob_sha=CASE WHEN $7 THEN blob_sha ELSE NULL END,revision=revision+1 WHERE id=$1 AND revision=$2 AND source_id=$3`, job.ID, job.Revision, s.SourceID, tag, tags, vision.Description, vision.IsMeme)
+ blob_sha=CASE WHEN $7 THEN blob_sha ELSE NULL END,platform_ref=CASE WHEN $7 THEN platform_ref ELSE NULL END,revision=revision+1 WHERE id=$1 AND revision=$2 AND source_id=$3`, job.ID, job.Revision, s.SourceID, tag, tags, vision.Description, accepted, vision.TasteScore, vision.TasteReason)
 	if err != nil {
 		return err
+	}
+	var evicted []stickerRemoval
+	if accepted && !manual {
+		evicted, err = evictStickers(ctx, tx, capacity)
+		if err != nil {
+			return err
+		}
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return err
 	}
 	slog.InfoContext(ctx, "表情视觉打标完成", "id", job.ID, "is_meme", vision.IsMeme, "tags", tags)
-	if !vision.IsMeme {
-		return (Library{Pool: s.Pool, Account: s.Account, Blobs: s.Blobs}).cleanupStickerBlob(ctx, backend, key)
+	if !accepted {
+		slog.InfoContext(ctx, "表情自动收录未通过品味筛选", "id", job.ID, "is_meme", vision.IsMeme, "taste_score", vision.TasteScore, "min_taste_score", minimum, "reason", vision.TasteReason, "is_manual", manual)
+		evicted = append(evicted, stickerRemoval{job.ID, backend, key})
 	}
+	if accepted && len(evicted) > 0 {
+		slog.InfoContext(ctx, "表情库达到容量上限，已淘汰低频旧图", "count", len(evicted), "max_items", capacity)
+	}
+	(Library{Pool: s.Pool, Account: s.Account, Blobs: s.Blobs}).cleanupEvictedStickers(ctx, evicted)
 	return nil
 }
 

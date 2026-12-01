@@ -66,8 +66,28 @@ func (r Relations) SaveDMConfig(ctx context.Context, c DMConfig) error {
 	if !c.valid() {
 		return InputError("请检查作息小时、静默/冷却、随机延迟范围和每日上限")
 	}
-	_, err := r.Pool.Exec(ctx, `UPDATE proactive_dm_config SET enabled=$1,active_start_hour=$2,active_end_hour=$3,min_idle_hours=$4,cooldown_60_hours=$5,cooldown_80_hours=$6,cooldown_90_hours=$7,jitter_min_minutes=$8,jitter_max_minutes=$9,daily_global_limit=$10,updated_at=now()`, c.Enabled, c.ActiveStartHour, c.ActiveEndHour, c.MinIdleHours, c.Cooldown60Hours, c.Cooldown80Hours, c.Cooldown90Hours, c.JitterMinMinutes, c.JitterMaxMinutes, c.DailyGlobalLimit)
-	return err
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, `UPDATE proactive_dm_config SET enabled=$1,active_start_hour=$2,active_end_hour=$3,min_idle_hours=$4,cooldown_60_hours=$5,cooldown_80_hours=$6,cooldown_90_hours=$7,jitter_min_minutes=$8,jitter_max_minutes=$9,daily_global_limit=$10,updated_at=now()`, c.Enabled, c.ActiveStartHour, c.ActiveEndHour, c.MinIdleHours, c.Cooldown60Hours, c.Cooldown80Hours, c.Cooldown90Hours, c.JitterMinMinutes, c.JitterMaxMinutes, c.DailyGlobalLimit)
+	if err != nil {
+		return err
+	}
+	// Shrinking a cooldown must not leave friends waiting for the old persisted date.
+	// Keep the unanswered backoff and all optout/suspension boundaries intact.
+	_, err = tx.Exec(ctx, `UPDATE qq_relations r SET next_proactive_after=LEAST(r.next_proactive_after,
+ GREATEST(now(),COALESCE(r.last_interaction_at,now()-interval '30 days')+
+ (CASE WHEN r.score>=90 THEN $2::int WHEN r.score>=80 THEN $3::int ELSE $4::int END)*
+ (CASE WHEN r.unanswered_proactive_count>0 THEN 2 ELSE 1 END)*interval '1 hour'+
+ ($5::int+random()*($6::int-$5::int))*interval '1 minute'))
+ FROM sources s WHERE r.source_id=s.id AND s.account_id=$1 AND s.kind='qq_onebot11'
+ AND r.score>=60 AND NOT r.proactive_suspended AND NOT r.proactive_optout`, r.Account, c.Cooldown90Hours, c.Cooldown80Hours, c.Cooldown60Hours, c.JitterMinMinutes, c.JitterMaxMinutes)
+	if err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 func (r Relations) ResetProactive(ctx context.Context, actor string) error {
 	_, err := r.Pool.Exec(ctx, `UPDATE qq_relations r SET unanswered_proactive_count=0,proactive_suspended=false,next_proactive_after=NULL FROM sources s WHERE r.source_id=s.id AND s.account_id=$1 AND s.kind='qq_onebot11' AND r.actor_id=$2`, r.Account, actor)

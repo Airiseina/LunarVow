@@ -6,7 +6,7 @@ import (
 )
 
 func TestNaturalSearchTermsAndEvidence(t *testing.T) {
-	for _, raw := range []string{`{"kind":"lookup","query":"Go net/http: \"ServeMux\" (1.22), path/?"}`, `{"kind":"lookup","query":"2026/11/27"}`} {
+	for _, raw := range []string{`{"kind":"lookup","query":"Go net/http: \"ServeMux\" (1.22), path/?","reason":{"fresh":true}}`, `{"kind":"lookup","query":"2026/11/27"}`} {
 		if _, ok := ValidateDecision(raw); !ok {
 			t.Fatal("ordinary search punctuation rejected", raw)
 		}

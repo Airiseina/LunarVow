@@ -402,7 +402,7 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 	if err != nil || job == nil || !strings.HasPrefix(job.Data, "data:image/png;base64,") || !ledger.StickerVisionActive(ctx, job) {
 		t.Fatalf("authorized local image was not eligible for vision: %v", err)
 	}
-	if err := ledger.CompleteStickerVision(ctx, job, `{"is_meme":true,"tags":["安慰"],"description":"通用表情"}`, nil); err != nil {
+	if err := ledger.CompleteStickerVision(ctx, job, `{"is_meme":true,"taste_score":8,"taste_reason":"符合人设，画面生动","tags":["安慰"],"description":"通用表情"}`, nil); err != nil {
 		t.Fatal(err)
 	}
 	if count(`SELECT count(*) FROM qq_media_items WHERE id=$1 AND tag='安慰' AND state='ready' AND vision_suggestion='安慰'`, job.ID) != 1 {

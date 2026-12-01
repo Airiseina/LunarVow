@@ -280,7 +280,7 @@ func (r Runtime) taskLoop(ctx context.Context, ledger *store.QQStore) {
 }
 func (r Runtime) runTask(ctx context.Context, ledger *store.QQStore, run *store.TaskRun) {
 	started := time.Now()
-	step, cancel := context.WithTimeout(ctx, 15*time.Second)
+	step, cancel := context.WithTimeout(ctx, 22*time.Second)
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
@@ -298,7 +298,8 @@ func (r Runtime) runTask(ctx context.Context, ledger *store.QQStore, run *store.
 	var evidence task.SearchEvidence
 	failed := true
 	if !run.Exhausted && r.Policy.CanSend(run.Destination.Kind, run.Destination.Group) {
-		call, stop := context.WithTimeout(step, 12*time.Second)
+		r.Log.InfoContext(ctx, "联网查询开始", "ticket", run.ID, "query", run.Query)
+		call, stop := context.WithTimeout(step, 18*time.Second)
 		active := func(ctx context.Context) bool {
 			ok, err := ledger.ReplyAllowed(ctx, run.Destination.Kind, run.Destination.Actor, run.Destination.Group, r.AdminID, redline.Clear)
 			return err == nil && ok && ledger.TaskRunning(ctx, run)
@@ -307,7 +308,9 @@ func (r Runtime) runTask(ctx context.Context, ledger *store.QQStore, run *store.
 		stop()
 		if err == nil {
 			evidence, failed = result, false
-			r.Log.InfoContext(ctx, "联网查询已完成", "ticket", run.ID, "duration_ms", time.Since(started).Milliseconds())
+			r.Log.InfoContext(ctx, "联网查询完成", "ticket", run.ID, "engines", result.Engines, "hits", result.Hits, "duration_ms", time.Since(started).Milliseconds())
+		} else {
+			r.Log.WarnContext(ctx, "联网查询失败", "ticket", run.ID, "reason", err.Error(), "duration_ms", time.Since(started).Milliseconds())
 		}
 	}
 	if step.Err() == nil {
@@ -343,7 +346,7 @@ func (r Runtime) routeLoop(ctx context.Context, ledger *store.QQStore) {
 		}
 		if r.Lookup != nil && !run.Exhausted && active(ctx) && r.Policy.CanSend(run.Message.Kind, run.Message.Group) &&
 			(run.Message.Kind != "group" || time.Since(run.Received) < 60*time.Second) {
-			call, stop := context.WithTimeout(ctx, 10*time.Second)
+			call, stop := context.WithTimeout(ctx, 15*time.Second)
 			result, err := r.Chat.Route(call, run.Event, run.Message.Text, active)
 			stop()
 			if err == nil {
@@ -352,6 +355,7 @@ func (r Runtime) routeLoop(ctx context.Context, ledger *store.QQStore) {
 				r.Log.Info("路由回退到普通聊天", "code", model.Code(err))
 			}
 		}
+		r.Log.InfoContext(ctx, "联网路由决策完成", "event", run.Event, "kind", d.Kind, "query", d.Query)
 		db, cancel = context.WithTimeout(ctx, 2*time.Second)
 		err = ledger.FinishRoute(db, run, d, r.Policy, r.Lookup != nil)
 		cancel()
@@ -470,6 +474,16 @@ func (r Runtime) sendLoop(ctx context.Context, ledger *store.QQStore) {
 				continue
 			}
 			send, cancel := context.WithDeadline(ctx, *delivery.ExpiresAt)
+			if delivery.MediaID != 0 {
+				db, stop := context.WithTimeout(ctx, 2*time.Second)
+				err := ledger.MarkStickerAttached(db, delivery, mediaReady)
+				stop()
+				if err != nil {
+					cancel()
+					r.Log.Warn("QQ 配图状态保存失败", "code", "database_unavailable")
+					continue
+				}
+			}
 			response, attempted, err := r.Client.Send(send, delivery.Operation, params, "action:"+delivery.ActionID)
 			cancel()
 			switch {

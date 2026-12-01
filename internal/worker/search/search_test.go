@@ -62,7 +62,7 @@ func TestFlowRechecksPermissionAfterFetch(t *testing.T) {
 		return checks == 1
 	}})
 	if !errors.Is(err, context.Canceled) || reply.Excerpts != "" || checks != 2 {
-		t.Fatalf("revoked after fetch: reply=%q, err=%v, checks=%d", reply, err, checks)
+		t.Fatalf("revoked after fetch: reply=%v, err=%v, checks=%d", reply, err, checks)
 	}
 }
 
@@ -83,10 +83,10 @@ func TestFlowReturnsLookupErrorOrEmptyEvidence(t *testing.T) {
 			reply, err := flow.Invoke(t.Context(), Request{Query: query, Active: func(context.Context) bool { return true }})
 			if query == "fail" {
 				if !errors.Is(err, wantErr) || reply.Excerpts != "" {
-					t.Fatalf("lookup failure returned %q, %v", reply, err)
+					t.Fatalf("lookup failure returned %v, %v", reply, err)
 				}
 			} else if err != nil || reply.Excerpts != "" || len(reply.Links) != 0 {
-				t.Fatalf("empty lookup returned %q, %v", reply, err)
+				t.Fatalf("empty lookup returned %v, %v", reply, err)
 			}
 		})
 	}

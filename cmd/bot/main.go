@@ -202,11 +202,20 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		return remote, nil
 	}
 	mem.Resolve = providerStore.MemoryResolver(mem, client)
+	gateway.PublicInterests = (store.Library{Pool: pool, Account: cfg.QQ.AccountID}).StickerInterests
+	searches := &search.Fallback{}
+	if key := os.Getenv("LUNARVOW_SEARCH_API_KEY"); key != "" {
+		searches.Brave = &search.Brave{Client: client, Key: key, BaseURL: cfg.Search.BraveBaseURL}
+	}
+	if cfg.Search.OpenSERPURL != "" {
+		searches.OpenSERP = &search.OpenSERP{Client: client, BaseURL: cfg.Search.OpenSERPURL, Engines: cfg.Search.OpenSERPEngines}
+	}
 	var blobs storage.BlobStore = storage.PGBlobStore{Pool: pool}
 	if cfg.Storage.SeaweedFS.FilerURL != "" {
 		blobs = storage.SeaweedFSBlobStore{FilerURL: cfg.Storage.SeaweedFS.FilerURL, Prefix: cfg.Storage.SeaweedFS.Prefix, NapCatBase: cfg.Storage.SeaweedFS.NapCatURL, Client: client}
 	}
 	options := transport.Options{
+		Search:    searches,
 		Models:    &transport.ModelAdmin{Store: modelStore, Gateway: gateway, Providers: names, Sources: providerStore},
 		Tasks:     &store.Tasks{Pool: pool},
 		Library:   &store.Library{Pool: pool, Account: cfg.QQ.AccountID, Blobs: blobs, Memory: mem},
@@ -241,8 +250,8 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		options.QQSummary = func(ctx context.Context) (qq.Summary, error) { return store.QQSummary(ctx, pool, cfg.QQ.AccountID) }
 		qqCtx, stopQQ := context.WithCancel(ctx)
 		var lookup task.Lookup
-		if key := os.Getenv("LUNARVOW_SEARCH_API_KEY"); key != "" {
-			lookup = search.Brave{Client: client, Key: key}
+		if searches.Configured() {
+			lookup = searches
 		}
 		options.Console.Memory = mem
 		qqDone := make(chan struct{})

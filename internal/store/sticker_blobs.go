@@ -106,11 +106,16 @@ func getStickerBlob(ctx context.Context, pool *pgxpool.Pool, blobs storage.BlobS
 
 // Revocations commit before this best-effort cleanup. Shared objects remain available.
 func (l Library) cleanupStickerBlob(ctx context.Context, backend, key string) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	return l.cleanupStickerBlobWithContext(cleanup, backend, key)
+}
+
+func (l Library) cleanupStickerBlobWithContext(ctx context.Context, backend, key string) error {
 	if key == "" {
 		return nil
 	}
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
+	cleanup := ctx
 	release, err := lockStickerObject(cleanup, backend, key)
 	if err != nil {
 		slog.WarnContext(ctx, "表情对象清理延后", "storage_backend", backend, "reason", "对象仍在使用或清理已超时")
@@ -140,16 +145,40 @@ func (l Library) cleanupStickerBlob(ctx context.Context, backend, key string) er
 }
 
 type StickerConfig struct {
-	AutoCollect bool `json:"auto_collect"`
-	AutoSend    bool `json:"auto_send"`
+	AutoCollect   bool `json:"auto_collect"`
+	AutoSend      bool `json:"auto_send"`
+	MinTasteScore int  `json:"min_taste_score"`
+	MaxItems      int  `json:"max_items"`
 }
 
 func (l Library) StickerConfig(ctx context.Context) (StickerConfig, error) {
 	var c StickerConfig
-	err := l.Pool.QueryRow(ctx, `SELECT auto_collect,auto_send FROM sticker_global_config`).Scan(&c.AutoCollect, &c.AutoSend)
+	err := l.Pool.QueryRow(ctx, `SELECT auto_collect,auto_send,min_taste_score,max_items FROM sticker_global_config`).Scan(&c.AutoCollect, &c.AutoSend, &c.MinTasteScore, &c.MaxItems)
 	return c, err
 }
 func (l Library) SetStickerConfig(ctx context.Context, c StickerConfig) error {
-	_, err := l.Pool.Exec(ctx, `UPDATE sticker_global_config SET auto_collect=$1,auto_send=$2,updated_at=now()`, c.AutoCollect, c.AutoSend)
-	return err
+	if c.MinTasteScore < 1 || c.MinTasteScore > 10 || c.MaxItems < 20 || c.MaxItems > 5000 {
+		return InputError("品味门槛应为1～10分，容量应为20～5000张")
+	}
+	tx, err := l.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, `UPDATE sticker_global_config SET auto_collect=$1,auto_send=$2,min_taste_score=$3,max_items=$4,updated_at=now()`, c.AutoCollect, c.AutoSend, c.MinTasteScore, c.MaxItems)
+	if err != nil {
+		return err
+	}
+	items, err := evictStickers(ctx, tx, c.MaxItems)
+	if err != nil {
+		return err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return err
+	}
+	if len(items) > 0 {
+		slog.InfoContext(ctx, "表情库达到容量上限，已淘汰低频旧图", "count", len(items), "max_items", c.MaxItems)
+	}
+	l.cleanupEvictedStickers(ctx, items)
+	return nil
 }

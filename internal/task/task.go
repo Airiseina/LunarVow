@@ -14,12 +14,14 @@ import (
 type Lookup interface {
 	Search(context.Context, string) ([]Hit, error)
 }
-type Hit struct{ Title, URL, Snippet string }
+type Hit struct{ Title, URL, Snippet, Engine string }
 
 // SearchEvidence is the bounded, public part of a lookup that may enter a chat turn.
 type SearchEvidence struct {
 	Excerpts string   `json:"excerpts"`
 	Links    []string `json:"links,omitempty"`
+	Engines  []string `json:"engines,omitempty"`
+	Hits     int      `json:"hits,omitempty"`
 }
 
 type Decision struct {
@@ -87,6 +89,13 @@ func ValidateDecision(raw string) (Decision, bool) {
 			return Decision{}, false
 		}
 		seen[name] = true
+		if name != "kind" && name != "query" {
+			var extra json.RawMessage
+			if d.Decode(&extra) != nil {
+				return Decision{}, false
+			}
+			continue
+		}
 		var value string
 		if err = d.Decode(&value); err != nil {
 			return Decision{}, false
@@ -96,8 +105,6 @@ func ValidateDecision(raw string) (Decision, bool) {
 			out.Kind = value
 		case "query":
 			out.Query = value
-		default:
-			return Decision{}, false
 		}
 	}
 	if end, err := d.Token(); err != nil || end != json.Delim('}') || d.Decode(new(any)) != io.EOF {
@@ -106,9 +113,24 @@ func ValidateDecision(raw string) (Decision, bool) {
 	if out.Kind == "chat" && out.Query == "" {
 		return out, true
 	}
+	if strings.ContainsFunc(out.Query, unicode.IsControl) {
+		return Decision{}, false
+	}
 	out.Query = strings.TrimSpace(out.Query)
 	return out, out.Kind == "lookup" && out.Query != "" && len([]rune(out.Query)) <= 100 &&
 		!strings.ContainsFunc(out.Query, unicode.IsControl)
+}
+
+// ValidHits applies the same source boundary as the excerpts handed to chat.
+func ValidHits(hits []Hit) []Hit {
+	var valid []Hit
+	for _, h := range hits {
+		u, err := url.Parse(h.URL)
+		if err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" && u.User == nil && len(u.String()) <= 320 {
+			valid = append(valid, h)
+		}
+	}
+	return valid
 }
 func Text(s string) string {
 	s = strings.Map(func(r rune) rune {
@@ -127,7 +149,7 @@ func Text(s string) string {
 // Evidence returns excerpts and their source URLs from the same validated hits.
 func Evidence(hits []Hit) (string, []string) {
 	var parts, links []string
-	for _, h := range hits {
+	for _, h := range ValidHits(hits) {
 		if len(parts) == 3 {
 			break
 		}

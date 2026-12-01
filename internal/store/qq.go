@@ -536,6 +536,9 @@ func (s *QQStore) Finish(ctx context.Context, action string, fence int64, state,
 		return err
 	}
 	if state == "confirmed" {
+		if _, err = tx.Exec(ctx, `UPDATE qq_media_items m SET use_count=m.use_count+1,last_used_at=now() FROM actions a WHERE a.id=$1 AND a.qq_media_id=m.id AND a.qq_media_attached`, action); err != nil {
+			return err
+		}
 		if _, err = tx.Exec(ctx, `SELECT id FROM threads WHERE id=$1 FOR UPDATE`, thread); err != nil {
 			return err
 		}

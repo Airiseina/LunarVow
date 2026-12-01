@@ -16,6 +16,7 @@ import (
 	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
 	"lunarvow/internal/trace"
+	"lunarvow/internal/worker/search"
 	"lunarvow/web"
 )
 
@@ -30,6 +31,7 @@ type Options struct {
 	RSI       *store.RSI
 	Console   *store.Console
 	Trace     *trace.Ring
+	Search    *search.Fallback
 }
 
 func NewHTTP(status app.StatusService, username, password string, log *slog.Logger, options ...Options) http.Handler {

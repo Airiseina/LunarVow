@@ -8,8 +8,8 @@ import (
 	"html"
 	"io"
 	"net/http"
-	"net/url"
 	"reflect"
+	"time"
 
 	"trpc.group/trpc-go/trpc-agent-go/graph"
 
@@ -18,39 +18,57 @@ import (
 )
 
 type Brave struct {
-	Client *http.Client
-	Key    string
+	Client  *http.Client
+	Key     string
+	BaseURL string
 }
 
 func (b Brave) Search(ctx context.Context, query string) ([]task.Hit, error) {
-	params := url.Values{"q": {query}, "count": {"3"}, "text_decorations": {"false"}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.search.brave.com/res/v1/web/search?"+params.Encode(), nil)
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	base := b.BaseURL
+	if base == "" {
+		base = "https://api.search.brave.com/res/v1/web/search"
+	}
+	u, err := searchURL(base, "/res/v1/web/search")
+	if err != nil {
+		return nil, err
+	}
+	params := u.Query()
+	params.Set("q", query)
+	params.Set("count", "5")
+	params.Set("text_decorations", "false")
+	u.RawQuery = params.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-Subscription-Token", b.Key)
-	res, err := b.Client.Do(req)
+	res, err := httpClient(b.Client).Do(req)
 	if err != nil {
-		return nil, errors.New("web search unavailable")
+		return nil, requestError(ctx, "Brave", err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, errors.New("web search rejected")
+		return nil, statusError("Brave", res.StatusCode)
 	}
 	const limit = 256 << 10
 	raw, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if err != nil {
+		return nil, requestError(ctx, "Brave", err)
+	}
 	var response struct {
 		Web struct {
 			Results []struct{ Title, URL, Description string }
 		}
 	}
-	if err != nil || len(raw) > limit || json.Unmarshal(raw, &response) != nil {
+	if len(raw) > limit || json.Unmarshal(raw, &response) != nil {
 		return nil, errors.New("invalid web search response")
 	}
 	var hits []task.Hit
 	for _, row := range response.Web.Results {
-		hits = append(hits, task.Hit{Title: html.UnescapeString(row.Title), URL: row.URL, Snippet: html.UnescapeString(row.Description)})
+		hits = append(hits, task.Hit{Title: html.UnescapeString(row.Title), URL: row.URL, Snippet: html.UnescapeString(row.Description), Engine: "brave"})
 	}
 	return hits, nil
 }
@@ -77,7 +95,15 @@ func NewFlow(ctx context.Context, lookup task.Lookup) (*Flow, error) {
 			return call.Finish(task.SearchEvidence{}, err)
 		}
 		excerpts, links := task.Evidence(hits)
-		return graph.State{"evidence": task.SearchEvidence{Excerpts: excerpts, Links: links}}, nil
+		var engines []string
+		seen := map[string]bool{}
+		for _, hit := range task.ValidHits(hits) {
+			if hit.Engine != "" && !seen[hit.Engine] {
+				seen[hit.Engine] = true
+				engines = append(engines, hit.Engine)
+			}
+		}
+		return graph.State{"evidence": task.SearchEvidence{Excerpts: excerpts, Links: links, Engines: engines, Hits: len(task.ValidHits(hits))}}, nil
 	}
 	deliver := func(ctx context.Context, state graph.State) (any, error) {
 		call := workflow.Current[Request, task.SearchEvidence](ctx)

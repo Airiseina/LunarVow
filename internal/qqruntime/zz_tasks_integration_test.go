@@ -279,15 +279,16 @@ func TestA4ConversationalLookupAndManagementBoundary(t *testing.T) {
 	push(8508, 0, 25002, "/bot status")
 	push(8509, 0, 25001, "/bot status")
 	reply("25001", "服务正常")
-	if fake.count.Load() != 2 || count(`SELECT count(*) FROM tickets WHERE workflow='chat.lookup.v1'`) != 1 {
+	if fake.count.Load() != 2 || count(`SELECT count(*) FROM tickets WHERE workflow='chat.lookup.v1'`) != 2 {
 		t.Fatal("duplicate, slash command or invalid routing decision invoked a lookup")
 	}
-	if count(`SELECT count(*) FROM model_calls WHERE purpose='route' AND error_code='invalid_route_decision'`) != 1 {
-		t.Fatal("unexpected destination from model was not rejected")
+	if count(`SELECT count(*) FROM model_calls WHERE purpose='route' AND error_code='invalid_route_decision'`) != 0 ||
+		count(`SELECT count(*) FROM tickets k JOIN threads t ON t.id=k.thread_id WHERE k.goal='公开展览' AND t.group_id='30904'`) != 1 {
+		t.Fatal("extra model metadata changed the originating search destination")
 	}
 	if count(`SELECT count(*) FROM actions a JOIN events e ON e.id=a.event_id JOIN qq_messages q ON q.event_id=e.id
        WHERE q.platform_message_id IN('8505','8506','8507','8508')`) == 0 {
 		t.Fatal("ordinary slash text did not reach normal chat")
 	}
-	t.Log("PASS: optional search chosen from natural conversation, chat remained responsive, lookup resumed once after restart, rejected commands and model destination, verified admin private status")
+	t.Log("PASS: optional search chosen from natural conversation, chat remained responsive, lookup resumed once after restart, ignored model destination metadata, verified admin private status")
 }

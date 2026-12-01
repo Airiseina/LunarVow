@@ -273,7 +273,7 @@ func TestAutomaticStickerTagsAndPreview(t *testing.T) {
 	if err != nil || job == nil {
 		t.Fatal("automatic capture was not queued for vision", err)
 	}
-	if err = f.s.CompleteStickerVision(f.ctx, job, `{"is_meme":true,"tags":["庆祝"],"description":"通用表情"}`, nil); err != nil {
+	if err = f.s.CompleteStickerVision(f.ctx, job, `{"is_meme":true,"taste_score":8,"taste_reason":"符合人设，画面生动","tags":["庆祝"],"description":"通用表情"}`, nil); err != nil {
 		t.Fatal(err)
 	}
 	if f.n(`SELECT count(*) FROM qq_media_items WHERE id=$1 AND state='ready' AND tag='庆祝'`, job.ID) != 1 {
@@ -295,5 +295,23 @@ func TestAutomaticStickerTagsAndPreview(t *testing.T) {
 	server.ServeHTTP(response, req)
 	if response.Code != http.StatusOK || response.Header().Get("Content-Type") != "image/png" {
 		t.Fatal("preview endpoint unavailable")
+	}
+	if err = library.ImportSticker(f.ctx, "public", "", "管理员收藏", imageBytes.Bytes(), true, "管理员选择的照片"); err != nil {
+		t.Fatal(err)
+	}
+	manual, err := f.s.ClaimStickerVision(f.ctx)
+	if err != nil || manual == nil {
+		t.Fatal("manual upload was not queued for vision", err)
+	}
+	if err = f.s.CompleteStickerVision(f.ctx, manual, `{"is_meme":false,"taste_score":1,"tags":["照片"],"description":"视觉补充描述"}`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if f.n(`SELECT count(*) FROM qq_media_items WHERE id=$1 AND is_manual AND state='ready' AND vision_state='done'
+ AND blob_sha IS NOT NULL AND taste_score=1 AND '管理员收藏'=ANY(tags) AND '照片'=ANY(tags) AND description='管理员选择的照片'`, manual.ID) != 1 {
+		t.Fatal("vision revoked a manual collection or replaced its administrator description")
+	}
+	preview, err := library.StickerPreview(f.ctx, manual.ID)
+	if err != nil || len(preview) == 0 {
+		t.Fatal("manual image was deleted after a non-meme vision result", err)
 	}
 }

@@ -182,7 +182,8 @@ func (s *QQStore) SchedulePrivateChat(ctx context.Context, p qq.Policy, friends 
  AND NOT EXISTS(SELECT FROM turns tr WHERE tr.thread_id=t.id AND tr.status IN ('running','queued'))
  AND NOT EXISTS(SELECT FROM actions a JOIN outbox o ON o.action_id=a.id WHERE a.thread_id=t.id AND o.status IN ('pending','sending'))
  AND ($5 OR f.id IS NOT NULL OR r.next_proactive_after<=$3)
- ORDER BY (NOT $5 AND f.id IS NOT NULL) DESC,CASE WHEN NOT $5 THEN f.due_after END,r.score DESC,r.actor_id LIMIT 64`, s.SourceID, friends, now, now.In(beijing).Hour(), manual, cfg.MinIdleHours)
+ ORDER BY CASE WHEN $5 THEN (SELECT max(e.received_at) FROM events e WHERE e.thread_id=t.id AND e.kind='qq_dm_open') END ASC NULLS FIRST,
+ (NOT $5 AND f.id IS NOT NULL) DESC,CASE WHEN NOT $5 THEN f.due_after END,r.score DESC,r.actor_id LIMIT 64`, s.SourceID, friends, now, now.In(beijing).Hour(), manual, cfg.MinIdleHours)
 	if err != nil {
 		return "", "", err
 	}

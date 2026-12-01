@@ -46,6 +46,9 @@ func apiInput(c *gin.Context, value any) bool {
 }
 
 func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
+	admin.POST("/search/probe", func(c *gin.Context) {
+		c.JSON(200, gin.H{"results": o.Search.Probe(c.Request.Context())})
+	})
 	actor := "admin:" + username
 	if a := o.Models; a != nil {
 		if a.Sources != nil {
