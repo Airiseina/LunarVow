@@ -266,16 +266,17 @@ func TestAutomaticStickerTagsAndPreview(t *testing.T) {
 	if err := png.Encode(&imageBytes, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
 		t.Fatal(err)
 	}
-	if captured, err := f.s.CaptureSticker(f.ctx, func(context.Context, qq.Segment) ([]byte, error) { return imageBytes.Bytes(), nil }); !captured || err != nil {
+	if captured, err := f.s.EvaluateAndCaptureSticker(f.ctx, func(context.Context, qq.Segment) ([]byte, error) { return imageBytes.Bytes(), nil }, func(context.Context, string, func(context.Context) bool) (string, error) {
+		return `{"is_meme":true,"taste_score":8,"tags":["庆祝"],"description":"通用表情"}`, nil
+	}); !captured || err != nil {
 		t.Fatal(err)
 	}
-	job, err := f.s.ClaimStickerVision(f.ctx)
-	if err != nil || job == nil {
-		t.Fatal("automatic capture was not queued for vision", err)
+	job := &store.StickerVision{}
+	err := f.pool.QueryRow(f.ctx, `SELECT id FROM qq_media_items WHERE source_id=$1 AND state='ready' AND vision_state='done' AND NOT is_manual`, f.s.SourceID).Scan(&job.ID)
+	if err != nil {
+		t.Fatal("prescreened image was not immediately ready", err)
 	}
-	if err = f.s.CompleteStickerVision(f.ctx, job, `{"is_meme":true,"taste_score":8,"taste_reason":"符合人设，画面生动","tags":["庆祝"],"description":"通用表情"}`, nil); err != nil {
-		t.Fatal(err)
-	}
+
 	if f.n(`SELECT count(*) FROM qq_media_items WHERE id=$1 AND state='ready' AND tag='庆祝'`, job.ID) != 1 {
 		t.Fatal("visual tagging required manual approval")
 	}

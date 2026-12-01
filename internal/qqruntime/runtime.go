@@ -65,6 +65,9 @@ func (r Runtime) Run(ctx context.Context) {
 				ledger.Memory = r.Memory
 				ledger.Blobs = r.Blobs
 				ledger.RSI = r.RSI
+				if r.Chat != nil {
+					ledger.StickerPatrol = r.Chat.PatrolStickers
+				}
 				ledger.Memory.ClassifyConversations = r.Chat != nil
 				if err := ledger.ConfigurePrivateChat(attempt, r.Policy); err != nil {
 					ledger = nil
@@ -107,6 +110,9 @@ func (r Runtime) Run(ctx context.Context) {
 	nightDone := make(chan struct{})
 	go func() { defer close(nightDone); scheduler.RunMemory(ctx, ledger, r.Log) }()
 	chatDone := []chan struct{}{nightDone}
+	patrolDone := make(chan struct{})
+	chatDone = append(chatDone, patrolDone)
+	go func() { defer close(patrolDone); scheduler.RunStickerPatrol(ctx, ledger, r.Log) }()
 	triggerDone := make(chan struct{})
 	chatDone = append(chatDone, triggerDone)
 	go func() {
@@ -146,10 +152,18 @@ func (r Runtime) Run(ctx context.Context) {
 			client := diagnostics.NewClient()
 			defer client.CloseIdleConnections()
 			for pause(ctx, 2*time.Second) {
-				call, stop := context.WithTimeout(ctx, 10*time.Second)
-				_, err := ledger.CaptureSticker(call, func(ctx context.Context, ref qq.Segment) ([]byte, error) {
+				call, stop := context.WithTimeout(ctx, 35*time.Second)
+				var tagger func(context.Context, string, func(context.Context) bool) (string, error)
+				binding, bindingErr := r.Chat.Active(call)
+				if bindingErr == nil {
+					target := binding.Bindings["vision"]
+					if target.Model != "" && target.Provider != "disabled" && r.Chat.HasProvider(call, target.Provider) {
+						tagger = r.Chat.StickerTag
+					}
+				}
+				_, err := ledger.EvaluateAndCaptureSticker(call, func(ctx context.Context, ref qq.Segment) ([]byte, error) {
 					return sticker.Download(ctx, client, ref, r.Client.ImageURL)
-				})
+				}, tagger)
 				stop()
 				if err != nil && ctx.Err() == nil {
 					r.Log.Warn("表情采集延后", "code", "image_unavailable")

@@ -2,28 +2,39 @@ package store
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
+	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+
 	"lunarvow/internal/qq"
+	"lunarvow/internal/worker/sticker"
 )
 
-// Explicit bookmarks remain collectable independently of the global automatic switch.
-const captureAllowed = `m.state<>'revoked' AND m.platform_ref->>'type'='image'
- AND (m.tag<>'' OR (SELECT auto_collect FROM sticker_global_config))
+const captureAllowed = `m.platform_ref->>'type'='image'
+ AND (m.is_manual OR ((SELECT auto_collect FROM sticker_global_config) AND NOT EXISTS(
+ SELECT FROM qq_media_rejected r WHERE r.source_id=m.source_id AND r.asset_key=m.asset_key AND r.rejected_at>now()-interval '30 days')))
  AND EXISTS(SELECT FROM qq_media_origins o WHERE o.media_id=m.id AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=o.event_id))`
 
-func (s *QQStore) CaptureSticker(ctx context.Context, download func(context.Context, qq.Segment) ([]byte, error)) (bool, error) {
+type stickerTagger func(context.Context, string, func(context.Context) bool) (string, error)
+
+func (s *QQStore) EvaluateAndCaptureSticker(ctx context.Context, download func(context.Context, qq.Segment) ([]byte, error), tagger stickerTagger) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
 	var id, revision int64
 	var attempt int
+	var manual bool
 	var data []byte
 	err := s.Pool.QueryRow(ctx, `WITH next AS (
-		SELECT m.id FROM qq_media_items m WHERE m.source_id=$1 AND m.capture_after<=now() AND m.capture_attempts<3 AND `+captureAllowed+`
-		ORDER BY m.capture_after,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED)
-		UPDATE qq_media_items m SET capture_attempts=m.capture_attempts+1,capture_after=now()+interval '1 minute' FROM next WHERE next.id=m.id
-		RETURNING m.id,m.revision,m.capture_attempts,m.platform_ref`, s.SourceID).Scan(&id, &revision, &attempt, &data)
+ SELECT m.id FROM qq_media_items m WHERE m.source_id=$1 AND m.capture_after<=now() AND m.capture_attempts<3 AND `+captureAllowed+`
+ AND (m.is_manual OR $2) ORDER BY m.capture_after,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED)
+ UPDATE qq_media_items m SET capture_attempts=m.capture_attempts+1,capture_after=now()+interval '1 minute' FROM next WHERE next.id=m.id
+ RETURNING m.id,m.revision,m.capture_attempts,m.platform_ref,m.is_manual`, s.SourceID, tagger != nil).Scan(&id, &revision, &attempt, &data, &manual)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -42,31 +53,144 @@ func (s *QQStore) CaptureSticker(ctx context.Context, download func(context.Cont
 	if err != nil {
 		return false, err
 	}
+	var vision sticker.Vision
+	if !manual {
+		active := func(call context.Context) bool {
+			var ok bool
+			err := s.Pool.QueryRow(call, `SELECT EXISTS(SELECT FROM qq_media_items m WHERE m.id=$1 AND m.source_id=$2 AND m.revision=$3 AND m.capture_attempts=$4 AND `+captureAllowed+`)`, id, s.SourceID, revision, attempt).Scan(&ok)
+			return err == nil && ok
+		}
+		image := "data:" + http.DetectContentType(clean) + ";base64," + base64.StdEncoding.EncodeToString(clean)
+		label, err := tagger(ctx, image, active)
+		if err != nil {
+			return false, err
+		}
+		vision, err = sticker.ParseVision(label)
+		if err != nil {
+			return false, err
+		}
+	}
+	// Recheck the live candidate and current threshold before any object PUT.
+	live, rejected, err := s.screenStickerCandidate(ctx, id, revision, attempt, vision)
+	if err != nil || !live || rejected {
+		return rejected, err
+	}
 	blob, err := putSticker(ctx, (Library{Pool: s.Pool, Blobs: s.Blobs}).blobStore(), clean)
 	if err != nil {
 		return false, err
 	}
-	defer (Library{Pool: s.Pool, Account: s.Account, Blobs: s.Blobs}).cleanupStickerBlob(ctx, blob.backend, blob.key)
-	defer blob.release()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = (Library{Pool: s.Pool, Blobs: s.Blobs}).cleanupStickerBlob(ctx, blob.backend, blob.key)
+		}
+	}()
+	defer func() { blob.release() }()
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback(ctx)
-	// The upload has completed; only metadata is changed in this transaction.
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(64021)`); err != nil {
+	var minimum, capacity int
+	var collect bool
+	if err = tx.QueryRow(ctx, `SELECT min_taste_score,max_items,auto_collect FROM sticker_global_config FOR UPDATE`).Scan(&minimum, &capacity, &collect); err != nil {
 		return false, err
 	}
-	var live bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM qq_media_items m WHERE id=$1 AND source_id=$2 AND revision=$3 AND capture_attempts=$4 AND `+captureAllowed+` FOR UPDATE OF m)`, id, s.SourceID, revision, attempt).Scan(&live); err != nil || !live {
+	var tags []string
+	var description string
+	err = tx.QueryRow(ctx, `SELECT m.is_manual,m.tags,m.description FROM qq_media_items m WHERE m.id=$1 AND m.source_id=$2 AND m.revision=$3 AND m.capture_attempts=$4 AND `+captureAllowed+` FOR UPDATE OF m`, id, s.SourceID, revision, attempt).Scan(&manual, &tags, &description)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
 		return false, err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE qq_media_items SET blob_sha=NULLIF($2,''),storage_backend=$3,storage_key=$4,platform_ref=NULL,revision=revision+1,vision_state='queued',state='pending' WHERE id=$1`, id, blob.pgSHA, blob.backend, blob.key); err != nil {
+	// A concurrent configuration edit may have raised the threshold during the PUT.
+	if !manual && (!collect || !vision.IsMeme || vision.TasteScore < minimum) {
+		return false, nil
+	}
+	tags = sticker.ParseTags(strings.Join(append(tags, vision.Tags...), " "))
+	if description == "" {
+		description = vision.Description
+	}
+	tag := ""
+	if len(tags) > 0 {
+		tag = tags[0]
+	}
+	state := "done"
+	if manual {
+		if tagger != nil {
+			state = "queued"
+		} else {
+			state = ""
+		}
+	}
+	score := vision.TasteScore
+	if manual {
+		score = 10
+	}
+	_, err = tx.Exec(ctx, `UPDATE qq_media_items SET blob_sha=NULLIF($2,''),storage_backend=$3,storage_key=$4,platform_ref=NULL,
+ asset_key=CASE WHEN thread_id IS NOT NULL THEN asset_key||':pool:'||id::text ELSE asset_key END,thread_id=NULL,
+ state='ready',vision_state=$5,vision_until=NULL,tag=$6,tags=$7,description=$8,taste_score=$9,taste_reason=$10,
+ revision=revision+1,last_reviewed_at=now() WHERE id=$1`, id, blob.pgSHA, blob.backend, blob.key, state, tag, tags, description, score, vision.TasteReason)
+	if err != nil {
 		return false, err
+	}
+	var evicted []stickerRemoval
+	if !manual {
+		evicted, err = evictStickers(ctx, tx, capacity)
+		if err != nil {
+			return false, err
+		}
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return false, err
 	}
-	slog.InfoContext(ctx, "表情图片采集完成", "id", id, "bytes", len(clean))
+	committed = true
+	// Release before cleanup: the capacity victim can be the just-uploaded object.
+	blob.release()
+	blob.release = func() {}
+	(Library{Pool: s.Pool, Blobs: s.Blobs}).cleanupEvictedStickers(ctx, evicted)
+	slog.InfoContext(ctx, "表情图片鉴图收录完成", "id", id, "bytes", len(clean), "is_manual", manual, "taste_score", score)
+	if len(evicted) > 0 {
+		slog.InfoContext(ctx, "表情库达到容量上限，已淘汰低频旧图", "count", len(evicted), "max_items", capacity)
+	}
 	return true, nil
+}
+
+func (s *QQStore) screenStickerCandidate(ctx context.Context, id, revision int64, attempt int, vision sticker.Vision) (bool, bool, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return false, false, err
+	}
+	defer tx.Rollback(ctx)
+	var minimum int
+	if err = tx.QueryRow(ctx, `SELECT min_taste_score FROM sticker_global_config FOR UPDATE`).Scan(&minimum); err != nil {
+		return false, false, err
+	}
+	var manual bool
+	err = tx.QueryRow(ctx, `SELECT m.is_manual FROM qq_media_items m WHERE m.id=$1 AND m.source_id=$2 AND m.revision=$3 AND m.capture_attempts=$4 AND `+captureAllowed+` FOR UPDATE OF m`, id, s.SourceID, revision, attempt).Scan(&manual)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	rejected := !manual && (!vision.IsMeme || vision.TasteScore < minimum)
+	if rejected {
+		items, err := deleteStickers(ctx, tx, []int64{id}, true)
+		if err != nil {
+			return false, false, err
+		}
+		if err = rememberStickerRemovals(ctx, tx, items, vision.TasteReason); err != nil {
+			return false, false, err
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return false, false, err
+	}
+	if rejected {
+		slog.InfoContext(ctx, "表情候选内存鉴图未通过，已直接丢弃（未落盘）", "id", id, "is_meme", vision.IsMeme, "taste_score", vision.TasteScore, "min_taste_score", minimum, "reason", vision.TasteReason)
+	}
+	return true, rejected, nil
 }

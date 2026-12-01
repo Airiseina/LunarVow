@@ -123,49 +123,59 @@ func (l Library) cleanupStickerBlobWithContext(ctx context.Context, backend, key
 	}
 	defer release()
 	var used bool
-	err = l.Pool.QueryRow(cleanup, `SELECT EXISTS(SELECT FROM qq_media_items WHERE state<>'revoked' AND ((storage_backend='pg' AND blob_sha=$2) OR (storage_backend=$1 AND storage_key=$2)))`, backend, key).Scan(&used)
+	err = l.Pool.QueryRow(cleanup, `SELECT EXISTS(SELECT FROM qq_media_items WHERE ((storage_backend='pg' AND blob_sha=$2) OR (storage_backend=$1 AND storage_key=$2)))`, backend, key).Scan(&used)
 	if err != nil {
 		slog.WarnContext(ctx, "表情对象清理延后", "storage_backend", backend, "reason", "无法查询对象引用")
 		return nil
 	}
 	if used {
-		return nil
+		_, err = l.Pool.Exec(ctx, `DELETE FROM qq_media_blob_cleanup WHERE backend=$1 AND object_key=$2`, backend, key)
+		return err
 	}
 	var blobs storage.BlobStore = storage.PGBlobStore{Pool: l.Pool}
 	if backend != "pg" {
 		blobs = l.Blobs
 	}
 	if blobs == nil || blobs.Backend() != backend {
-		return nil
+		return errors.New("未配置待清理的表情存储")
 	}
 	if err = blobs.Delete(cleanup, key); err != nil {
 		slog.WarnContext(ctx, "表情对象清理延后", "storage_backend", backend, "reason", err.Error())
+		return err
 	}
-	return nil
+	_, err = l.Pool.Exec(ctx, `DELETE FROM qq_media_blob_cleanup WHERE backend=$1 AND object_key=$2`, backend, key)
+	return err
 }
 
 type StickerConfig struct {
-	AutoCollect   bool `json:"auto_collect"`
-	AutoSend      bool `json:"auto_send"`
-	MinTasteScore int  `json:"min_taste_score"`
-	MaxItems      int  `json:"max_items"`
+	AutoCollect        bool       `json:"auto_collect"`
+	AutoSend           bool       `json:"auto_send"`
+	MinTasteScore      int        `json:"min_taste_score"`
+	MaxItems           int        `json:"max_items"`
+	PatrolEnabled      bool       `json:"patrol_enabled"`
+	PatrolIntervalDays int        `json:"patrol_interval_days"`
+	PatrolBatchSize    int        `json:"patrol_batch_size"`
+	LastPatrolAt       *time.Time `json:"last_patrol_at"`
 }
 
 func (l Library) StickerConfig(ctx context.Context) (StickerConfig, error) {
 	var c StickerConfig
-	err := l.Pool.QueryRow(ctx, `SELECT auto_collect,auto_send,min_taste_score,max_items FROM sticker_global_config`).Scan(&c.AutoCollect, &c.AutoSend, &c.MinTasteScore, &c.MaxItems)
+	err := l.Pool.QueryRow(ctx, `SELECT auto_collect,auto_send,min_taste_score,max_items,patrol_enabled,patrol_interval_days,patrol_batch_size,last_patrol_at FROM sticker_global_config`).Scan(&c.AutoCollect, &c.AutoSend, &c.MinTasteScore, &c.MaxItems, &c.PatrolEnabled, &c.PatrolIntervalDays, &c.PatrolBatchSize, &c.LastPatrolAt)
 	return c, err
 }
 func (l Library) SetStickerConfig(ctx context.Context, c StickerConfig) error {
 	if c.MinTasteScore < 1 || c.MinTasteScore > 10 || c.MaxItems < 20 || c.MaxItems > 5000 {
 		return InputError("品味门槛应为1～10分，容量应为20～5000张")
 	}
+	if c.PatrolIntervalDays < 1 || c.PatrolIntervalDays > 90 || c.PatrolBatchSize < 5 || c.PatrolBatchSize > 50 {
+		return InputError("巡视周期应为1～90天，单批应为5～50张")
+	}
 	tx, err := l.Pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	_, err = tx.Exec(ctx, `UPDATE sticker_global_config SET auto_collect=$1,auto_send=$2,min_taste_score=$3,max_items=$4,updated_at=now()`, c.AutoCollect, c.AutoSend, c.MinTasteScore, c.MaxItems)
+	_, err = tx.Exec(ctx, `UPDATE sticker_global_config SET auto_collect=$1,auto_send=$2,min_taste_score=$3,max_items=$4,patrol_enabled=$5,patrol_interval_days=$6,patrol_batch_size=$7,updated_at=now()`, c.AutoCollect, c.AutoSend, c.MinTasteScore, c.MaxItems, c.PatrolEnabled, c.PatrolIntervalDays, c.PatrolBatchSize)
 	if err != nil {
 		return err
 	}

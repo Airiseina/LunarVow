@@ -83,6 +83,18 @@ func (s *QQStore) MaintainMemory(ctx context.Context) error {
 		return err
 	}
 	if !time.Now().Before(next) {
+		// Drop duplicate unbacked candidates that were already queued when another
+		// conversation rejected the same asset. Manual bookmarks always survive.
+		if _, err = tx.Exec(ctx, `DELETE FROM qq_media_items m USING qq_media_rejected r
+ WHERE m.source_id=$1 AND r.source_id=m.source_id AND r.asset_key=m.asset_key
+ AND r.rejected_at>now()-interval '30 days'
+ AND NOT m.is_manual AND m.state='pending' AND m.blob_sha IS NULL AND m.storage_key=''
+ AND m.platform_ref->>'type'='image'`, s.SourceID); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `DELETE FROM qq_media_rejected WHERE source_id=$1 AND rejected_at<now()-interval '30 days'`, s.SourceID); err != nil {
+			return err
+		}
 		if _, err = tx.Exec(ctx, `UPDATE qq_messages SET text_body='',segments='[]'::jsonb WHERE event_id IN (
           SELECT e.id FROM events e JOIN qq_messages q ON q.event_id=e.id WHERE e.source_id=$1 AND e.qq_observed AND NOT q.memory_eligible
           AND e.received_at<now()-interval '14 days' AND (q.text_body<>'' OR q.segments<>'[]'::jsonb) ORDER BY e.received_at LIMIT 200)`, s.SourceID); err != nil {

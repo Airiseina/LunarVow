@@ -374,13 +374,15 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 	if count(`SELECT count(*) FROM qq_media_items WHERE source_id=$1 AND platform_ref IS NOT NULL`, ledger.SourceID) != 2 {
 		t.Fatal("ordinary group image / market face were dropped")
 	}
-	captured, err := ledger.CaptureSticker(ctx, func(_ context.Context, ref qq.Segment) ([]byte, error) {
+	captured, err := ledger.EvaluateAndCaptureSticker(ctx, func(_ context.Context, ref qq.Segment) ([]byte, error) {
 		if ref.Data["url"] != photo.Data["url"] {
 			t.Fatal("wrong media capture")
 		}
 		return file.Bytes(), nil
+	}, func(context.Context, string, func(context.Context) bool) (string, error) {
+		return `{"is_meme":true,"taste_score":8,"tags":["安慰"],"description":"通用表情"}`, nil
 	})
-	if err != nil || !captured || count(`SELECT count(*) FROM qq_media_items WHERE source_id=$1 AND asset_key LIKE 'qqimg:%' AND blob_sha IS NOT NULL AND tag='' AND platform_ref IS NULL`, ledger.SourceID) != 1 {
+	if err != nil || !captured || count(`SELECT count(*) FROM qq_media_items WHERE source_id=$1 AND asset_key LIKE 'qqimg:%' AND blob_sha IS NOT NULL AND tag='安慰' AND state='ready' AND platform_ref IS NULL`, ledger.SourceID) != 1 {
 		t.Fatal("image was not captured automatically using the collection setting", err)
 	}
 	accept(makeMessage(admin, group, "收藏表情：安慰", mediaMessage.MessageID, true), true)

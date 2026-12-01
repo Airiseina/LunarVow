@@ -112,7 +112,7 @@ func (l Library) ImportSticker(ctx context.Context, kind, target, tag string, ra
 		desc = sticker.Bound(description[0], 500)
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO qq_media_items(source_id,thread_id,asset_key,blob_sha,tag,tags,description,state,vision_state,storage_backend,storage_key,is_manual,taste_score)
- VALUES($1,NULLIF($2,'')::uuid,'sha:'||$3,NULLIF($4,''),$5,$6,$7,CASE WHEN $8 THEN 'pending' ELSE 'ready' END,CASE WHEN $8 THEN 'queued' ELSE '' END,$9,$10,true,10)
+ VALUES($1,NULLIF($2,'')::uuid,'sha:'||$3,NULLIF($4,''),$5,$6,$7,'ready',CASE WHEN $8 THEN 'queued' ELSE '' END,$9,$10,true,10)
  ON CONFLICT(source_id,thread_id,asset_key) DO UPDATE SET is_manual=true`, source, thread, blob.sha, blob.pgSHA, tags[0], tags, desc, vision, blob.backend, blob.key)
 	if err != nil {
 		return err
@@ -124,7 +124,7 @@ func (l Library) Stickers(ctx context.Context) ([]Sticker, error) {
 	rows, err := l.Pool.Query(ctx, `SELECT m.id,COALESCE(t.kind||':'||COALESCE(t.group_id,t.owner_id),'public'),
       CASE WHEN m.face_id IS NOT NULL THEN 'face' ELSE coalesce(m.platform_ref->>'type','image') END,m.tag,CASE WHEN m.platform_ref->>'type'='image' AND m.state<>'revoked' THEN CASE WHEN m.capture_attempts>=3 AND m.capture_after<=now() THEN 'capture_failed' ELSE 'capturing' END ELSE m.state END,m.vision_state,m.vision_suggestion,(m.blob_sha IS NOT NULL OR m.storage_key<>'') AND m.state<>'revoked',m.tags,m.description,m.storage_backend
       ,m.taste_score,m.taste_reason,m.is_manual,m.use_count,m.last_used_at FROM qq_media_items m JOIN sources s ON s.id=m.source_id LEFT JOIN threads t ON t.id=m.thread_id
-      WHERE s.kind='qq_onebot11' AND s.account_id=$1 ORDER BY m.id DESC LIMIT 100`, l.Account)
+      WHERE s.kind='qq_onebot11' AND s.account_id=$1 AND m.state<>'revoked' ORDER BY m.id DESC LIMIT 100`, l.Account)
 	if err != nil {
 		return nil, err
 	}
@@ -141,37 +141,42 @@ func (l Library) UpdateSticker(ctx context.Context, id int64, tag string, revoke
 		return err
 	}
 	defer tx.Rollback(ctx)
-	var backend, key string
-	err = tx.QueryRow(ctx, `SELECT m.storage_backend,CASE WHEN m.storage_backend='pg' THEN coalesce(m.blob_sha,'') ELSE m.storage_key END
-  FROM qq_media_items m JOIN sources s ON s.id=m.source_id WHERE m.id=$1 AND s.kind='qq_onebot11' AND s.account_id=$2 AND m.state<>'revoked' FOR UPDATE OF m`, id, l.Account).Scan(&backend, &key)
+	// Serialize deletions with admissions/capacity edits; no external IO in this transaction.
+	if _, err = tx.Exec(ctx, `SELECT singleton FROM sticker_global_config FOR UPDATE`); err != nil {
+		return err
+	}
+	var exists int64
+	err = tx.QueryRow(ctx, `SELECT m.id FROM qq_media_items m JOIN sources s ON s.id=m.source_id WHERE m.id=$1 AND s.kind='qq_onebot11' AND s.account_id=$2 FOR UPDATE OF m`, id, l.Account).Scan(&exists)
 	if err != nil {
 		return err
 	}
-	tags := sticker.ParseTags(tag)
-	first := ""
-	if len(tags) > 0 {
-		first = tags[0]
+	if revoke {
+		removed, err := deleteStickers(ctx, tx, []int64{id}, false)
+		if err != nil {
+			return err
+		}
+		if err = rememberStickerRemovals(ctx, tx, removed, "管理员删除"); err != nil {
+			return err
+		}
+		if err = tx.Commit(ctx); err != nil {
+			return err
+		}
+		l.cleanupEvictedStickers(ctx, removed)
+		return nil
 	}
+	tags := sticker.ParseTags(tag)
 	var desc *string
 	if len(description) > 0 {
 		v := sticker.Bound(description[0], 500)
 		desc = &v
 	}
 	_, err = tx.Exec(ctx, `UPDATE qq_media_items SET tag=$2,tags=$3,description=coalesce($4,description),
-  state=CASE WHEN $5 THEN 'revoked' WHEN face_id IS NOT NULL OR platform_ref->>'type'='mface' THEN 'ready' ELSE state END,
-  blob_sha=CASE WHEN $5 THEN NULL ELSE blob_sha END,platform_ref=CASE WHEN $5 THEN NULL ELSE platform_ref END,
-  revision=revision+1,vision_state=CASE WHEN $5 THEN '' WHEN vision_state='running' THEN 'queued' ELSE vision_state END,vision_until=NULL
-  WHERE id=$1`, id, first, tags, desc, revoke)
+ state=CASE WHEN is_manual AND coalesce(platform_ref->>'type','')<>'image' OR face_id IS NOT NULL OR platform_ref->>'type'='mface' THEN 'ready' ELSE state END,
+ revision=revision+1,vision_state=CASE WHEN vision_state='running' THEN 'queued' ELSE vision_state END,vision_until=NULL WHERE id=$1`, id, tags[0], tags, desc)
 	if err != nil {
 		return err
 	}
-	if err = tx.Commit(ctx); err != nil {
-		return err
-	}
-	if revoke {
-		return l.cleanupStickerBlob(ctx, backend, key)
-	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 func stickerPixels(raw []byte) ([]byte, error) {
@@ -280,6 +285,13 @@ func (s *QQStore) collectStickers(ctx context.Context, tx pgx.Tx, m qq.Message, 
 				return err
 			}
 		}
+		var rejected bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM qq_media_rejected WHERE source_id=$1 AND asset_key=$2 AND rejected_at>now()-interval '30 days')`, s.SourceID, key).Scan(&rejected); err != nil {
+			return err
+		}
+		if rejected {
+			continue
+		}
 		if _, err := s.saveStickerReference(ctx, tx, event, thread, key, ref, ""); err != nil {
 			return err
 		}
@@ -308,8 +320,9 @@ func (s *QQStore) saveStickerReference(ctx context.Context, tx pgx.Tx, event, th
 	err := tx.QueryRow(ctx, `WITH item AS (
 		INSERT INTO qq_media_items(source_id,thread_id,asset_key,face_id,platform_ref,tag,tags,description,state,is_manual,taste_score)
 		SELECT $1,$2,$3,nullif($4,''),$5::jsonb,$6,$8,coalesce($9,''),CASE WHEN $6='' OR $5::jsonb->>'type'='image' THEN 'pending' ELSE 'ready' END,$6<>'',CASE WHEN $6<>'' THEN 10 ELSE 0 END
-		WHERE EXISTS(SELECT FROM qq_media_items WHERE source_id=$1 AND thread_id=$2 AND asset_key=$3)
-		   OR (SELECT count(*) FROM qq_media_items WHERE thread_id=$2)<128
+		WHERE ($6<>'' OR NOT EXISTS(SELECT FROM qq_media_rejected WHERE source_id=$1 AND asset_key=$3 AND rejected_at>now()-interval '30 days'))
+		 AND (EXISTS(SELECT FROM qq_media_items WHERE source_id=$1 AND thread_id=$2 AND asset_key=$3)
+		   OR (SELECT count(*) FROM qq_media_items WHERE thread_id=$2)<128)
 		ON CONFLICT(source_id,thread_id,asset_key) DO UPDATE SET
 		is_manual=qq_media_items.is_manual OR excluded.is_manual,
 		tag=CASE WHEN $6='' THEN qq_media_items.tag ELSE $6 END,
@@ -317,7 +330,7 @@ func (s *QQStore) saveStickerReference(ctx context.Context, tx pgx.Tx, event, th
  description=coalesce($9,qq_media_items.description),
  vision_state=CASE WHEN $6<>'' AND qq_media_items.vision_state='running' THEN 'queued' ELSE qq_media_items.vision_state END,
  vision_until=CASE WHEN $6<>'' AND qq_media_items.vision_state='running' THEN NULL ELSE qq_media_items.vision_until END,
-		state=CASE WHEN $6='' OR qq_media_items.vision_state<>'done' AND (qq_media_items.blob_sha IS NOT NULL OR qq_media_items.storage_key<>'' OR qq_media_items.platform_ref->>'type'='image') THEN qq_media_items.state ELSE 'ready' END,
+		state=CASE WHEN $6='' OR qq_media_items.platform_ref->>'type'='image' THEN qq_media_items.state ELSE 'ready' END,
 		revision=qq_media_items.revision+CASE WHEN $6='' OR qq_media_items.tag=$6 THEN 0 ELSE 1 END,
 		platform_ref=CASE WHEN qq_media_items.platform_ref IS NULL THEN NULL ELSE excluded.platform_ref END,
 		capture_attempts=CASE WHEN qq_media_items.capture_attempts>=3 AND ($6<>'' OR qq_media_items.platform_ref IS DISTINCT FROM excluded.platform_ref) THEN 0 ELSE qq_media_items.capture_attempts END
@@ -399,7 +412,7 @@ func (s *QQStore) chooseStickerByQuery(ctx context.Context, tx pgx.Tx, t *Turn, 
  AND NOT EXISTS(SELECT FROM qq_media_scopes scope WHERE scope.thread_id=$2 AND NOT scope.send)
  AND NOT EXISTS(SELECT FROM qq_relations r WHERE r.source_id=$1 AND r.actor_id=$3 AND r.media_optout)
  AND (m.asset_key LIKE 'sha:%' OR EXISTS(SELECT FROM qq_media_origins o WHERE o.media_id=m.id AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=o.event_id)))
- AND ($5 OR NOT EXISTS(SELECT FROM actions a JOIN outbox o ON o.action_id=a.id WHERE a.thread_id=$2 AND a.qq_media_id IS NOT NULL
+ AND ($5 OR NOT EXISTS(SELECT FROM actions a JOIN outbox o ON o.action_id=a.id WHERE a.thread_id=$2 AND (a.qq_media_id IS NOT NULL OR a.qq_media_attached)
    AND a.created_at>now()-interval '2 minutes' AND o.status IN ('pending','sending','confirmed','unknown','needs_attention')))
  ORDER BY CASE WHEN $4=ANY(m.tags) THEN 0 WHEN EXISTS(SELECT FROM unnest(m.tags) tag WHERE tag ILIKE '%'||$4||'%' OR $4 ILIKE '%'||tag||'%') THEN 1 ELSE 2 END,random() LIMIT 1`, s.SourceID, t.Thread, t.Message.Actor, query, sticker.Requested(user)).Scan(&id, &version, &tags, &backend)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -518,11 +531,11 @@ func (s *QQStore) CompleteStickerVision(ctx context.Context, job *StickerVision,
 	if err = tx.QueryRow(ctx, `SELECT min_taste_score,max_items FROM sticker_global_config FOR UPDATE`).Scan(&minimum, &capacity); err != nil {
 		return err
 	}
-	var backend, key, description string
+	var description string
 	var manual bool
 	var existingTags []string
-	err = tx.QueryRow(ctx, `SELECT storage_backend,CASE WHEN storage_backend='pg' THEN coalesce(blob_sha,'') ELSE storage_key END,tags,description,is_manual FROM qq_media_items
- WHERE id=$1 AND revision=$2 AND source_id=$3 AND state IN ('ready','pending') AND vision_state='running' AND vision_until>now() FOR UPDATE`, job.ID, job.Revision, s.SourceID).Scan(&backend, &key, &existingTags, &description, &manual)
+	err = tx.QueryRow(ctx, `SELECT tags,description,is_manual FROM qq_media_items
+ WHERE id=$1 AND revision=$2 AND source_id=$3 AND state IN ('ready','pending') AND vision_state='running' AND vision_until>now() FOR UPDATE`, job.ID, job.Revision, s.SourceID).Scan(&existingTags, &description, &manual)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -538,11 +551,25 @@ func (s *QQStore) CompleteStickerVision(ctx context.Context, job *StickerVision,
 		tag = tags[0]
 	}
 	accepted := manual || (vision.IsMeme && vision.TasteScore >= minimum)
-	_, err = tx.Exec(ctx, `UPDATE qq_media_items SET vision_state='done',vision_until=NULL,vision_suggestion=$4,taste_score=$8,taste_reason=$9,
- tag=$4,tags=$5,description=$6,state=CASE WHEN $7 THEN 'ready' ELSE 'revoked' END,
- asset_key=CASE WHEN $7 AND thread_id IS NOT NULL THEN asset_key||':pool:'||id::text ELSE asset_key END,
- thread_id=CASE WHEN $7 THEN NULL ELSE thread_id END,
- blob_sha=CASE WHEN $7 THEN blob_sha ELSE NULL END,platform_ref=CASE WHEN $7 THEN platform_ref ELSE NULL END,revision=revision+1 WHERE id=$1 AND revision=$2 AND source_id=$3`, job.ID, job.Revision, s.SourceID, tag, tags, vision.Description, accepted, vision.TasteScore, vision.TasteReason)
+	if !accepted {
+		removed, err := deleteStickers(ctx, tx, []int64{job.ID}, true)
+		if err != nil {
+			return err
+		}
+		if err = rememberStickerRemovals(ctx, tx, removed, vision.TasteReason); err != nil {
+			return err
+		}
+		if err = tx.Commit(ctx); err != nil {
+			return err
+		}
+		slog.InfoContext(ctx, "表情自动收录未通过品味筛选", "id", job.ID, "is_meme", vision.IsMeme, "taste_score", vision.TasteScore, "min_taste_score", minimum, "reason", vision.TasteReason)
+		(Library{Pool: s.Pool, Blobs: s.Blobs}).cleanupEvictedStickers(ctx, removed)
+		return nil
+	}
+	_, err = tx.Exec(ctx, `UPDATE qq_media_items SET vision_state='done',vision_until=NULL,vision_suggestion=$4,
+ tag=$4,tags=$5,description=$6,state='ready',taste_score=$7,taste_reason=$8,last_reviewed_at=now(),
+ asset_key=CASE WHEN thread_id IS NOT NULL THEN asset_key||':pool:'||id::text ELSE asset_key END,
+ thread_id=NULL,revision=revision+CASE WHEN is_manual THEN 0 ELSE 1 END WHERE id=$1 AND revision=$2 AND source_id=$3`, job.ID, job.Revision, s.SourceID, tag, tags, vision.Description, vision.TasteScore, vision.TasteReason)
 	if err != nil {
 		return err
 	}
@@ -557,10 +584,6 @@ func (s *QQStore) CompleteStickerVision(ctx context.Context, job *StickerVision,
 		return err
 	}
 	slog.InfoContext(ctx, "表情视觉打标完成", "id", job.ID, "is_meme", vision.IsMeme, "tags", tags)
-	if !accepted {
-		slog.InfoContext(ctx, "表情自动收录未通过品味筛选", "id", job.ID, "is_meme", vision.IsMeme, "taste_score", vision.TasteScore, "min_taste_score", minimum, "reason", vision.TasteReason, "is_manual", manual)
-		evicted = append(evicted, stickerRemoval{job.ID, backend, key})
-	}
 	if accepted && len(evicted) > 0 {
 		slog.InfoContext(ctx, "表情库达到容量上限，已淘汰低频旧图", "count", len(evicted), "max_items", capacity)
 	}

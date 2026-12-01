@@ -274,9 +274,14 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 				ledger, err := options.Console.Ledger(db)
 				cancel()
 				if err == nil {
+					ledger.Blobs = blobs
+					ledger.StickerPatrol = gateway.PatrolStickers
+					patrolDone := make(chan struct{})
+					go func() { defer close(patrolDone); scheduler.RunStickerPatrol(work, ledger, log) }()
 					policy := qq.NewPolicy(cfg.QQ.AccountID, cfg.QQ.DisabledGroups)
 					policy.ProactiveDM = cfg.QQ.ProactiveDM
 					scheduler.RunAdminTriggers(work, ledger, policy, nil, log)
+					<-patrolDone
 					return
 				}
 				select {

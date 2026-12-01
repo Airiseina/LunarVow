@@ -10,7 +10,7 @@ import (
 )
 
 func validTrigger(kind string) bool {
-	return kind == "memory" || kind == "group" || kind == "dm" || kind == "rsi"
+	return kind == "memory" || kind == "group" || kind == "dm" || kind == "rsi" || kind == "sticker_patrol"
 }
 func queueAdminTrigger(ctx context.Context, tx pgx.Tx, source, kind, actor, event string, target ...string) (int64, error) {
 	if !validTrigger(kind) {

@@ -27,6 +27,7 @@ type QQStore struct {
 	Memory            MemoryServices
 	Blobs             storage.BlobStore
 	RSI               *RSI
+	StickerPatrol     sticker.PatrolFunc
 }
 
 func OpenQQ(ctx context.Context, pool *pgxpool.Pool, account string) (*QQStore, error) {
@@ -531,6 +532,13 @@ func (s *QQStore) Finish(ctx context.Context, action string, fence int64, state,
 	}
 	if _, err = tx.Exec(ctx, `UPDATE outbox SET status=$2,outcome_code=$3,platform_message_id=NULLIF($4,''),lease_owner=NULL,lease_until=NULL WHERE action_id=$1`, action, state, code, messageID); err != nil {
 		return err
+	}
+	// Match hard-delete's media -> action order. NO KEY UPDATE still permits
+	// concurrent enqueues to reference this image while we account for delivery.
+	if state == "confirmed" {
+		if _, err = tx.Exec(ctx, `SELECT m.id FROM qq_media_items m JOIN actions a ON a.qq_media_id=m.id WHERE a.id=$1 FOR NO KEY UPDATE OF m`, action); err != nil {
+			return err
+		}
 	}
 	if _, err = tx.Exec(ctx, `UPDATE actions SET status=$2,platform_receipt=NULLIF($3,'') WHERE id=$1`, action, state, messageID); err != nil {
 		return err

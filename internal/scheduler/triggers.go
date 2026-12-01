@@ -31,6 +31,9 @@ func RunAdminTriggers(ctx context.Context, s *store.QQStore, p qq.Policy, friend
 		progress := false
 		dmResult := ""
 		switch t.Kind {
+		case "sticker_patrol":
+			dmResult, err = s.RunStickerPatrol(work, now, true)
+			progress = err == nil
 		case "memory":
 			progress, err = s.RunMemoryBatch(work, now, true)
 		case "rsi":
