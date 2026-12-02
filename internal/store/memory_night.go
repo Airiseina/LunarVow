@@ -321,7 +321,7 @@ const pendingNightFacts = `FROM memory_fact_contents m
 		OR v.memory_id IS NULL OR NOT EXISTS(SELECT FROM topic_summaries d WHERE d.source_id=$1 AND d.scope_key=$2 AND m.id=ANY(d.evidence)))`
 
 func (s *QQStore) scopeItems(ctx context.Context, j memoryJob, now time.Time) ([]compression.Item, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT m.id,m.revision,m.hits,m.fact_key,m.full_body,coalesce(tm.topic_id::text,''),m.valid_from,v.embedding `+
+	rows, err := s.Pool.Query(ctx, `SELECT m.id,m.revision,m.hits,m.fact_key,m.full_body,coalesce(tm.topic_id::text,''),m.valid_from,v.embedding,coalesce(m.trajectory_state,''),m.memory_type,m.note_format `+
 		pendingNightFacts+` ORDER BY m.review_after,m.id LIMIT 80`, s.SourceID, j.scope, j.space, now)
 	if err != nil {
 		return nil, err
@@ -330,7 +330,7 @@ func (s *QQStore) scopeItems(ctx context.Context, j memoryJob, now time.Time) ([
 	var out []compression.Item
 	for rows.Next() {
 		var i compression.Item
-		if err = rows.Scan(&i.ID, &i.Revision, &i.Hits, &i.Key, &i.Body, &i.Topic, &i.Created, &i.Vector); err != nil {
+		if err = rows.Scan(&i.ID, &i.Revision, &i.Hits, &i.Key, &i.Body, &i.Topic, &i.Created, &i.Vector, &i.TrajectoryState, &i.Kind, &i.Format); err != nil {
 			return nil, err
 		}
 		out = append(out, i)
@@ -544,7 +544,7 @@ func (s *QQStore) stageTrajectories(ctx context.Context, now time.Time) (bool, e
 
 // Keep navigation independent of vector availability, with the same SQL admission and scope.
 func (s *QQStore) navigationItems(ctx context.Context, j memoryJob, now time.Time, discarded []int64) ([]compression.Item, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT m.id,m.fact_key,m.full_body,m.valid_from,m.hits,coalesce(tm.topic_id::text,'')
+	rows, err := s.Pool.Query(ctx, `SELECT m.id,m.fact_key,m.full_body,m.valid_from,m.hits,coalesce(tm.topic_id::text,''),coalesce(m.trajectory_state,''),m.memory_type,m.note_format
   FROM memory_fact_contents m LEFT JOIN qq_topic_members tm ON tm.event_id=m.source_event_id
   WHERE `+nightEligible+` AND NOT(m.id=ANY(coalesce($3::bigint[],'{}'))) ORDER BY m.valid_from DESC,m.id DESC LIMIT 80`, s.SourceID, j.scope, discarded)
 	if err != nil {
@@ -554,7 +554,7 @@ func (s *QQStore) navigationItems(ctx context.Context, j memoryJob, now time.Tim
 	var items []compression.Item
 	for rows.Next() {
 		var i compression.Item
-		if err = rows.Scan(&i.ID, &i.Key, &i.Body, &i.Created, &i.Hits, &i.Topic); err != nil {
+		if err = rows.Scan(&i.ID, &i.Key, &i.Body, &i.Created, &i.Hits, &i.Topic, &i.TrajectoryState, &i.Kind, &i.Format); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

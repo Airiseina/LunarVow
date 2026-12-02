@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"log/slog"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -22,33 +23,79 @@ type MemoryServices struct {
 	ClassifyConversations bool
 }
 
-// Materialize the permitted universe before scoring. Personal information is only
-// portable into a group when its owner is the current speaker.
-const authorizedFacts = `WITH permitted AS MATERIALIZED (
-	SELECT m.* FROM memory_fact_contents m WHERE m.source_id=$1 AND m.active AND m.external_allowed
-	AND m.trajectory_state IS DISTINCT FROM 'cold'
-	AND ` + admittedMemoryFact + `
-	AND EXISTS(SELECT FROM qq_relations r WHERE r.source_id=$1 AND r.actor_id=$3 AND r.score>=60)
-	AND NOT EXISTS(SELECT FROM qq_group_activity g WHERE g.thread_id=$2 AND g.score<0)
-	AND ($6='' OR m.memory_type=$6) AND ($7::int=0 OR m.valid_from>=now()-make_interval(days=>$7))
-	AND ($4<>'group' OR m.visibility_level='chat_shareable')
-	AND (m.visibility='BOT_PUBLIC' OR (m.subject=$3 AND (
-		(m.visibility='PRIVATE' AND (($4='dm' AND m.thread_id=$2) OR ($4='group' AND $5<>''))) OR
-		(m.visibility='GROUP_ONLY' AND $4='group' AND m.thread_id=$2))))
-	AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=m.source_event_id)
+// Positive windows are rolling day counts; negative windows use Beijing calendar boundaries.
+const (
+	memoryPreviousMonth = -1
+	memoryCurrentWeek   = -2
+)
+
+// Authorization is shared by chat, diagnostics, embeddings and derived products.
+// Mentioned peers must be verified high-affinity friends with history in this group.
+const authorizedFacts = `WITH mention_context AS MATERIALIZED (
+ SELECT $8::text || coalesce((SELECT string_agg('@'||(part->'data'->>'qq'),' ') FROM jsonb_array_elements(q.segments) part WHERE part->>'type'='at'),'')
+ || coalesce((SELECT ' @'||origin.actor_id||' '||left(coalesce(c.text_body,body.text_body),500)
+  FROM events origin JOIN qq_messages body ON body.event_id=origin.id
+  LEFT JOIN conversation_messages_cold c ON c.event_id=origin.id
+  WHERE origin.source_id=$1 AND origin.thread_id=$2 AND body.platform_message_id=q.reply_to_message_id
+  AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=origin.id) LIMIT 1),'') AS text
+ FROM events e JOIN qq_messages q ON q.event_id=e.id
+ WHERE $4='group' AND $8::text<>'' AND e.source_id=$1 AND e.thread_id=$2 AND e.actor_id=$3 AND q.text_body=$8::text AND NOT q.anonymous
+ ORDER BY e.seq DESC LIMIT 1
+), mentioned AS MATERIALIZED (
+ SELECT r.actor_id FROM qq_relations r WHERE $4='group' AND r.source_id=$1 AND r.score>=60 AND r.actor_id<>$3
+ AND EXISTS(SELECT FROM events e JOIN qq_messages q ON q.event_id=e.id
+  WHERE e.source_id=$1 AND e.thread_id=$2 AND e.actor_id=r.actor_id AND q.sender_is_friend AND NOT q.anonymous
+  AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id))
+ AND (EXISTS(SELECT FROM events e JOIN qq_messages q ON q.event_id=e.id WHERE e.source_id=$1 AND e.thread_id=$2
+  AND e.actor_id=r.actor_id AND q.sender_is_friend AND NOT q.anonymous AND length(btrim(q.sender_name))>=2
+  AND strpos(lower(coalesce((SELECT text FROM mention_context),$8::text)),lower(q.sender_name))>0)
+ OR EXISTS(SELECT FROM memory_fact_contents n WHERE n.source_id=$1 AND n.subject=r.actor_id AND n.active AND n.external_allowed
+  AND n.visibility_level='chat_shareable' AND n.fact_key='称呼' AND (n.visibility='PRIVATE' OR n.thread_id=$2)
+  AND length(btrim(n.full_body))>=2 AND strpos(lower(coalesce((SELECT text FROM mention_context),$8::text)),lower(n.full_body))>0)
+ OR EXISTS(SELECT FROM regexp_matches(coalesce((SELECT text FROM mention_context),$8::text),'@([0-9]+)','g') hit WHERE hit[1]=r.actor_id))
+ ORDER BY r.actor_id LIMIT 3
+), permitted AS MATERIALIZED (
+ SELECT m.* FROM memory_fact_contents m WHERE m.source_id=$1 AND m.active AND m.external_allowed
+ AND m.trajectory_state IS DISTINCT FROM 'cold' AND ` + admittedMemoryFact + `
+ AND EXISTS(SELECT FROM sources WHERE id=$1 AND enabled)
+ AND EXISTS(SELECT FROM qq_relations r WHERE r.source_id=$1 AND r.actor_id=$3 AND r.score>=60)
+ AND NOT EXISTS(SELECT FROM qq_group_activity g WHERE g.thread_id=$2 AND g.score<0)
+ AND ($6='' OR m.memory_type=$6)
+ AND ($7::int=0 OR m.valid_from>=CASE
+  WHEN $7=-1 THEN (date_trunc('month',now() AT TIME ZONE 'Asia/Shanghai')-interval '1 month') AT TIME ZONE 'Asia/Shanghai'
+  WHEN $7=-2 THEN date_trunc('week',now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai'
+  ELSE now()-make_interval(days=>$7) END)
+ AND ($4<>'group' OR m.visibility_level='chat_shareable')
+ AND (m.visibility='BOT_PUBLIC' OR (
+  EXISTS(SELECT FROM qq_relations owner WHERE owner.source_id=$1 AND owner.actor_id=m.subject AND owner.score>=60)
+  AND (($4='dm' AND m.subject=$3 AND (
+   (m.visibility='PRIVATE' AND m.thread_id=$2) OR
+   (m.visibility='GROUP_ONLY' AND m.visibility_level='chat_shareable' AND EXISTS(
+    SELECT FROM qq_group_activity g WHERE g.thread_id=m.thread_id AND g.score>=0))))
+  OR ($4='group' AND (m.subject=$3 OR m.subject IN (SELECT actor_id FROM mentioned)) AND (
+   (m.visibility='PRIVATE' AND $5<>'') OR (m.visibility='GROUP_ONLY' AND m.thread_id=$2))))))
+ AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=m.source_event_id)
 ) `
 
 func scopeArgs(a AccessScope, query string) []any {
 	days := 0
 	switch {
-	case hasPhrase(query, "过去一周", "最近七天", "近七天"):
+	case hasPhrase(query, "近三天", "最近三天", "最近几天"):
+		days = 3
+	case hasPhrase(query, "本周", "这周"):
+		days = memoryCurrentWeek
+	case hasPhrase(query, "过去一周", "最近七天", "近七天", "最近一周"):
 		days = 7
-	case hasPhrase(query, "过去一个月", "最近三十天"):
+	case hasPhrase(query, "近半年", "最近半年"):
+		days = 183
+	case hasPhrase(query, "上个月"):
+		days = memoryPreviousMonth
+	case hasPhrase(query, "过去一个月", "最近三十天", "最近一个月", "近一个月"):
 		days = 30
 	case hasPhrase(query, "过去一年", "近一年"):
 		days = 365
 	}
-	return []any{a.Source, a.Thread, a.Actor, a.Kind, a.Group, "", days}
+	return []any{a.Source, a.Thread, a.Actor, a.Kind, a.Group, "", days, query}
 }
 
 func (s *QQStore) recall(ctx context.Context, a AccessScope, query string, epoch int64, queryVector ...*[]float32) ([]memory.Fact, []string, error) {
@@ -78,7 +125,7 @@ func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, e
 		selection := "ORDER BY valid_from DESC,id DESC LIMIT 256"
 		values := args
 		if ids != nil {
-			selection = "WHERE id=ANY($8::bigint[])"
+			selection = "WHERE id=ANY($9::bigint[])"
 			values = append(append([]any{}, args...), ids)
 		}
 		facts, err := s.recallFacts(ctx, values, selection)
@@ -143,7 +190,7 @@ func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, e
 	var selected []memory.Fact
 	var inputs []string
 	if len(ids) > 0 {
-		facts, e := s.recallFacts(ctx, append(args, ids), "WHERE id=ANY($8::bigint[])")
+		facts, e := s.recallFacts(ctx, append(args, ids), "WHERE id=ANY($9::bigint[])")
 		if e != nil {
 			return nil, nil, e
 		}
@@ -194,7 +241,8 @@ func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, e
 }
 
 func (s *QQStore) recallFacts(ctx context.Context, args []any, selection string) ([]memory.Fact, error) {
-	rows, err := s.Pool.Query(ctx, authorizedFacts+`SELECT id,revision,fact_key,full_body,CASE WHEN fact_key='称呼' AND subject=$3 THEN 5 ELSE 0 END,note_format,memory_type,visibility_level FROM permitted `+selection, args...)
+	rows, err := s.Pool.Query(ctx, authorizedFacts+`SELECT id,revision,fact_key,full_body,CASE WHEN fact_key='称呼' AND subject=$3 THEN 5 ELSE 0 END,note_format,memory_type,visibility_level,valid_from,subject,
+ coalesce((SELECT n.full_body FROM permitted n WHERE n.subject=permitted.subject AND n.fact_key='称呼' ORDER BY n.valid_from DESC LIMIT 1),subject) FROM permitted `+selection, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +250,7 @@ func (s *QQStore) recallFacts(ctx context.Context, args []any, selection string)
 	var facts []memory.Fact
 	for rows.Next() {
 		var f memory.Fact
-		if err = rows.Scan(&f.ID, &f.Revision, &f.Key, &f.Body, &f.Weight, &f.Format, &f.Kind, &f.Visibility); err != nil {
+		if err = rows.Scan(&f.ID, &f.Revision, &f.Key, &f.Body, &f.Weight, &f.Format, &f.Kind, &f.Visibility, &f.ValidFrom, &f.Subject, &f.SubjectName); err != nil {
 			return nil, err
 		}
 		facts = append(facts, f)
@@ -215,8 +263,8 @@ func (s *QQStore) sparseRecall(ctx context.Context, args []any, query string, na
 	}
 	if native {
 		ids, err := s.rankedIDs(ctx, authorizedFacts+`SELECT id FROM permitted
-			WHERE (search_text <@> to_bm25query($8,'user_memories_bm25'))<0
-			ORDER BY search_text <@> to_bm25query($8,'user_memories_bm25'),id LIMIT 24`, append(args, query)...)
+			WHERE (search_text <@> to_bm25query($9,'user_memories_bm25'))<0
+			ORDER BY search_text <@> to_bm25query($9,'user_memories_bm25'),id LIMIT 24`, append(args, query)...)
 		if err == nil || ctx.Err() != nil {
 			return ids, err
 		}
@@ -232,8 +280,8 @@ func (s *QQStore) sparseRecall(ctx context.Context, args []any, query string, na
 func (s *QQStore) queryEmbedding(ctx context.Context, a AccessScope, args []any, query string, lex []int64, epoch int64, diagnostic *RecallDiagnostic) ([]float32, error) {
 	space := s.Memory.Encoder.Space()
 	rows, err := s.Pool.Query(ctx, authorizedFacts+`SELECT p.id,p.revision,p.fact_key||'：'||p.full_body FROM permitted p
-		WHERE NOT EXISTS(SELECT FROM memory_embeddings v WHERE v.memory_id=p.id AND v.revision=p.revision AND v.space=$8)
-		ORDER BY array_position($9::bigint[],p.id) NULLS LAST,p.valid_from DESC,p.id DESC LIMIT 6`, append(args, space, lex)...)
+		WHERE NOT EXISTS(SELECT FROM memory_embeddings v WHERE v.memory_id=p.id AND v.revision=p.revision AND v.space=$9)
+		ORDER BY array_position($10::bigint[],p.id) NULLS LAST,p.valid_from DESC,p.id DESC LIMIT 6`, append(args, space, lex)...)
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +343,7 @@ func (s *QQStore) queryEmbedding(ctx context.Context, a AccessScope, args []any,
 	}
 	for i, v := range pending {
 		_, err = tx.Exec(ctx, authorizedFacts+`INSERT INTO memory_embeddings(memory_id,revision,space,embedding)
-			SELECT id,revision,$10,$11 FROM permitted WHERE id=$8 AND revision=$9
+			SELECT id,revision,$11,$12 FROM permitted WHERE id=$9 AND revision=$10
 			ON CONFLICT(memory_id) DO UPDATE SET revision=excluded.revision,space=excluded.space,embedding=excluded.embedding
 			WHERE memory_embeddings.revision<>excluded.revision OR memory_embeddings.space<>excluded.space`,
 			append(args, v.id, v.revision, space, vecs[i+1])...)
@@ -330,10 +378,10 @@ func vectorLiteral(v []float32) string {
 }
 func (s *QQStore) neighbors(ctx context.Context, args []any, v []float32, native bool, diagnostic ...*RecallDiagnostic) ([]int64, error) {
 	base := ` FROM permitted p JOIN memory_embeddings v ON v.memory_id=p.id AND v.revision=p.revision
-		WHERE v.space=$8 AND cardinality(v.embedding)=$9 `
+		WHERE v.space=$9 AND cardinality(v.embedding)=$10 `
 	args = append(args, s.Memory.Encoder.Space(), len(v))
 	if native && !(len(diagnostic) > 0 && diagnostic[0] != nil) {
-		ids, err := s.rankedIDs(ctx, authorizedFacts+"SELECT p.id"+base+`ORDER BY v.dense <=> $10::vector,p.id LIMIT 24`, append(args, vectorLiteral(v))...)
+		ids, err := s.rankedIDs(ctx, authorizedFacts+"SELECT p.id"+base+`ORDER BY v.dense <=> $11::vector,p.id LIMIT 24`, append(args, vectorLiteral(v))...)
 		if err == nil || ctx.Err() != nil {
 			return ids, err
 		}
@@ -361,7 +409,7 @@ func (s *QQStore) neighbors(ctx context.Context, args []any, v []float32, native
 }
 
 const validProduct = ` JOIN memory_watermarks w USING(source_id,scope_key)
-	WHERE d.source_id=$1 AND w.generation=d.generation AND cardinality(d.evidence)>0
+	WHERE d.source_id=$1 AND cardinality(d.evidence)>0
 	AND d.evidence <@ ARRAY(SELECT id FROM permitted) `
 
 func (s *QQStore) readMemoryLines(ctx context.Context, dest *[]string, sql string, values []any, label string) error {
@@ -380,20 +428,20 @@ func (s *QQStore) readMemoryLines(ctx context.Context, dest *[]string, sql strin
 	return rows.Err()
 }
 
-const personaNavigation = authorizedFacts + `SELECT d.body FROM user_persona_nav d` + validProduct + `ORDER BY
+const personaNavigation = authorizedFacts + `SELECT d.body FROM user_persona_nav d` + validProduct + `AND w.compressed=d.generation AND w.compressed>0 ORDER BY
 	EXISTS(SELECT FROM permitted p WHERE p.scope_key=d.scope_key AND p.subject=$3 AND p.thread_id=$2) DESC,
 	EXISTS(SELECT FROM permitted p WHERE p.scope_key=d.scope_key AND p.subject=$3) DESC,d.scope_key LIMIT 2`
 
 func (s *QQStore) memoryNavigation(ctx context.Context, args []any, query string, vec []float32, seeds []int64) ([]string, error) {
 	var summaries, quotes, trees, pathsFound []string
 
-	if err := s.readMemoryLines(ctx, &summaries, authorizedFacts+`SELECT d.body FROM topic_summaries d`+validProduct+`AND d.evidence && $8::bigint[] ORDER BY d.cluster LIMIT 2`, append(args, seeds), "话题摘要："); err != nil {
+	if err := s.readMemoryLines(ctx, &summaries, authorizedFacts+`SELECT d.body FROM topic_summaries d`+validProduct+`AND w.compressed=d.generation AND w.compressed>0 AND d.evidence && $9::bigint[] ORDER BY d.cluster LIMIT 2`, append(args, seeds), "话题摘要："); err != nil {
 		return nil, err
 	}
 	if hasPhrase(query, "原话", "怎么说的", "消息原文") && len(seeds) > 0 {
 		if err := s.readMemoryLines(ctx, &quotes, authorizedFacts+`SELECT left(c.text_body,140) FROM permitted d
 			JOIN memory_evidence me ON me.memory_id=d.id JOIN events e ON e.id=me.event_id JOIN conversation_messages_cold c ON c.event_id=e.id
-			WHERE d.id=ANY($8) AND e.thread_id=$2 AND e.actor_id=$3 AND `+eligibleMemoryEvent+`
+			WHERE d.id=ANY($9) AND e.thread_id=$2 AND e.actor_id=$3 AND `+eligibleMemoryEvent+`
 			AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id)
 			AND NOT EXISTS(SELECT FROM event_assignments a WHERE a.event_id=e.id AND a.handler<>'chat')
 			ORDER BY e.received_at DESC LIMIT 2`, append(args, seeds), "当时的原话："); err != nil {
@@ -409,19 +457,29 @@ func (s *QQStore) memoryNavigation(ctx context.Context, args []any, query string
 	}
 	if s.Memory.Graph && !memory.Greeting(query) {
 		// Traverse edges in either direction, retain the relation in its original direction.
-		const paths = `, edges AS MATERIALIZED (SELECT d.head,d.relation,d.tail FROM memory_graph_edges d` + validProduct + `),
-		seeds AS (SELECT v FROM (SELECT head v FROM edges UNION SELECT tail FROM edges) e
-			WHERE strpos(lower($8),lower(v))>0 ORDER BY length(v) DESC,v LIMIT 6),
-		walk(entity,visited,body,depth) AS (
-		  SELECT v,ARRAY[v],''::text,0 FROM seeds
-		  UNION ALL SELECT n.v,w.visited||n.v,concat_ws('；',nullif(w.body,''),e.head||' —'||e.relation||'→ '||e.tail),w.depth+1
-		    FROM walk w CROSS JOIN LATERAL (SELECT * FROM edges x WHERE w.entity=x.head OR w.entity=x.tail ORDER BY x.head,x.tail LIMIT 6) e
-		    CROSS JOIN LATERAL (SELECT CASE WHEN e.head=w.entity THEN e.tail ELSE e.head END v) n
-		    WHERE w.depth<3 AND NOT n.v=ANY(w.visited)
-		) SELECT body FROM walk WHERE depth>0 GROUP BY body ORDER BY max(depth) DESC,body LIMIT 4`
-		if err := s.readMemoryLines(ctx, &pathsFound, strings.Replace(authorizedFacts, "WITH permitted", "WITH RECURSIVE permitted", 1)+paths, append(args, query), "关系线索："); err != nil {
+		const paths = `, edges AS MATERIALIZED (SELECT d.head,d.relation,d.tail,d.evidence FROM memory_graph_edges d` + validProduct + `AND w.graph=d.generation AND w.graph>0),
+  entities AS (SELECT head v FROM edges UNION SELECT tail FROM edges),
+  seeds AS (SELECT v FROM entities e WHERE strpos(lower($9),lower(v))>0
+   OR EXISTS(SELECT FROM edges x WHERE x.evidence && $10::bigint[] AND (x.head=e.v OR x.tail=e.v))
+   OR EXISTS(SELECT FROM unnest($11::text[]) term WHERE length(term)>=2 AND strpos(lower(v),lower(term))>0)
+   ORDER BY (strpos(lower($9),lower(v))>0) DESC,length(v) DESC,v LIMIT 6),
+  walk(entity,visited,body,depth) AS (
+   SELECT v,ARRAY[v],''::text,0 FROM seeds
+   UNION ALL SELECT n.v,w.visited||n.v,concat_ws('；',nullif(w.body,''),e.head||' —'||e.relation||'→ '||e.tail),w.depth+1
+   FROM walk w CROSS JOIN LATERAL (SELECT * FROM edges x WHERE w.entity=x.head OR w.entity=x.tail ORDER BY x.head,x.tail LIMIT 6) e
+   CROSS JOIN LATERAL (SELECT CASE WHEN e.head=w.entity THEN e.tail ELSE e.head END v) n
+   WHERE w.depth<3 AND NOT n.v=ANY(w.visited)
+  ) SELECT body FROM walk WHERE depth>0 GROUP BY body ORDER BY max(depth) DESC,body LIMIT 4`
+		terms := []string{}
+		for term := range memory.TopicTerms(query) {
+			terms = append(terms, term)
+		}
+		sort.Strings(terms)
+		terms = terms[:min(16, len(terms))]
+		if err := s.readMemoryLines(ctx, &pathsFound, strings.Replace(authorizedFacts, "WITH ", "WITH RECURSIVE ", 1)+paths, append(args, query, seeds, terms), "关系线索："); err != nil {
 			return nil, err
 		}
+
 	}
 	// Give each requested kind of evidence a place before filling the remaining prompt budget.
 	var lines []string

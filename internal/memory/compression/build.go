@@ -16,10 +16,11 @@ import (
 )
 
 type Item struct {
-	ID, Revision, Hits int64
-	Key, Body, Topic   string
-	Created            time.Time
-	Vector             []float32
+	TrajectoryState, Kind, Format string
+	ID, Revision, Hits            int64
+	Key, Body, Topic              string
+	Created                       time.Time
+	Vector                        []float32
 }
 type Node struct {
 	ID, Parent, Level int
@@ -66,7 +67,7 @@ func Select(items []Item, now time.Time) (retained []Item, discarded []int64) {
 		for word := range terms[i] {
 			rarity += 1 / float64(frequency[word])
 		}
-		if Salience(item.Body, item.Hits, now.Sub(item.Created), rarity/float64(len(terms[i]))) >= .39 {
+		if item.TrajectoryState != "candidate" || Salience(item.Body, item.Hits, now.Sub(item.Created), rarity/float64(len(terms[i]))) >= .39 {
 			retained = append(retained, item)
 		} else {
 			discarded = append(discarded, item.ID)

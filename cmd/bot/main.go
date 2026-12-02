@@ -148,6 +148,11 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	modelStore := store.Models{Pool: pool}
 	providerStore := &store.Providers{Pool: pool, Defaults: providers, Fallback: defaults}
 	gateway := model.New(modelStore, model.TRPC{Providers: providers, Client: client, Source: providerStore}, defaults, available)
+	gateway.Budgets = model.Budgets{
+		ChatMaxTokens: cfg.Model.ChatMaxTokens, MemoryExtractMaxTokens: cfg.Model.MemoryExtractMaxTokens,
+		MemoryTransformMaxTokens: cfg.Model.MemoryTransformMaxTokens, RouteMaxTokens: cfg.Model.RouteMaxTokens,
+		MemoryTransformTimeout: time.Duration(cfg.Model.MemoryTransformTimeoutSeconds) * time.Second,
+	}
 	gateway.Providers = providerStore
 	rsiService := &store.RSI{Pool: pool, Defaults: cfg.RSI, CheckModel: gateway.CheckCriticModel, Evaluate: gateway.EvaluateReply, Generalize: gateway.GeneralizeStyle}
 	gateway.Styles = rsiService

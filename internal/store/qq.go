@@ -424,7 +424,11 @@ func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDel
 		if err != nil {
 			return nil, err
 		}
-		if epoch != d.MemoryEpoch {
+		refs, err := memoryReferencesCurrent(ctx, tx, d.ActionID, true)
+		if err != nil {
+			return nil, err
+		}
+		if epoch != d.MemoryEpoch || !refs {
 			code = "memory_scope_changed"
 		}
 	}
@@ -473,6 +477,9 @@ func (s *QQStore) TaskDeliveryActive(ctx context.Context, d *QQDelivery) (bool, 
 		if err != nil || epoch != d.MemoryEpoch {
 			return false, err
 		}
+	}
+	if ok, err := memoryReferencesCurrent(ctx, s.Pool, d.ActionID, true); err != nil || !ok {
+		return false, err
 	}
 	if d.TaskID == 0 || d.TaskRevision == 0 {
 		return true, nil

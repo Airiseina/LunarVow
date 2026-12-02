@@ -27,6 +27,11 @@ const manageableMemoryEvent = `(` + eligibleMemoryEvent + ` OR EXISTS(
 
 func memoryInput(ctx context.Context, q memoryReader, a AccessScope, event, text string) (memory.Input, error) {
 	in := memory.Input{Text: text, Kind: a.Kind, Now: time.Now().In(beijing).Format(time.RFC3339)}
+	var received time.Time
+	if err := q.QueryRow(ctx, `SELECT received_at FROM events WHERE id=$1 AND source_id=$2`, event, a.Source).Scan(&received); err != nil {
+		return in, err
+	}
+	in.Now = received.In(beijing).Format(time.RFC3339)
 	rows, err := q.Query(ctx, `SELECT e.id::text,c.role,left(c.text_body,800) FROM conversation_messages c JOIN events e ON e.id=c.event_id
 		WHERE e.source_id=$1 AND e.thread_id=$2 AND e.actor_id=$3 AND c.seq<(SELECT seq FROM events WHERE id=$4)
 		AND `+eligibleMemoryEvent+` AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id)

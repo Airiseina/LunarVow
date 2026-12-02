@@ -4,6 +4,7 @@ package memory
 import (
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -48,6 +49,8 @@ func Parse(s string) (Intent, bool) {
 }
 
 type Fact struct {
+	ValidFrom                time.Time
+	Subject, SubjectName     string
 	ID, Revision             int64
 	Key, Body                string
 	Weight                   int
@@ -188,4 +191,23 @@ func Extract(s string) (string, string, bool) {
 		value = "不喜欢" + value
 	}
 	return key, value, true
+}
+
+// These keys represent one current state; interests and experiences remain multi-valued.
+func SingleValueKey(key string) bool {
+	key = Normalize(key)
+	for _, term := range []string{"偏好", "爱好", "兴趣", "经历", "约定", "近况"} {
+		if strings.Contains(key, term) {
+			return false
+		}
+	}
+	if key == "城市" || key == "工作" {
+		return true
+	}
+	for _, term := range []string{"饮食", "忌口", "现居", "居住", "住址", "所在地", "常住", "通勤", "称呼", "昵称", "作息", "生日", "职业"} {
+		if strings.Contains(key, term) {
+			return true
+		}
+	}
+	return false
 }
