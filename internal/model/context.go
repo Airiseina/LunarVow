@@ -67,7 +67,9 @@ func AssembleChat(p prompt.Persona, style string, input []Message) []Message {
 			prefix.WriteString("\n" + prompt.ProactiveDM)
 		}
 	}
-	prefix.WriteString("\n" + p.Relationship(session.Group, session.Score, session.ActorFriend, session.ActorScore))
+	if rel := strings.TrimSpace(p.Relationship(session.Group, session.Score, session.ActorFriend, session.ActorScore)); rel != "" {
+		prefix.WriteString("\n" + rel)
+	}
 	if session.Navigation != "" {
 		prefix.WriteString("\n" + prompt.Block("memory_nav", "bot_memory_l3", "internal", session.Navigation))
 	}
@@ -77,26 +79,29 @@ func AssembleChat(p prompt.Persona, style string, input []Message) []Message {
 	result := []Message{{Role: "system", Kind: "system", Text: prefix.String()}}
 	// A scheduled DM has no new real user message. Its task belongs to context,
 	// and no historical utterance is relabeled as the current trigger.
-	if session.Proactive && !session.Group {
-		result = append(result, dialogue...)
-		return append(result, Message{Role: "user", Kind: "context", Text: "<turn_context>\n" + strings.Join(dynamic, "\n") + "\n</turn_context>"})
+	tail := ""
+	if len(dynamic) > 0 {
+		tail = "<turn_context>\n" + strings.Join(dynamic, "\n") + "\n</turn_context>"
 	}
-	if len(dialogue) == 0 {
-		return append(result, Message{Role: "user", Kind: "context", Text: "<turn_context>\n" + strings.Join(dynamic, "\n") + "\n</turn_context>"})
-	}
-	last := len(dialogue) - 1
 	// Usually the last entry is the triggering user; group patrol may include
 	// later real speakers, all of whom remain genuine dialogue.
-	if dialogue[last].Role != "user" {
+	last := len(dialogue) - 1
+	if (session.Proactive && !session.Group) || last < 0 || dialogue[last].Role != "user" {
 		result = append(result, dialogue...)
-		return append(result, Message{Role: "user", Kind: "context", Text: "<turn_context>\n" + strings.Join(dynamic, "\n") + "\n</turn_context>"})
+		if tail != "" {
+			result = append(result, Message{Role: "user", Kind: "context", Text: tail})
+		}
+		return result
 	}
 	current := dialogue[last]
 	if current.Speaker != "" {
 		current.Text = strings.TrimPrefix(current.Text, "["+current.Speaker+"]: ")
 	}
 	current.Kind = "context"
-	current.Text = "<turn_context>\n" + strings.Join(dynamic, "\n") + "\n</turn_context>\n" + prompt.Block("current_user_message", "qq_user", "untrusted", current.Text)
+	if tail != "" {
+		tail += "\n"
+	}
+	current.Text = tail + prompt.UserMessage(current.Speaker, current.Text)
 	result = append(result, dialogue[:last]...)
 	return append(result, current)
 }

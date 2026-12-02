@@ -3,9 +3,10 @@ package model
 import (
 	"context"
 	"encoding/json"
-	prompts "lunarvow/internal/prompt"
+	"strings"
 	"time"
 
+	prompts "lunarvow/internal/prompt"
 	"lunarvow/internal/worker/sticker"
 )
 
@@ -21,7 +22,10 @@ func (g *Gateway) PatrolStickers(ctx context.Context, personality string, intere
 	if err != nil {
 		return nil, err
 	}
-	personality = persona.VisionTaste
+	personality = strings.TrimSpace(persona.VisionTaste)
+	if personality == "" {
+		personality = persona.Core
+	}
 	input, _ := json.Marshal(struct {
 		Personality string                    `json:"personality"`
 		Interests   []string                  `json:"interests"`

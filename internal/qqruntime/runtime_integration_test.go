@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"html"
 	"io"
 	"log/slog"
 	"net/http"
@@ -525,7 +524,7 @@ func TestA3ChatAndModelConfiguration(t *testing.T) {
 		if _, tail, ok := strings.Cut(current, "<current_user_message "); ok {
 			if _, body, ok := strings.Cut(tail, ">"); ok {
 				if text, _, ok := strings.Cut(body, "</current_user_message>"); ok {
-					current = html.UnescapeString(text)
+					current = strings.NewReplacer("&lt;", "<", "&gt;", ">").Replace(text)
 				}
 			}
 		}
@@ -546,7 +545,7 @@ func TestA3ChatAndModelConfiguration(t *testing.T) {
 				return
 			}
 		}
-		if current != "Reply with OK." && (in.Messages[0].Role != "system" || in.MaxTokens != 320) {
+		if current != "Reply with OK." && (in.Messages[0].Role != "system" || in.MaxTokens != 2048) {
 			t.Error("chat budget or personality not applied")
 		}
 		for _, m := range in.Messages {

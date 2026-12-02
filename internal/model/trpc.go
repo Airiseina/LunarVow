@@ -95,7 +95,7 @@ func (a TRPC) Generate(ctx context.Context, t Target, messages []Message, maxTok
 	)
 	input := make([]tmodel.Message, 0, len(messages))
 	for _, m := range messages {
-		if m.Role == "user" && m.Speaker != "" && !strings.HasPrefix(m.Text, "["+qq.CleanName(m.Speaker)+"]: ") {
+		if m.Role == "user" && m.Kind != "context" && m.Speaker != "" && !strings.HasPrefix(m.Text, "["+qq.CleanName(m.Speaker)+"]: ") {
 			m.Text = "[" + qq.CleanName(m.Speaker) + "]: " + m.Text
 		}
 		message := tmodel.Message{Role: tmodel.Role(m.Role), Content: m.Text}

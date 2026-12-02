@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	prompts "lunarvow/internal/prompt"
@@ -40,7 +41,9 @@ func (g *Gateway) critique(ctx context.Context, event, turn string, in rsi.Input
 	if err != nil {
 		return "", err
 	}
-	prompt += "\n人设裁判锚点：\n" + persona.RSIAnchor
+	if strings.TrimSpace(persona.RSIAnchor) != "" {
+		prompt += "\n人设裁判锚点：\n" + persona.RSIAnchor
+	}
 	raw, _ := json.Marshal(in)
 	call, stop := context.WithTimeout(ctx, timeout)
 	defer stop()

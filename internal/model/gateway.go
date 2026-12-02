@@ -333,7 +333,10 @@ func (g *Gateway) StickerTag(ctx context.Context, image string, permitted func(c
 		}
 	}
 	data, _ := json.Marshal(interests)
-	prompt += "\n人设审美：" + persona.VisionTaste + "\n当前公开兴趣：" + string(data)
+	if strings.TrimSpace(persona.VisionTaste) != "" {
+		prompt += "\n人设审美：" + persona.VisionTaste
+	}
+	prompt += "\n当前公开兴趣：" + string(data)
 	result, err := g.generate(ctx, Call{Revision: r.ID, Role: "vision", Purpose: "vision",
 		Target: target, Personality: persona.Version}, []Message{{Role: "system", Kind: "system", Text: prompt}, {Role: "user", Kind: "context", Text: prompts.VisionUser, ImageData: image}}, 384, 1, 8*time.Second, permitted)
 	return result.Text, err

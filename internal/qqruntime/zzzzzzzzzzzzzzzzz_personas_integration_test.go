@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
-	"html"
 	"io"
 	"log/slog"
 	"net/http/httptest"
@@ -54,7 +53,7 @@ func TestPersonaMigration26To27RoundTrip(t *testing.T) {
 	}
 
 	var core, version string
-	if err = db.QueryRowContext(f.ctx, `SELECT core_prompt,version FROM personas WHERE id='sena' AND is_active`).Scan(&core, &version); err != nil || core != prompt.DefaultCore || version != prompt.DefaultVersion {
+	if err = db.QueryRowContext(f.ctx, `SELECT core_prompt,version FROM personas WHERE id='sena' AND is_active`).Scan(&core, &version); err != nil || strings.ReplaceAll(core, "\r\n", "\n") != prompt.DefaultCore || version != prompt.DefaultVersion {
 		t.Fatal("seed differs", version, err)
 	}
 }
@@ -205,7 +204,7 @@ func dialogueText(m model.Message) string {
 		if _, tail, ok := strings.Cut(text, "<"+tag+" "); ok {
 			if _, body, ok := strings.Cut(tail, ">"); ok {
 				if body, _, ok := strings.Cut(body, "</"+tag+">"); ok {
-					text = html.UnescapeString(body)
+					text = strings.NewReplacer("&lt;", "<", "&gt;", ">").Replace(body)
 				}
 			}
 		}
