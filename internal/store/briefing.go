@@ -32,10 +32,13 @@ func (s *QQStore) ClaimBriefing(ctx context.Context, now time.Time, manual bool)
 	if e = c.Validate(); e != nil {
 		return 0, c, e
 	}
+	if e = s.expireBriefingDeliveries(ctx, tx); e != nil {
+		return 0, c, e
+	}
 	bj := now.In(time.FixedZone("Asia/Shanghai", 8*3600))
 	day := bj.Format("2006-01-02")
 	if !manual && (!c.Enabled || c.LastScheduledDay >= day || bj.Format("15:04") < c.PushTimeBJ) {
-		return 0, c, nil
+		return 0, c, tx.Commit(ctx)
 	}
 	// A process can die between collection and publication; report the expired
 	// run instead of replaying an already claimed scheduled day.
@@ -47,7 +50,7 @@ func (s *QQStore) ClaimBriefing(ctx context.Context, now time.Time, manual bool)
 		return 0, c, e
 	}
 	if busy {
-		return 0, c, nil
+		return 0, c, tx.Commit(ctx)
 	}
 	if !manual {
 		if _, e = tx.Exec(ctx, `UPDATE briefing_config SET last_scheduled_day=$1 WHERE singleton`, day); e != nil {
@@ -63,6 +66,26 @@ func (s *QQStore) ClaimBriefing(ctx context.Context, now time.Time, manual bool)
 		return 0, c, e
 	}
 	return id, c, tx.Commit(ctx)
+}
+
+func (s *QQStore) expireBriefingDeliveries(ctx context.Context, tx pgx.Tx) error {
+	// Use the same run-before-delivery lock order as receipt settlement. All IO
+	// here is local SQL; expiry never touches seen items or interaction ledgers.
+	rows, err := tx.Query(ctx, `SELECT id FROM briefing_runs WHERE source_id=$1 AND state='sending' AND created_at<=now()-interval '30 minutes' ORDER BY id FOR UPDATE`, s.SourceID)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE briefing_deliveries SET state='not_sent',code='delivery_expired',lease_until=NULL WHERE run_id=ANY($1::bigint[]) AND state IN ('queued','sending')`, ids); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE briefing_runs r SET delivery_report=(SELECT coalesce(jsonb_agg(jsonb_build_object('kind',kind,'target_id',target_id,'state',state,'code',code,'receipt',receipt,'fallback_used',fallback_used) ORDER BY id),'[]') FROM briefing_deliveries WHERE run_id=r.id),
+ state=CASE WHEN EXISTS(SELECT FROM briefing_deliveries WHERE run_id=r.id AND state='confirmed') THEN 'partial' ELSE 'failed' END,
+ finished_at=now() WHERE r.id=ANY($1::bigint[])`, ids)
+	return err
 }
 func (s *QQStore) RunBriefing(ctx context.Context, now time.Time, manual bool) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
@@ -209,7 +232,7 @@ func (s *QQStore) ClaimBriefingDelivery(ctx context.Context) (*BriefingDelivery,
 	// A bounded second attempt recovers lost receipts/restarts without an
 	// unbounded broadcast replay loop.
 	d := &BriefingDelivery{}
-	e := s.Pool.QueryRow(ctx, `WITH pick AS (SELECT d.id FROM briefing_deliveries d JOIN briefing_runs r ON r.id=d.run_id WHERE r.source_id=$1 AND r.state='sending' AND (d.state='queued' OR d.state='sending' AND d.lease_until<now()) ORDER BY d.id LIMIT 1 FOR UPDATE OF d SKIP LOCKED)
+	e := s.Pool.QueryRow(ctx, `WITH pick AS (SELECT d.id FROM briefing_deliveries d JOIN briefing_runs r ON r.id=d.run_id WHERE r.source_id=$1 AND r.state='sending' AND r.created_at>now()-interval '30 minutes' AND (d.state='queued' OR d.state='sending' AND d.lease_until<now()) ORDER BY d.id LIMIT 1 FOR UPDATE OF d SKIP LOCKED)
  UPDATE briefing_deliveries d SET state='sending',attempts=attempts+1,lease_until=now()+interval '30 seconds' FROM pick WHERE d.id=pick.id RETURNING d.id,d.run_id,d.kind,d.target_id,d.operation,d.payload,d.fallback_text,d.fallback_used,d.attempts`, s.SourceID).Scan(&d.ID, &d.RunID, &d.Recipient.Kind, &d.Recipient.TargetID, &d.Operation, &d.Payload, &d.FallbackText, &d.FallbackUsed, &d.Attempts)
 	if errors.Is(e, pgx.ErrNoRows) {
 		return nil, nil

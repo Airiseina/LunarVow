@@ -82,10 +82,16 @@ func FetchArticle(ctx context.Context, raw string) (string, error) {
 		}
 		return ValidateURL(r.URL.String())
 	}}
+	return fetchArticle(ctx, client, raw)
+}
+
+func fetchArticle(ctx context.Context, client *http.Client, raw string) (string, error) {
 	req, e := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if e != nil {
 		return "", e
 	}
+	req.Header.Set("User-Agent", "LunarVow/briefing")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
 	res, e := client.Do(req)
 	if e != nil {
 		return "", errors.New("文章抓取不可用")
@@ -94,9 +100,10 @@ func FetchArticle(ctx context.Context, raw string) (string, error) {
 	if res.StatusCode != 200 {
 		return "", errors.New("article HTTP error")
 	}
-	data, e := io.ReadAll(io.LimitReader(res.Body, (128<<10)+1))
-	if e != nil || len(data) > 128<<10 {
-		return "", errors.New("article body limit")
+	// Parse a bounded prefix: a large page can still contain a useful article.
+	data, e := io.ReadAll(io.LimitReader(res.Body, 256<<10))
+	if e != nil {
+		return "", errors.New("article body read failed")
 	}
 	return Clip(PlainText(string(data)), 700), nil
 }

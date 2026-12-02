@@ -128,6 +128,30 @@ func TestOperatorInternalSourcesAndArticleBoundary(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestFetchArticleLargePrefixAndHeaders(t *testing.T) {
+	const headline = "大页面中仍然可用的新闻正文"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("User-Agent") != "LunarVow/briefing" || r.Header.Get("Accept") != "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8" {
+			t.Error("missing article request headers", r.Header)
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		// The useful text is beyond the old 128 KiB cap; the final HTML is cut
+		// inside an element at 256 KiB and must still parse successfully.
+		io.WriteString(w, "<html><script>"+strings.Repeat("x", 160<<10)+"</script><main>"+headline+"<p>"+strings.Repeat("后文", 150<<10))
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	text, err := fetchArticle(ctx, server.Client(), server.URL)
+	if err != nil || !strings.Contains(text, headline) {
+		t.Fatal("large page discarded", text, err)
+	}
+	// The public entry point still enforces dialPublic, even for the same page.
+	if _, err = FetchArticle(ctx, server.URL); err == nil {
+		t.Fatal("public article fetch allowed loopback")
+	}
+}
 func TestCanonicalMergeResonanceSeenAndDeterminism(t *testing.T) {
 	const clean = "https://example.org/a?id=7"
 	if got := CanonicalURL("https://EXAMPLE.org/a?utm_source=test&spm=2&fbclid=3&ref=x&id=7#part"); got != clean {
@@ -178,6 +202,66 @@ func TestSummaryLinksFencesAndGracefulFallback(t *testing.T) {
 	_, e = consumer.Consume(context.Background(), Collection{}, 3)
 	if e != nil {
 		t.Fatal(e)
+	}
+}
+
+func TestSummaryKeepsValidItemsAndRestoresCandidateURLs(t *testing.T) {
+	candidates := []Candidate{
+		{Title: "一", URL: "https://example.org/article/?id=7&utm_source=rss", SourceName: "真实来源一"},
+		{Title: "二", URL: "https://example.org/two", SourceName: "真实来源二"},
+		{Title: "三", URL: "https://example.org/three", SourceName: "真实来源三"},
+	}
+	valid := func(i int) Item {
+		return Item{Topic: "科技", Title: candidates[i].Title, Summary: "总结", Source: "模型自填来源", URL: candidates[i].URL}
+	}
+	first, second, third := valid(0), valid(1), valid(2)
+	equivalent := first
+	equivalent.URL = "https://EXAMPLE.org/article?id=7#section"
+	fabricated := first
+	fabricated.URL = "https://fake.org/article"
+	emptyTitle := first
+	emptyTitle.Title = " \t"
+	emptySummary := first
+	emptySummary.Summary = ""
+	emptyTopic := first
+	emptyTopic.Topic = "\n"
+	for _, tc := range []struct {
+		name  string
+		items []Item
+		limit int
+		want  []Item
+	}{
+		{"over limit", []Item{first, second, third}, 2, []Item{first, second}},
+		{"mixed invalid and duplicate", []Item{fabricated, emptyTitle, first, equivalent, emptySummary, emptyTopic, second, third}, 2, []Item{first, second}},
+		{"canonical match", []Item{equivalent, second}, 3, []Item{first, second}},
+		{"intentional empty", []Item{}, 3, []Item{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]any{"items": tc.items})
+			got, err := ParseSummary("<think>分析</think>\n```json\n"+string(raw)+"\n```", candidates, tc.limit)
+			want := append([]Item{}, tc.want...)
+			for i := range want {
+				for _, c := range candidates {
+					if want[i].URL == c.URL {
+						want[i].Source = c.SourceName
+					}
+				}
+			}
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("got %+v, want %+v, err %v", got, want, err)
+			}
+		})
+	}
+	for _, raw := range []string{`{"items":[{"topic":"科技","title":"标题","summary":"总结","url":"https://fake.org/article"}]}`, `{"items":null}`, `{}`, `{"items":`, "no JSON"} {
+		if _, err := ParseSummary(raw, candidates, 3); err == nil {
+			t.Fatal("invalid summary accepted", raw)
+		}
+	}
+	// An escaped slash is part of a path, not an omitted terminal separator.
+	encoded := []Candidate{{URL: "https://example.org/article%2F", SourceName: "来源"}}
+	raw, _ := json.Marshal(map[string]any{"items": []Item{{Topic: "科技", Title: "标题", Summary: "总结", URL: "https://example.org/article"}}})
+	if _, err := ParseSummary(string(raw), encoded, 3); err == nil {
+		t.Fatal("different path matched candidate")
 	}
 }
 func TestForwardNodeAndFallbackProtocol(t *testing.T) {

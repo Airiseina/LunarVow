@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -226,6 +227,115 @@ func TestBriefingHotConfigClaimAndManualWindow(t *testing.T) {
 	}
 	if id, _, e := f.s.ClaimBriefing(f.ctx, early, false); e != nil || id != 0 {
 		t.Fatal("restart replayed day", id, e)
+	}
+}
+
+func TestBriefingExpiredSendingReleasesFutureRuns(t *testing.T) {
+	f := phaseOneDB(t, "29841")
+	previous, err := f.s.BriefingConfig(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.s.SaveBriefingConfig(f.ctx, previous, "cleanup")
+	for _, confirmed := range []bool{false, true} {
+		for _, manual := range []bool{false, true} {
+			name := fmt.Sprintf("confirmed=%t/manual=%t", confirmed, manual)
+			t.Run(name, func(t *testing.T) {
+				config := previous
+				config.Enabled = !manual
+				config.PushTimeBJ = "00:00"
+				if err := f.s.SaveBriefingConfig(f.ctx, config, "test"); err != nil {
+					t.Fatal(err)
+				}
+				f.sql(`UPDATE briefing_config SET last_scheduled_day=''`)
+				var old int64
+				if err := f.pool.QueryRow(f.ctx, `INSERT INTO briefing_runs(source_id,trigger_kind) VALUES($1,'manual') RETURNING id`, f.s.SourceID).Scan(&old); err != nil {
+					t.Fatal(err)
+				}
+				hash := fmt.Sprintf("delivered:%d", old)
+				edition := briefing.Edition{Items: []briefing.Item{{Topic: "科技", Title: "旧简报", Summary: "旧摘要", Source: "测试", URL: "https://example.org/old"}}, SeenItems: []briefing.SeenItem{{Hash: hash, CanonicalURL: "https://example.org/old", Title: "旧简报"}}}
+				targets := []briefing.Recipient{{Kind: "dm", TargetID: "20002", Enabled: true}, {Kind: "group", TargetID: "30001", Enabled: true}}
+				if err := f.s.PublishBriefing(f.ctx, old, edition, targets, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+				if confirmed {
+					d, err := f.s.ClaimBriefingDelivery(f.ctx)
+					if err != nil || d == nil {
+						t.Fatal("claim confirmed target", d, err)
+					}
+					if err = f.s.FinishBriefingDelivery(f.ctx, d, "confirmed", "receipt", "receipt-before-expiry"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// Cover both a never-claimed delivery and an abandoned live lease.
+				f.sql(`UPDATE briefing_deliveries SET state='sending',attempts=1,lease_until=now()+interval '1 hour' WHERE id=(SELECT max(id) FROM briefing_deliveries WHERE run_id=$1)`, old)
+				f.sql(`UPDATE briefing_runs SET created_at=now()-interval '31 minutes' WHERE id=$1`, old)
+				if d, err := f.s.ClaimBriefingDelivery(f.ctx); err != nil || d != nil {
+					t.Fatal("reconnect claimed expired briefing", d, err)
+				}
+				// Even a disabled/already-used daily schedule must commit expiry.
+				if manual {
+					if id, _, err := f.s.ClaimBriefing(f.ctx, time.Now(), false); err != nil || id != 0 {
+						t.Fatal("disabled schedule", id, err)
+					}
+				}
+				fresh, _, err := f.s.ClaimBriefing(f.ctx, time.Now(), manual)
+				if err != nil || fresh == 0 || fresh == old {
+					t.Fatal("stale sending blocked new briefing", fresh, err)
+				}
+				want := "failed"
+				pending := 3
+				if confirmed {
+					want = "partial"
+					pending = 2
+				}
+				var state string
+				var finished bool
+				var report []struct {
+					State   string `json:"state"`
+					Code    string `json:"code"`
+					Receipt string `json:"receipt"`
+				}
+				if err = f.pool.QueryRow(f.ctx, `SELECT state,finished_at IS NOT NULL,delivery_report FROM briefing_runs WHERE id=$1`, old).Scan(&state, &finished, &report); err != nil || state != want || !finished || len(report) != 3 {
+					t.Fatal("expired archive", state, finished, report, err)
+				}
+				if f.n(`SELECT count(*) FROM briefing_deliveries WHERE run_id=$1 AND state='not_sent' AND code='delivery_expired' AND lease_until IS NULL`, old) != pending {
+					t.Fatal("pending deliveries not expired")
+				}
+				expired, delivered := 0, 0
+				for _, r := range report {
+					if r.State == "not_sent" && r.Code == "delivery_expired" {
+						expired++
+					}
+					if r.State == "confirmed" && r.Receipt == "receipt-before-expiry" {
+						delivered++
+					}
+				}
+				if expired != pending || delivered != 3-pending {
+					t.Fatal("delivery report lost outcomes", report)
+				}
+				// A late receipt must not revive an expired row or create new seen items.
+				var late store.BriefingDelivery
+				late.RunID = old
+				if err = f.pool.QueryRow(f.ctx, `SELECT id,attempts FROM briefing_deliveries WHERE run_id=$1 AND code='delivery_expired' ORDER BY id LIMIT 1`, old).Scan(&late.ID, &late.Attempts); err != nil {
+					t.Fatal(err)
+				}
+				if err = f.s.FinishBriefingDelivery(f.ctx, &late, "confirmed", "late_receipt", "too-late"); err != nil {
+					t.Fatal(err)
+				}
+				wantSeen := 0
+				if confirmed {
+					wantSeen = 1
+				}
+				if f.n(`SELECT count(*) FROM briefing_seen_items WHERE source_id=$1 AND dedup_hash=$2`, f.s.SourceID, hash) != wantSeen {
+					t.Fatal("expiry changed delivered dedup ledger")
+				}
+				if f.n(`SELECT count(*) FROM briefing_runs WHERE id=$1 AND state=$2`, old, want) != 1 {
+					t.Fatal("late receipt reopened archive")
+				}
+				f.sql(`UPDATE briefing_runs SET state='empty',finished_at=now() WHERE id=$1`, fresh)
+			})
+		}
 	}
 }
 
