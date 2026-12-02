@@ -31,6 +31,9 @@ func RunAdminTriggers(ctx context.Context, s *store.QQStore, p qq.Policy, friend
 		progress := false
 		dmResult := ""
 		switch t.Kind {
+		case "briefing":
+			dmResult, err = s.RunBriefing(work, now, true)
+			progress = err == nil
 		case "sticker_patrol":
 			dmResult, err = s.RunStickerPatrol(work, now, true)
 			progress = err == nil
@@ -75,7 +78,11 @@ func RunAdminTriggers(ctx context.Context, s *store.QQStore, p qq.Policy, friend
 			result = dmResult
 		}
 		if err != nil {
-			result = "本轮未完成，请查看链路日志。"
+			if t.Kind == "briefing" {
+				result = "热点简报：" + err.Error()
+			} else {
+				result = "本轮未完成，请查看链路日志。"
+			}
 			log.WarnContext(ctx, "管理员触发任务失败", "kind", t.Kind, "reason", err.Error())
 		}
 		log.InfoContext(ctx, "管理员触发任务完成", "kind", t.Kind, "id", t.ID, "progress", progress, "failed", err != nil)

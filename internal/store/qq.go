@@ -17,6 +17,7 @@ import (
 	"lunarvow/internal/qq"
 	"lunarvow/internal/redline"
 	"lunarvow/internal/storage"
+	"lunarvow/internal/worker/briefing"
 	"lunarvow/internal/worker/sticker"
 )
 
@@ -28,6 +29,8 @@ type QQStore struct {
 	Blobs             storage.BlobStore
 	RSI               *RSI
 	StickerPatrol     sticker.PatrolFunc
+	BriefingCollector *briefing.Collector
+	BriefingConsumer  briefing.Consumer
 }
 
 func OpenQQ(ctx context.Context, pool *pgxpool.Pool, account string) (*QQStore, error) {

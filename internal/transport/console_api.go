@@ -197,6 +197,7 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 		})
 	}
 	if a := o.Console; a != nil {
+		registerBriefing(admin, a, actor)
 		admin.GET("/threads", func(c *gin.Context) { v, err := a.Threads(c.Request.Context()); apiResult(c, v, err) })
 		admin.GET("/audit", func(c *gin.Context) { v, err := a.Audit(c.Request.Context()); apiResult(c, v, err) })
 		admin.GET("/usage", func(c *gin.Context) { v, err := a.Usage(c.Request.Context()); apiResult(c, v, err) })
@@ -249,7 +250,7 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 			}
 			id, err := s.QueueAdminTrigger(c.Request.Context(), in.Kind, actor, in.Target)
 			if err != nil {
-				c.JSON(400, gin.H{"error": "请选择 memory、group、dm 或 rsi"})
+				c.JSON(400, gin.H{"error": "请选择 memory、group、dm、rsi、sticker_patrol 或 briefing"})
 				return
 			}
 			c.JSON(202, gin.H{"id": id, "state": "queued"})

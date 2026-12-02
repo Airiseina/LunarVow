@@ -223,7 +223,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		Plugins:   plugins,
 		RSI:       rsiService,
 		Trace:     ring,
-		Console:   &store.Console{Pool: pool, Account: cfg.QQ.AccountID, RSI: rsiService, Memory: mem},
+		Console:   &store.Console{Pool: pool, Account: cfg.QQ.AccountID, AdminID: cfg.QQ.AdminID, RSI: rsiService, Memory: mem},
 	}
 	srv := &http.Server{
 		ReadHeaderTimeout: 3 * time.Second,
