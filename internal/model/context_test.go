@@ -39,7 +39,7 @@ func TestNamedVisionAndNaturalExtraction(t *testing.T) {
 			}
 			reply = `{"keep":true,"key":"常玩游戏","value":"周末常玩黑神话悟空","visibility":"chat_shareable"}`
 		case "image":
-			if r.Header.Get("Authorization") != "Bearer vision-key" || !strings.Contains(string(req.Messages[0].Content), "image_url") {
+			if r.Header.Get("Authorization") != "Bearer vision-key" || !strings.Contains(string(req.Messages[len(req.Messages)-1].Content), "image_url") {
 				t.Error("wrong vision credentials or image input")
 			}
 		default:

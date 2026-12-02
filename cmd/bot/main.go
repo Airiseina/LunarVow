@@ -151,6 +151,8 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	gateway.Providers = providerStore
 	rsiService := &store.RSI{Pool: pool, Defaults: cfg.RSI, CheckModel: gateway.CheckCriticModel, Evaluate: gateway.EvaluateReply, Generalize: gateway.GeneralizeStyle}
 	gateway.Styles = rsiService
+	personaStore := &store.Personas{Pool: pool}
+	gateway.Personas = personaStore
 	plugins, err := pluginhost.New(store.Plugins{Pool: pool}, gateway)
 	if err != nil {
 		return fault.New(fault.Config, "built-in plugin registration failed: "+err.Error())
@@ -222,6 +224,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		Relations: &store.Relations{Pool: pool, Account: cfg.QQ.AccountID, QQAdminID: cfg.QQ.AdminID},
 		Plugins:   plugins,
 		RSI:       rsiService,
+		Personas:  personaStore,
 		Trace:     ring,
 		Console:   &store.Console{Pool: pool, Account: cfg.QQ.AccountID, AdminID: cfg.QQ.AdminID, RSI: rsiService, Memory: mem},
 	}

@@ -291,7 +291,7 @@ func TestA5MemoryScopesRevocationAndSummary(t *testing.T) {
 		finish(x, "简短回答")
 		drain()
 	}
-	contextCheck(msg, "较早的同会话摘要", "LOCAL_ONLY_NAME")
+	contextCheck(msg, "conversation_summary", "LOCAL_ONLY_NAME")
 	if intQuery(`SELECT count(*) FROM memory_summaries m JOIN threads t ON t.id=m.thread_id WHERE t.logical_key='qq:19201:dm:29404' AND covered_seq>0`) != 1 {
 		t.Fatal("missing persisted summary")
 	}

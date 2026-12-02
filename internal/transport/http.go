@@ -29,6 +29,7 @@ type Options struct {
 	Relations *store.Relations
 	Plugins   *pluginhost.Service
 	RSI       *store.RSI
+	Personas  *store.Personas
 	Console   *store.Console
 	Trace     *trace.Ring
 	Search    *search.Fallback

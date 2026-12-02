@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"lunarvow/internal/memory"
 	"lunarvow/internal/memory/retriever"
+	"lunarvow/internal/prompt"
 )
 
 // Prepare all remote products before opening the metadata transaction.
@@ -44,7 +45,7 @@ func (l Library) prepareArtifact(ctx context.Context, name, body string, externa
 						}
 						overview := []rune(body)
 						overview = overview[:min(600, len(overview))]
-						summary, err := services.Transform(work, "artifact_context", "全文概览："+string(overview)+"\n章节："+chunks[i].HeadingPath+"\n当前切片："+chunks[i].Body, func(c context.Context) bool { return c.Err() == nil })
+						summary, err := services.Transform(work, "artifact_context", prompt.ArtifactInput(string(overview), chunks[i].HeadingPath, chunks[i].Body), func(c context.Context) bool { return c.Err() == nil })
 						if err != nil {
 							slog.WarnContext(work, "知识库切片摘要增强失败，回退标题路径", "chunk", i)
 							continue

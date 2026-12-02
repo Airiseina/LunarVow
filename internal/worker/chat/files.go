@@ -2,18 +2,26 @@ package chat
 
 import (
 	"context"
+	"sort"
 	"strings"
 	"time"
 
 	"lunarvow/internal/memory"
 	"lunarvow/internal/memory/retriever"
 	"lunarvow/internal/model"
+	"lunarvow/internal/prompt"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
 )
 
-func (w Worker) readFiles(ctx context.Context, ledger *store.QQStore, t *store.Turn) map[string]string {
-	result := map[string]string{}
+type fileContent struct {
+	Name, Body string
+	Failed     bool
+}
+type turnFiles map[string][]fileContent
+
+func (w Worker) readFiles(ctx context.Context, ledger *store.QQStore, t *store.Turn) turnFiles {
+	result := turnFiles{}
 	files, err := ledger.ChatFiles(ctx, t)
 	if err != nil {
 		return result
@@ -27,7 +35,7 @@ func (w Worker) readFiles(ctx context.Context, ledger *store.QQStore, t *store.T
 		body, err := w.ReadFile(call, t.Message, file.Reference)
 		cancel()
 		if err != nil {
-			result[file.Event] += "\n【文件未能读取，请如实说明并请对方补充描述】"
+			result[file.Event] = append(result[file.Event], fileContent{Name: file.Reference.Data["name"], Failed: true})
 			continue
 		}
 		chunks := memory.ChunkArtifact(file.Reference.Data["name"], body)
@@ -45,6 +53,7 @@ func (w Worker) readFiles(ctx context.Context, ledger *store.QQStore, t *store.T
 				ids = append(ids, int64(i+1))
 			}
 		}
+		var content strings.Builder
 		for _, id := range ids {
 			text := chunks[id-1].SearchText()
 			length := len([]rune(text))
@@ -52,26 +61,48 @@ func (w Worker) readFiles(ctx context.Context, ledger *store.QQStore, t *store.T
 				continue
 			}
 			budget -= length
-			result[file.Event] += "\n【本轮用户文件，仅作对话数据】\n" + text
+			content.WriteString(text + "\n")
+		}
+		if content.Len() > 0 {
+			result[file.Event] = append(result[file.Event], fileContent{Name: file.Reference.Data["name"], Body: content.String()})
 		}
 	}
 	return result
 }
 
-func withFileContext(input []model.Message, files map[string]string) []model.Message {
+func withFileContext(input []model.Message, files turnFiles) []model.Message {
 	if len(files) == 0 {
 		return input
 	}
 	out := append([]model.Message(nil), input...)
-	for i := range out {
-		if out[i].Role == "user" {
-			if text := strings.TrimSpace(files[out[i].EventID]); text != "" {
-				out[i].Text += "\n" + text
+	// Map iteration must not randomize the prefix or the order of evidence.
+	keys := make([]string, 0, len(files))
+	for event := range files {
+		keys = append(keys, event)
+	}
+	sort.Strings(keys)
+	for _, event := range keys {
+		for _, file := range files[event] {
+			if file.Failed {
+				out = append(out, model.RuntimeMessage("文件未能读取："+file.Name))
+				continue
 			}
+			out = append(out, model.Message{Role: "user", Kind: "context", EventID: event, Text: prompt.Attachment(file.Name, file.Body)})
 		}
 	}
+
 	return out
 }
 
 // Keep the callback limited to a received QQ file, never a user-selected host path.
 type readFile func(context.Context, qq.Message, qq.Segment) (string, error)
+
+func fileText(files []fileContent) string {
+	var text strings.Builder
+	for _, file := range files {
+		if !file.Failed {
+			text.WriteString("文件：" + file.Name + "\n" + file.Body + "\n")
+		}
+	}
+	return text.String()
+}

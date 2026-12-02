@@ -44,7 +44,7 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 		}
 	}
 	var input []model.Message
-	var files map[string]string
+	var files turnFiles
 	if err == nil && permitted {
 		cancel()
 		files = w.readFiles(run, ledger, t)
@@ -52,9 +52,6 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 		db, cancel = context.WithTimeout(run, 8*time.Second)
 		input, err = ledger.PrepareContext(db, t)
 		input = withFileContext(input, files)
-		if len(input) > 0 && t.Proactive && t.Message.Kind == "group" {
-			input = append([]model.Message{{Role: "system", Text: "你正在像真人群友一样旁听最近十分钟的聊天。参与分只作参考，由你自主决定是否接话。只挑真正感兴趣或能自然接茬的一点简短回应；话题已聊完、属于他人对话或插嘴生硬时，只输出「保持沉默」。"}}, input...)
-		}
 	}
 	cancel()
 	active := func(ctx context.Context) bool {
@@ -135,7 +132,7 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 	}
 }
 
-func (w Worker) analyzeMemory(ctx context.Context, ledger *store.QQStore, t *store.Turn, files map[string]string) {
+func (w Worker) analyzeMemory(ctx context.Context, ledger *store.QQStore, t *store.Turn, files turnFiles) {
 	for ctx.Err() == nil {
 		call, stop := context.WithTimeout(ctx, 20*time.Second)
 		x, err := ledger.ClaimTurnExtraction(call, "chat-memory:"+t.ID, t)
@@ -158,7 +155,7 @@ func (w Worker) analyzeMemory(ctx context.Context, ledger *store.QQStore, t *sto
 			}
 			continue
 		}
-		if text := files[x.Event]; text != "" {
+		if text := fileText(files[x.Event]); text != "" {
 			x.Input.Attachments = []string{text}
 		}
 		x.Decision, err = w.Gateway.AnalyzeMemory(call, x.Event, x.Input, func(c context.Context) bool { return ledger.ExtractionActive(c, x) })
@@ -200,21 +197,16 @@ func (w Worker) withImages(ctx context.Context, ledger *store.QQStore, t *store.
 	var out []model.Message
 	for _, m := range input {
 		data := byEvent[m.EventID]
-		if m.Role != "user" || len(data) == 0 {
+		if m.Role != "user" || m.Kind == "context" || len(data) == 0 {
 			out = append(out, m)
 			continue
 		}
-		for i, image := range data {
-			copy := m
-			if i > 0 {
-				copy.Text = "同一条消息的附图"
-			}
-			copy.ImageData = image
-			out = append(out, copy)
-		}
+		m.ImageData = data[0]
+		m.Images = append([]string(nil), data[1:]...)
+		out = append(out, m)
 	}
 	if len(byEvent) == 0 {
-		out = append([]model.Message{{Role: "system", Text: "当前消息带有图片，但这次未能读取图片内容。请如实说明，并请对方补充描述。"}}, out...)
+		out = append(out, model.RuntimeMessage("当前消息带有图片，但这次未能读取图片内容。"))
 	}
 	return out
 }

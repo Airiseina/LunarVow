@@ -21,6 +21,7 @@ import (
 	"lunarvow/internal/diagnostics"
 	"lunarvow/internal/model"
 	"lunarvow/internal/napcat"
+	"lunarvow/internal/prompt"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/qqruntime"
 	"lunarvow/internal/store"
@@ -106,8 +107,8 @@ type lookupModel struct{}
 
 func (lookupModel) Generate(_ context.Context, _ model.Target, in []model.Message, _ int) (model.Result, error) {
 	last := in[len(in)-1]
-	text := strings.TrimPrefix(last.Text, "["+last.Speaker+"]: ")
-	if strings.HasPrefix(in[0].Text, "Output JSON only") {
+	text := dialogueText(last)
+	if in[0].Text == prompt.Route {
 		switch text {
 		case "周末有哪些公开展览？", "公开展览还有哪些？":
 			return model.Result{Text: `{"kind":"lookup","query":"本周公开展览"}`}, nil

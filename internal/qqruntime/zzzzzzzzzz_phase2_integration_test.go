@@ -168,7 +168,7 @@ func TestPhaseTwoNightIndexAndAudience(t *testing.T) {
 		}
 		var notes string
 		for _, msg := range messages {
-			if msg.Role == "system" {
+			if msg.Context != nil || msg.Kind == "context" {
 				notes += msg.Text + "\n"
 			}
 		}

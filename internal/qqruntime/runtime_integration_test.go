@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"html"
 	"io"
 	"log/slog"
 	"net/http"
@@ -519,6 +520,13 @@ func TestA3ChatAndModelConfiguration(t *testing.T) {
 		if strings.HasPrefix(current, "[") {
 			if _, body, ok := strings.Cut(current, "]: "); ok {
 				current = body
+			}
+		}
+		if _, tail, ok := strings.Cut(current, "<current_user_message "); ok {
+			if _, body, ok := strings.Cut(tail, ">"); ok {
+				if text, _, ok := strings.Cut(body, "</current_user_message>"); ok {
+					current = html.UnescapeString(text)
+				}
 			}
 		}
 		switch current {

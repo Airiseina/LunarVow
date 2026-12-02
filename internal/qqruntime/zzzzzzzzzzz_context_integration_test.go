@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"lunarvow/internal/memory"
+	"lunarvow/internal/prompt"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
 	"lunarvow/internal/task"
@@ -49,17 +50,19 @@ func TestLookupKeepsPrivateMemoryAndOriginalQuestion(t *testing.T) {
 	}
 	turn := f.turn(false, true)
 	msgs, err := f.s.PrepareContext(f.ctx, turn)
-	if err != nil || len(msgs) < 3 || turn.Event != route.Event || len(turn.Lookup.Links) != 3 || msgs[len(msgs)-1].Text != question {
+	if err != nil || len(msgs) < 3 || turn.Event != route.Event || len(turn.Lookup.Links) != 3 || !strings.Contains(contextText(msgs), question) {
 		t.Fatal("missing original question or references", err, turn.Event)
 	}
 	var hasFact, hasSources bool
 	for _, m := range msgs {
-		if m.Role == "system" {
+		if m.Context != nil {
 			if strings.Contains(m.Text, links[0]) {
 				t.Fatal("web content entered the system instructions")
 			}
 			hasFact = hasFact || strings.Contains(m.Text, "青色防风风衣")
-		} else if strings.Contains(m.Text, excerpts) {
+		} else if strings.Contains(m.Text, "青色防风风衣") {
+			hasFact = true
+		} else if strings.Contains(m.Text, prompt.Escape(excerpts)) {
 			hasSources = true
 		}
 	}
@@ -112,14 +115,14 @@ func TestAdminMemoryAndGroupPrivacy(t *testing.T) {
 		}
 		var refs []string
 		for _, msg := range msgs {
-			if msg.Role == "system" {
+			if msg.Context != nil || msg.Kind == "context" {
 				refs = append(refs, msg.Text)
 			}
 		}
 		f.finish(turn, "")
 		return strings.Join(refs, " ")
 	}
-	if got := contextFor(3, f.admin); !strings.Contains(got, "赛博朋克2077") || !strings.Contains(got, "熟悉") {
+	if got := contextFor(3, f.admin); !strings.Contains(got, "赛博朋克2077") {
 		t.Fatal("group @ lacked authorized friend profile", got)
 	}
 	f.set("friend", "24905", 70)
@@ -232,7 +235,7 @@ func TestRepeatedStrangerViolationAndLiveGroupTopic(t *testing.T) {
 	}
 	speakers := map[string]bool{}
 	for _, m := range msgs {
-		if m.Role == "user" {
+		if m.Role == "user" && m.Kind == "dialogue" {
 			speakers[m.Speaker] = true
 		}
 	}

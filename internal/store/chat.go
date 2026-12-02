@@ -230,6 +230,7 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 			break
 		}
 		remaining -= len(m.Text)
+		m.Kind = "dialogue"
 		window.messages = append(window.messages, m)
 		window.firstSeq = seq
 		window.hasQuote = window.hasQuote || quoted

@@ -228,7 +228,7 @@ func TestPrivateAndMentionedGroupImagesReachVision(t *testing.T) {
 			for _, m := range request.messages {
 				if m.ImageData != "" {
 					seen = true
-					if !strings.HasPrefix(m.ImageData, "data:image/png;base64,") || tc.group != "" && !strings.Contains(m.Text, "[小猫同学]:") {
+					if !strings.HasPrefix(m.ImageData, "data:image/png;base64,") || tc.group != "" && m.Speaker != "小猫同学" {
 						t.Fatal("image or readable name was lost")
 					}
 				}

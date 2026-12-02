@@ -339,7 +339,7 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 	accept(makeMessage(user, "", "你的兴趣是什么？", "", false), true)
 	x := turn(false, true)
 	history, err := ledger.PrepareContext(ctx, x)
-	if err != nil || len(history) < 2 || !strings.Contains(history[0].Text, "已发布的兴趣：桌游") {
+	if err != nil || len(history) < 2 || !strings.Contains(contextText(history), "已发布的兴趣：桌游") {
 		t.Fatalf("approved interest missing from context: %v", err)
 	}
 	finish(x, "")

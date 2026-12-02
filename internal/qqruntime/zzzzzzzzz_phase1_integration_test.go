@@ -186,7 +186,7 @@ func TestPhaseOneQueueAndAffinity(t *testing.T) {
 	x := f.turn(true, true)
 	history, err := f.s.PrepareContext(f.ctx, x)
 	if err != nil || !x.Proactive || x.Message.Actor != friend || len(history) < 2 ||
-		!strings.Contains(history[0].Text, "熟悉") || !strings.HasSuffix(history[len(history)-1].Text, "新预告出了") || x.Deadline == nil || !x.Deadline.After(time.Now()) {
+		history[0].Context == nil || !history[0].Context.ActorFriend || !strings.Contains(contextText(history), "新预告出了") || x.Deadline == nil || !x.Deadline.After(time.Now()) {
 		t.Fatalf("wrong candidate, context or processing deadline: %+v %v", x, err)
 	}
 	f.finish(x, "刚看到，画风挺有意思。")
@@ -296,7 +296,7 @@ func TestPhaseOneRedlineAndMemoryGate(t *testing.T) {
 	f.receive(12, stranger, "", "我喜欢什么？", false, qq.GroupRoster{}, true)
 	x := f.turn(false, true)
 	history, err := f.s.PrepareContext(f.ctx, x)
-	if err != nil || len(history) < 2 || !strings.Contains(history[0].Text, "新偏好") {
+	if err != nil || len(history) < 2 || !strings.Contains(contextText(history), "新偏好") {
 		t.Fatal("eligible memory missing", err)
 	}
 	f.set("friend", stranger, 59)

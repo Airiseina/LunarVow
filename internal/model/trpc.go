@@ -99,10 +99,15 @@ func (a TRPC) Generate(ctx context.Context, t Target, messages []Message, maxTok
 			m.Text = "[" + qq.CleanName(m.Speaker) + "]: " + m.Text
 		}
 		message := tmodel.Message{Role: tmodel.Role(m.Role), Content: m.Text}
-		if m.ImageData != "" {
+		if m.ImageData != "" || len(m.Images) > 0 {
 			message.Content = ""
 			message.ContentParts = []tmodel.ContentPart{{Type: tmodel.ContentTypeText, Text: &m.Text}}
-			message.AddImageURL(m.ImageData, "")
+			if m.ImageData != "" {
+				message.AddImageURL(m.ImageData, "")
+			}
+			for _, data := range m.Images {
+				message.AddImageURL(data, "")
+			}
 		}
 		input = append(input, message)
 	}
