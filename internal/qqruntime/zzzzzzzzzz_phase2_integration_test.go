@@ -202,11 +202,13 @@ func TestPhaseTwoNightIndexAndAudience(t *testing.T) {
 	}
 	// Also exercise the native operators directly on the deployment image. The
 	// portable branch intentionally allows the rest of this test on plain PG.
+	// Use a stable indexed token: jieba splits 玩星露谷 as 玩星/露谷 but
+	// 星露谷 as 星露/谷, so the game name alone is not a shared lexical token.
 	if f.n(`SELECT count(*) FROM pg_extension WHERE extname IN ('vector','pg_jieba','pg_textsearch')`) == 3 {
 		if f.n(`WITH allowed AS MATERIALIZED (SELECT id,search_text FROM user_memories
 			WHERE source_id=$1 AND active AND external_allowed AND visibility_level='chat_shareable')
 			SELECT count(*) FROM allowed a JOIN memory_embeddings e ON e.memory_id=a.id WHERE
-			(a.search_text <@> to_bm25query('星露谷','user_memories_bm25'))<0 AND (e.dense <=> '[1,0,0,0]'::vector)<0.001`, f.s.SourceID) != 1 {
+			(a.search_text <@> to_bm25query('偏好','user_memories_bm25'))<0 AND (e.dense <=> '[1,0,0,0]'::vector)<0.001`, f.s.SourceID) != 1 {
 			t.Fatal("native Chinese BM25 and vector distance did not match the authorized fact")
 		}
 	}

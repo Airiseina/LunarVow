@@ -164,10 +164,12 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
         UNION ALL
         SELECT tr.input_watermark,1,'assistant',left(coalesce(c.segments#>>'{0,data,text}',o.payload#>>'{message,0,data,text}'),1200),
             first.id,a.id,tm.topic_id,first.received_at FROM turns tr
+        JOIN threads th ON th.id=tr.thread_id
         JOIN events first ON first.id=tr.input_event_id LEFT JOIN qq_topic_members tm ON tm.event_id=first.id
         JOIN actions a ON a.turn_id=tr.id JOIN outbox o ON o.action_id=a.id
         LEFT JOIN conversation_replies_cold c ON ($10>0 OR $12) AND c.action_id=a.id
         WHERE tr.thread_id=$2 AND a.source_id=$1 AND tr.input_watermark<$3 AND o.status='confirmed'
+        AND `+validMemoryReferences+`
         AND ($4 OR $12 OR (NOT $4 AND $6='' AND tm.topic_id IS NULL) OR tm.topic_id=NULLIF($6,'')::uuid
 			OR (NOT $4 AND first.kind='qq_dm_open' AND NOT EXISTS(SELECT FROM events newer WHERE newer.thread_id=first.thread_id AND newer.kind='qq_message' AND newer.seq>first.seq AND newer.seq<(SELECT seq FROM events WHERE id=$5))))
         AND (o.memory_epoch IS NULL OR o.memory_epoch=memory_epoch(first.source_id,first.thread_id,first.actor_id))
@@ -268,7 +270,11 @@ func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p 
 		if err != nil {
 			return err
 		}
-		if epoch != t.MemoryEpoch {
+		refs, err := memoryReferencesCurrent(ctx, tx, t.ID, false)
+		if err != nil {
+			return err
+		}
+		if epoch != t.MemoryEpoch || !refs {
 			text, stickerQuery = "", ""
 			code = "memory_scope_changed"
 		}

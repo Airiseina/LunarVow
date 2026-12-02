@@ -97,11 +97,16 @@ type QQ struct {
 	RequestTimeoutSeconds int      `json:"request_timeout_seconds"`
 }
 type Model struct {
-	Mode       string `json:"mode"`
-	ModelsURL  string `json:"models_url"`
-	BaseURL    string `json:"base_url"`
-	ID         string `json:"id"`
-	APIKeyFile string `json:"api_key_file"`
+	Mode                          string `json:"mode"`
+	ModelsURL                     string `json:"models_url"`
+	BaseURL                       string `json:"base_url"`
+	ID                            string `json:"id"`
+	APIKeyFile                    string `json:"api_key_file"`
+	ChatMaxTokens                 int    `json:"chat_max_tokens"`
+	MemoryExtractMaxTokens        int    `json:"memory_extract_max_tokens"`
+	MemoryTransformMaxTokens      int    `json:"memory_transform_max_tokens"`
+	MemoryTransformTimeoutSeconds int    `json:"memory_transform_timeout_seconds"`
+	RouteMaxTokens                int    `json:"route_max_tokens"`
 }
 
 func invalid(detail string) error { return fault.New(fault.Config, detail) }
@@ -112,9 +117,10 @@ func Load(path string) (Config, error) {
 		HTTP:     HTTP{Listen: "127.0.0.1:8080"},
 		Admin:    Admin{Username: "admin"},
 		Database: Database{Host: "127.0.0.1", Port: 5432, Name: "lunarvow", User: "lunarvow", SSLMode: "disable", MaxConnections: 8},
-		Model:    Model{Mode: "disabled"},
-		QQ:       QQ{RequestTimeoutSeconds: 10},
-		Log:      Log{Level: "info", Format: "text"},
+		Model: Model{Mode: "disabled", ChatMaxTokens: 2048, MemoryExtractMaxTokens: 2048,
+			MemoryTransformMaxTokens: 4096, MemoryTransformTimeoutSeconds: 20, RouteMaxTokens: 1024},
+		QQ:  QQ{RequestTimeoutSeconds: 10},
+		Log: Log{Level: "info", Format: "text"},
 	}
 	if path != "" {
 		f, err := os.Open(path)
@@ -183,7 +189,12 @@ func Load(path string) (Config, error) {
 			return c, invalid("LUNARVOW_QQ_TRIAL_GROUP must be one positive QQ group ID")
 		}
 	}
-	for name, target := range map[string]*int{"DB_PORT": &c.Database.Port, "DB_MAX_CONNECTIONS": &c.Database.MaxConnections, "QQ_REQUEST_TIMEOUT_SECONDS": &c.QQ.RequestTimeoutSeconds} {
+	for name, target := range map[string]*int{
+		"DB_PORT": &c.Database.Port, "DB_MAX_CONNECTIONS": &c.Database.MaxConnections, "QQ_REQUEST_TIMEOUT_SECONDS": &c.QQ.RequestTimeoutSeconds,
+		"MODEL_CHAT_MAX_TOKENS": &c.Model.ChatMaxTokens, "MODEL_MEMORY_EXTRACT_MAX_TOKENS": &c.Model.MemoryExtractMaxTokens,
+		"MODEL_MEMORY_TRANSFORM_MAX_TOKENS": &c.Model.MemoryTransformMaxTokens, "MODEL_MEMORY_TRANSFORM_TIMEOUT_SECONDS": &c.Model.MemoryTransformTimeoutSeconds,
+		"MODEL_ROUTE_MAX_TOKENS": &c.Model.RouteMaxTokens,
+	} {
 		if v, ok := os.LookupEnv("LUNARVOW_" + name); ok {
 			i, err := strconv.Atoi(v)
 			if err != nil {
@@ -191,6 +202,17 @@ func Load(path string) (Config, error) {
 			}
 			*target = i
 		}
+	}
+	for name, value := range map[string]int{
+		"chat_max_tokens": c.Model.ChatMaxTokens, "memory_extract_max_tokens": c.Model.MemoryExtractMaxTokens,
+		"memory_transform_max_tokens": c.Model.MemoryTransformMaxTokens, "route_max_tokens": c.Model.RouteMaxTokens,
+	} {
+		if value < 64 || value > 32768 {
+			return c, invalid("model." + name + " must be between 64 and 32768")
+		}
+	}
+	if c.Model.MemoryTransformTimeoutSeconds < 5 || c.Model.MemoryTransformTimeoutSeconds > 120 {
+		return c, invalid("model.memory_transform_timeout_seconds must be between 5 and 120")
 	}
 	for name, target := range map[string]*[]string{"MILD": &c.Redline.Mild, "SEVERE": &c.Redline.Severe} {
 		if raw, ok := os.LookupEnv("LUNARVOW_REDLINE_" + name + "_TERMS"); ok {

@@ -14,19 +14,19 @@ func (s *QQStore) treeRecall(ctx context.Context, args []any, query []float32) (
 		return nil, err
 	}
 	var parameter any = query
-	distance := `(SELECT -sum(x::float8*y)/nullif(sqrt(sum(x::float8*x)*sum(y::float8*y)),0) FROM unnest(d.embedding,$10::real[]) v(x,y))`
-	dimension := "cardinality(d.embedding)=$9"
+	distance := `(SELECT -sum(x::float8*y)/nullif(sqrt(sum(x::float8*x)*sum(y::float8*y)),0) FROM unnest(d.embedding,$11::real[]) v(x,y))`
+	dimension := "cardinality(d.embedding)=$10"
 	if native {
 		parameter = vectorLiteral(query)
-		distance = "d.dense <=> $10::vector"
+		distance = "d.dense <=> $11::vector"
 		if len(query) == 1536 {
-			distance = "d.dense::vector(1536) <=> $10::vector(1536)"
+			distance = "d.dense::vector(1536) <=> $11::vector(1536)"
 			dimension += " AND cardinality(d.embedding)=1536"
 		}
 	}
 	querySQL := authorizedFacts + `SELECT d.scope_key,d.node,d.body FROM raptor_summary_nodes d` + validProduct +
-		`AND w.raptor=d.generation AND w.vector_space=$8 AND ` + dimension +
-		` AND ((cardinality($11::text[])=0 AND d.parent IS NULL) OR EXISTS(SELECT FROM unnest($11::text[],$12::int[]) p(scope,node) WHERE p.scope=d.scope_key AND p.node=d.parent))
+		`AND w.raptor=d.generation AND w.raptor>0 AND w.vector_space=$9 AND ` + dimension +
+		` AND ((cardinality($12::text[])=0 AND d.parent IS NULL) OR EXISTS(SELECT FROM unnest($12::text[],$13::int[]) p(scope,node) WHERE p.scope=d.scope_key AND p.node=d.parent))
 		ORDER BY ` + distance + ` NULLS LAST,d.scope_key,d.node LIMIT 2`
 	var path []string
 	scopes, parents := []string{}, []int32{}

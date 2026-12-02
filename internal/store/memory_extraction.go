@@ -191,7 +191,7 @@ func saveExtractedNote(ctx context.Context, tx pgx.Tx, a AccessScope, n memory.N
 		if err != nil {
 			return err
 		}
-		if previous != "" && previous != n.Body {
+		if previous != "" && previous != n.Body && !memory.SingleValueKey(key) {
 			n.Key = memory.Bound(key+"·"+n.Body, 120)
 		}
 		var blocked bool
@@ -202,6 +202,11 @@ func saveExtractedNote(ctx context.Context, tx pgx.Tx, a AccessScope, n memory.N
 			a.Source, a.Thread, a.Actor, key, n.Key, event).Scan(&blocked)
 		if err != nil || blocked {
 			return err
+		}
+		if previous != "" && previous != n.Body && memory.SingleValueKey(key) {
+			if err := retireMemoryFact(ctx, tx, a, key); err != nil {
+				return err
+			}
 		}
 	}
 	return insertNote(ctx, tx, a, visibility, n, event)

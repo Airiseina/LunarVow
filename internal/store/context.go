@@ -40,6 +40,7 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 	if err != nil {
 		return nil, err
 	}
+	followup := ""
 	dmOpen := t.Proactive && t.Message.Kind == "dm"
 	session := &model.ChatContext{Group: t.Message.Kind == "group", Proactive: t.Proactive}
 	err = s.Pool.QueryRow(ctx, `SELECT coalesce((SELECT score FROM qq_relations WHERE source_id=$1 AND actor_id=$2),5),
@@ -64,7 +65,6 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		if !eligible {
 			return nil, nil
 		}
-		var followup string
 		if err = s.Pool.QueryRow(ctx, `SELECT coalesce((SELECT '回访主题：'||topic||'。由头：'||context_summary FROM proactive_followups f WHERE f.source_id=$1 AND f.actor_id=$2 AND f.trigger_event_id=$3 AND f.expires_at>now() AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=f.source_event_id)), '')`, s.SourceID, scope.Actor, t.Event).Scan(&followup); err != nil {
 			return nil, err
 		}
@@ -86,6 +86,18 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		add("turn_state", "runtime", "system_data", fmt.Sprintf("本次候选群友：%s。参与分 %d（%s）。", hot.triggerSpeaker, t.ParticipationScore, t.ParticipationDetail))
 	}
 	if eligible {
+		// Capture cross-audience revisions before reading L3, including greetings.
+		referenceQuery := query
+		if dmOpen {
+			referenceQuery = followup
+		}
+		referenceArgs := scopeArgs(scope, referenceQuery)
+		referenceArgs[6] = 0 // L3 navigation is independent of query time windows.
+		if _, err = s.Pool.Exec(ctx, authorizedFacts+`INSERT INTO memory_dependencies(kind,derived_id,resource_kind,resource_id,resource_revision)
+   SELECT 'turn',$9,'memory',id,revision FROM permitted WHERE subject<>$3 OR (visibility='GROUP_ONLY' AND thread_id<>$2)
+   ON CONFLICT DO NOTHING`, append(referenceArgs, t.ID)...); err != nil {
+			return nil, err
+		}
 		var nav []string
 		if err = s.readMemoryLines(ctx, &nav, personaNavigation, scopeArgs(scope, ""), "画像与话题目录："); err != nil {
 			return nil, err
@@ -95,6 +107,7 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		}
 		session.Navigation = strings.Join(nav, "\n")
 	}
+
 	if t.lookupID != 0 {
 		if t.Lookup.Excerpts != "" {
 			add("web_search_excerpt", "public_web", "untrusted", t.Lookup.Excerpts)
@@ -103,14 +116,25 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		}
 	}
 	var queryVector []float32
-	if eligible && !dmOpen && !memory.Greeting(query) {
-		facts, navigation, e := s.recall(ctx, scope, query, epoch, &queryVector)
-		if e != nil {
-			return nil, e
+	recallQuery := query
+	if dmOpen {
+		recallQuery = followup
+	}
+	memoryBytes := 0
+	if eligible && recallQuery != "" && !memory.Greeting(recallQuery) {
+		facts, navigation, err := s.recall(ctx, scope, recallQuery, epoch, &queryVector)
+		if err != nil {
+			return nil, err
+		}
+		if dmOpen {
+			facts = facts[:min(3, len(facts))]
+			navigation = navigation[:min(2, len(navigation))]
 		}
 		var body strings.Builder
+		// Atomic facts consume the budget first, retaining dates and ownership.
 		for _, f := range facts {
-			if body.Len()+len(f.Key)+len(f.Body) > 3000 {
+			line := memoryFactLine(f, scope.Actor)
+			if body.Len()+len(line)+1 > 3000 {
 				break
 			}
 			if _, err = s.Pool.Exec(ctx, `WITH used AS (INSERT INTO memory_dependencies(kind,derived_id,resource_kind,resource_id,resource_revision)
@@ -118,27 +142,39 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
     UPDATE user_memories m SET hits=hits+1,last_access=now() FROM used WHERE m.id=used.resource_id AND m.active AND m.revision=$3`, t.ID, f.ID, f.Revision); err != nil {
 				return nil, err
 			}
-			body.WriteString("- " + f.Key + "：" + f.Body + "\n")
-		}
-		add("memory_facts", "bot_memory_l1", "internal", body.String())
-		remaining := max(0, 3400-body.Len())
-		body.Reset()
-		for _, line := range navigation {
-			if body.Len()+len(line) > remaining {
-				break
-			}
 			body.WriteString(line + "\n")
 		}
-		if summary := s.summarizeTopic(ctx, t, hot, query); summary != "" {
-			body.WriteString("较早的同话题摘录：\n" + summary)
-		} else if !session.Group {
-			session.Summary, err = s.summarizeHistory(ctx, t, epoch)
+		add("memory_facts", "bot_memory_l1", "internal", body.String())
+		// All summaries and L2 navigation share the remainder of the same budget,
+		// while their source boundaries remain separate in the model request.
+		appendBudget := func(text string) string {
+			before := body.Len()
+			appendMemoryContext(&body, text)
+			return body.String()[before:]
+		}
+		var l2 strings.Builder
+		summary := ""
+		if !dmOpen {
+			summary = s.summarizeTopic(ctx, t, hot, recallQuery)
+		}
+		if summary != "" {
+			l2.WriteString(appendBudget("较早的同话题摘录：\n" + summary))
+		} else if !dmOpen && !session.Group {
+			summary, err = s.summarizeHistory(ctx, t, epoch)
 			if err != nil {
 				return nil, err
 			}
+			if summary != "" {
+				session.Summary = appendBudget(summary)
+			}
 		}
-		add("memory_graph_raptor", "bot_memory_l2", "internal", body.String())
+		for _, line := range navigation {
+			l2.WriteString(appendBudget(line))
+		}
+		add("memory_graph_raptor", "bot_memory_l2", "internal", l2.String())
+		memoryBytes = body.Len()
 	}
+
 	// Administrator knowledge has its own authorization, independent of affinity.
 	if !dmOpen && !memory.Greeting(query) {
 		docs, e := s.documents(ctx, scope, query, queryVector)
@@ -155,9 +191,16 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 	if !s.MemoryCurrent(ctx, t.Thread, t.Message.Actor, epoch) {
 		return nil, context.Canceled
 	}
-	if !t.Proactive {
+	if ok, err := memoryReferencesCurrent(ctx, s.Pool, t.ID, false); err != nil || !ok {
+		if err != nil {
+			return nil, err
+		}
+		return nil, context.Canceled
+	}
+	if !t.Proactive && memoryBytes < 2600 {
 		add("turn_state", "runtime", "system_data", s.presence(ctx, t, query))
 	}
+
 	session.StickerHint, err = s.stickerHint(ctx, t)
 	if err != nil {
 		return nil, err
@@ -172,6 +215,33 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 	result := []model.Message{{Kind: "settings", Context: session, Text: strings.Join(background, "\n")}}
 	result = append(result, history...)
 	return append(result, dynamic...), nil
+}
+
+func appendMemoryContext(body *strings.Builder, text string) {
+	if remaining := 3400 - body.Len() - 1; remaining > 0 {
+		body.WriteString(memory.Bound(text, remaining) + "\n")
+	}
+}
+
+func memoryFactLine(f memory.Fact, actor string) string {
+	label := ""
+	if !f.ValidFrom.IsZero() {
+		label = f.ValidFrom.In(beijing).Format("2006-01-02")
+	}
+	if f.Subject != "" && f.Subject != actor {
+		owner := f.SubjectName
+		if owner == "" {
+			owner = f.Subject
+		}
+		if label != "" {
+			label += " · "
+		}
+		label += "关于" + owner
+	}
+	if label != "" {
+		label = "[" + label + "] "
+	}
+	return "- " + label + f.Key + "：" + f.Body
 }
 
 func (s *QQStore) presence(ctx context.Context, t *Turn, query string) string {
@@ -205,7 +275,7 @@ func (s *QQStore) summarizeTopic(ctx context.Context, t *Turn, hot historyWindow
 		return ""
 	}
 	earlier := false
-	for _, phrase := range []string{"上次", "之前", "前面", "当时", "后来", "改到"} {
+	for _, phrase := range []string{"上次", "之前", "前面", "当时", "后来", "改到", "原话", "怎么说的", "那次", "那时", "进展", "还记得"} {
 		earlier = earlier || strings.Contains(query, phrase)
 	}
 	if !earlier && (t.topic.eventID == "" || hot.hasQuote) {

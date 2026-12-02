@@ -113,6 +113,7 @@ type ProviderSource interface {
 var BindingRoles = append(append([]string{}, Roles...), "embedding", "reranker")
 
 type Gateway struct {
+	Budgets         Budgets
 	Providers       ProviderSource
 	Retrieval       func(context.Context, string, Target) (retriever.Remote, error)
 	ledger          Ledger
@@ -124,6 +125,34 @@ type Gateway struct {
 	Styles          StyleSource
 	Personas        PersonaSource
 	PublicInterests func(context.Context) ([]string, error)
+}
+
+// Budgets can be partially specified; zero fields retain the standard defaults.
+type Budgets struct {
+	ChatMaxTokens            int
+	MemoryExtractMaxTokens   int
+	MemoryTransformMaxTokens int
+	MemoryTransformTimeout   time.Duration
+	RouteMaxTokens           int
+}
+
+func (b Budgets) defaults() Budgets {
+	if b.ChatMaxTokens == 0 {
+		b.ChatMaxTokens = 2048
+	}
+	if b.MemoryExtractMaxTokens == 0 {
+		b.MemoryExtractMaxTokens = 2048
+	}
+	if b.MemoryTransformMaxTokens == 0 {
+		b.MemoryTransformMaxTokens = 4096
+	}
+	if b.MemoryTransformTimeout == 0 {
+		b.MemoryTransformTimeout = 20 * time.Second
+	}
+	if b.RouteMaxTokens == 0 {
+		b.RouteMaxTokens = 1024
+	}
+	return b
 }
 
 func New(l Ledger, a Adapter, defaults Bindings, providers map[string]bool) *Gateway {
@@ -234,7 +263,7 @@ func (g *Gateway) Chat(ctx context.Context, id string, messages []Message, still
 			break
 		}
 	}
-	result, err := g.generate(ctx, Call{Revision: r.ID, TurnID: id, Role: role, Purpose: "chat", Personality: version, Target: r.Bindings[role]}, messages, 320, 2, 18*time.Second, stillActive)
+	result, err := g.generate(ctx, Call{Revision: r.ID, TurnID: id, Role: role, Purpose: "chat", Personality: version, Target: r.Bindings[role]}, messages, g.Budgets.defaults().ChatMaxTokens, 2, 18*time.Second, stillActive)
 	return result.Text, err
 }
 func (g *Gateway) Probe(ctx context.Context, r Revision, t Target, role string) error {
@@ -334,7 +363,7 @@ func (g *Gateway) AnalyzeMemory(ctx context.Context, event string, input memory.
 	}
 	prompt := prompts.AnalyzeMemory
 	raw, _ := json.Marshal(input)
-	out, err := g.generate(ctx, Call{Revision: r.ID, EventID: event, Role: "memory_extract", Purpose: "memory", Target: t}, []Message{{Role: "system", Text: prompt}, {Role: "user", Text: string(raw)}}, 300, 2, 15*time.Second, permitted)
+	out, err := g.generate(ctx, Call{Revision: r.ID, EventID: event, Role: "memory_extract", Purpose: "memory", Target: t}, []Message{{Role: "system", Text: prompt}, {Role: "user", Text: string(raw)}}, g.Budgets.defaults().MemoryExtractMaxTokens, 2, 15*time.Second, permitted)
 	if err != nil {
 		return memory.Decision{}, err
 	}
@@ -354,7 +383,7 @@ func (g *Gateway) Route(ctx context.Context, event, text string, permitted func(
 		return task.Decision{Kind: "chat"}, nil
 	}
 	in := []Message{{Role: "system", Text: prompts.Route}, {Role: "user", Text: prompts.Block("user_message", "qq_user", "untrusted", task.Text(text))}}
-	got, err := g.generate(ctx, Call{Revision: r.ID, EventID: event, Role: "router", Purpose: "route", Target: target}, in, 512, 1, 12*time.Second, permitted)
+	got, err := g.generate(ctx, Call{Revision: r.ID, EventID: event, Role: "router", Purpose: "route", Target: target}, in, g.Budgets.defaults().RouteMaxTokens, 1, 12*time.Second, permitted)
 	if err != nil {
 		return task.Decision{}, err
 	}
@@ -531,6 +560,7 @@ func (g *Gateway) TransformMemory(ctx context.Context, kind, input string, permi
 		return truncate(input, 700), nil
 	}
 	messages := []Message{{Role: "system", Text: prompt}, {Role: "user", Text: prompts.TransformInput(kind, truncate(input, 12000))}}
-	out, err := g.generate(ctx, Call{Revision: r.ID, Role: role, Purpose: "memory", Target: target}, messages, 400, 1, 8*time.Second, permitted)
+	budgets := g.Budgets.defaults()
+	out, err := g.generate(ctx, Call{Revision: r.ID, Role: role, Purpose: "memory", Target: target}, messages, budgets.MemoryTransformMaxTokens, 1, budgets.MemoryTransformTimeout, permitted)
 	return out.Text, err
 }

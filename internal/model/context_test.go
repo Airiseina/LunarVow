@@ -3,11 +3,27 @@ package model
 import (
 	"context"
 	"encoding/json"
+	"lunarvow/internal/memory"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 )
+
+func TestMemoryExtractionUpdateAndCalendarInstructions(t *testing.T) {
+	l := &roleLedger{revision: Revision{ID: 1, Bindings: Uniform(Target{Provider: "test", Model: "extract"})}}
+	g := New(l, rsiAdapter(func(ctx context.Context, _ Target, messages []Message, _ int) (Result, error) {
+		system := messages[0].Text
+		if !strings.Contains(system, "必须填对应旧记忆的 memory_id") || !strings.Contains(system, "具体公历日期") || !strings.Contains(messages[1].Text, "2026-12-02T10:00:00+08:00") {
+			t.Fatal("missing update/date anchoring contract", messages)
+		}
+		return Result{Text: `{"action":"upsert","memory_id":8,"key":"面试计划","value":"2026-12-09周三终面","visibility":"private_only"}`}, nil
+	}), nil, map[string]bool{"test": true})
+	d, err := g.AnalyzeMemory(t.Context(), "", memory.Input{Text: "改到下周三终面", Now: "2026-12-02T10:00:00+08:00", Facts: []memory.KnownFact{{ID: 8, Key: "面试计划", Body: "原定本周五"}}}, nil)
+	if err != nil || d.MemoryID != 8 || !strings.Contains(d.Value, "2026-12-09") {
+		t.Fatal(d, err)
+	}
+}
 
 type roleLedger struct {
 	revision Revision
