@@ -1,0 +1,103 @@
+package qqruntime
+
+import (
+	"context"
+	"log/slog"
+	"maps"
+	"math/rand/v2"
+	"strconv"
+	"time"
+
+	"lunarvow/internal/napcat"
+	"lunarvow/internal/qq"
+	"lunarvow/internal/store"
+)
+
+type bubblePart struct {
+	message any
+	media   bool
+}
+type sendCommand func(context.Context, string, map[string]any, string) (napcat.Response, bool, error)
+
+func deliveryParts(d *store.QQDelivery, params map[string]any, media any) []bubblePart {
+	if d.TaskKind != "" {
+		message := params["message"]
+		if segments, ok := message.([]any); ok && media != nil {
+			message = append(append([]any(nil), segments...), media)
+		}
+		return []bubblePart{{message: message, media: media != nil}}
+	}
+	var parts []bubblePart
+	for _, text := range qq.SplitBubbles(d.Text) {
+		parts = append(parts, bubblePart{message: []any{qq.Segment{Type: "text", Data: map[string]string{"text": text}}}})
+	}
+	if media != nil {
+		parts = append(parts, bubblePart{message: []any{media}, media: true})
+	}
+	return parts
+}
+
+// The burst has one ledger outcome. A confirmed earlier bubble is sufficient to
+// finish it, even when a later bubble fails, so recovery never replays that text.
+func sendDeliveryBubbles(ctx context.Context, d *store.QQDelivery, params map[string]any, media any, send sendCommand, wait func(context.Context, time.Duration) bool, markMedia func(bool) error, log *slog.Logger) (state, code, receipt string) {
+	parts := deliveryParts(d, params, media)
+	state, code = "not_sent", "empty_reply"
+	confirmed := ""
+	partial := func() (string, string, string) {
+		log.WarnContext(ctx, "部分气泡已送达，结束本轮发送", "action_id", d.ActionID, "code", code)
+		return "confirmed", "partial_delivery", confirmed
+	}
+	for i, part := range parts {
+		if i > 0 {
+			delay := time.Duration(500+rand.IntN(901)) * time.Millisecond
+			if part.media {
+				delay = time.Duration(400+rand.IntN(401)) * time.Millisecond
+			}
+			if !wait(ctx, delay) {
+				state, code = "not_sent", "not_submitted"
+				if confirmed != "" {
+					return partial()
+				}
+				return state, code, ""
+			}
+		}
+		if part.media && markMedia != nil {
+			if err := markMedia(true); err != nil {
+				state, code = "not_sent", "media_state_unavailable"
+				if confirmed != "" {
+					return partial()
+				}
+				return state, code, ""
+			}
+		}
+		echo := "action:" + d.ActionID
+		if i < len(parts)-1 {
+			echo += ":part-" + strconv.Itoa(i+1)
+		}
+		payload := maps.Clone(params)
+		payload["message"] = part.message
+		response, attempted, err := send(ctx, d.Operation, payload, echo)
+		switch {
+		case err == nil:
+			state, code, receipt = response.Outcome()
+		case attempted:
+			state, code, receipt = "unknown", "receipt_not_observed", ""
+		default:
+			state, code, receipt = "not_sent", "not_submitted", ""
+		}
+		if state == "confirmed" {
+			confirmed = receipt
+			continue
+		}
+		if part.media && markMedia != nil {
+			if err := markMedia(false); err != nil {
+				log.WarnContext(ctx, "未确认表情的发送状态保存失败", "action_id", d.ActionID)
+			}
+		}
+		if confirmed != "" {
+			return partial()
+		}
+		return state, code, receipt
+	}
+	return state, code, receipt
+}

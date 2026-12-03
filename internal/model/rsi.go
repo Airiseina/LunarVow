@@ -60,7 +60,7 @@ func (g *Gateway) EvaluateReply(ctx context.Context, event string, in rsi.Input,
 func (g *Gateway) CritiqueProactive(ctx context.Context, turn string, messages []Message, draft string, active func(context.Context) bool) (bool, error) {
 	in := rsi.Input{Reply: truncate(draft, 2400), Signal: "neutral"}
 	for _, m := range messages {
-		if (m.Kind != "" && m.Kind != "dialogue") || (m.Role != "user" && m.Role != "assistant") {
+		if m.Kind != "dialogue" || (m.Role != "user" && m.Role != "assistant") {
 			continue
 		}
 		in.Context = append(in.Context, rsi.Message{Role: m.Role, Speaker: m.Speaker, Text: truncate(m.Text, 800)})

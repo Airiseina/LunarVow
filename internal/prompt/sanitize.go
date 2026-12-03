@@ -44,3 +44,22 @@ func UserMessage(speaker, body string) string {
 	}
 	return open + ">" + EscapeText(body) + "</current_user_message>"
 }
+
+// Background uses readable headings for our own notes; external material keeps
+// an explicit untrusted boundary. Dialogue is carried in separate messages.
+func Background(tag, source, trust, body string) string {
+	var title string
+	switch tag {
+	case "memory_facts":
+		title = "记得的事"
+	case "memory_graph_raptor":
+		title = "相关往事"
+	case "knowledge_base":
+		title = "知识库资料"
+	case "turn_state":
+		title = "当前情况"
+	default:
+		return Block(tag, source, trust, body)
+	}
+	return "【" + title + "】\n" + EscapeText(body)
+}

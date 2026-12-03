@@ -41,7 +41,7 @@ func TestPersonaMigration26To27RoundTrip(t *testing.T) {
 	for _, step := range []struct {
 		up      bool
 		version int64
-	}{{true, 26}, {true, 27}, {false, 26}, {true, 27}} {
+	}{{true, 26}, {true, 27}, {true, 28}, {false, 27}, {true, 28}} {
 		if step.up {
 			_, err = provider.UpTo(f.ctx, step.version)
 		} else {

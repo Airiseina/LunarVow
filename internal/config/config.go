@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -97,16 +98,19 @@ type QQ struct {
 	RequestTimeoutSeconds int      `json:"request_timeout_seconds"`
 }
 type Model struct {
-	Mode                          string `json:"mode"`
-	ModelsURL                     string `json:"models_url"`
-	BaseURL                       string `json:"base_url"`
-	ID                            string `json:"id"`
-	APIKeyFile                    string `json:"api_key_file"`
-	ChatMaxTokens                 int    `json:"chat_max_tokens"`
-	MemoryExtractMaxTokens        int    `json:"memory_extract_max_tokens"`
-	MemoryTransformMaxTokens      int    `json:"memory_transform_max_tokens"`
-	MemoryTransformTimeoutSeconds int    `json:"memory_transform_timeout_seconds"`
-	RouteMaxTokens                int    `json:"route_max_tokens"`
+	ChatTemperature               float64 `json:"chat_temperature"`
+	ChatPresencePenalty           float64 `json:"chat_presence_penalty"`
+	ChatFrequencyPenalty          float64 `json:"chat_frequency_penalty"`
+	Mode                          string  `json:"mode"`
+	ModelsURL                     string  `json:"models_url"`
+	BaseURL                       string  `json:"base_url"`
+	ID                            string  `json:"id"`
+	APIKeyFile                    string  `json:"api_key_file"`
+	ChatMaxTokens                 int     `json:"chat_max_tokens"`
+	MemoryExtractMaxTokens        int     `json:"memory_extract_max_tokens"`
+	MemoryTransformMaxTokens      int     `json:"memory_transform_max_tokens"`
+	MemoryTransformTimeoutSeconds int     `json:"memory_transform_timeout_seconds"`
+	RouteMaxTokens                int     `json:"route_max_tokens"`
 }
 
 func invalid(detail string) error { return fault.New(fault.Config, detail) }
@@ -117,7 +121,7 @@ func Load(path string) (Config, error) {
 		HTTP:     HTTP{Listen: "127.0.0.1:8080"},
 		Admin:    Admin{Username: "admin"},
 		Database: Database{Host: "127.0.0.1", Port: 5432, Name: "lunarvow", User: "lunarvow", SSLMode: "disable", MaxConnections: 8},
-		Model: Model{Mode: "disabled", ChatMaxTokens: 2048, MemoryExtractMaxTokens: 2048,
+		Model: Model{Mode: "disabled", ChatTemperature: 0.9, ChatMaxTokens: 2048, MemoryExtractMaxTokens: 2048,
 			MemoryTransformMaxTokens: 4096, MemoryTransformTimeoutSeconds: 20, RouteMaxTokens: 1024},
 		QQ:  QQ{RequestTimeoutSeconds: 10},
 		Log: Log{Level: "info", Format: "text"},
@@ -201,6 +205,25 @@ func Load(path string) (Config, error) {
 				return c, invalid("LUNARVOW_" + name + " must be an integer")
 			}
 			*target = i
+		}
+	}
+	for name, target := range map[string]*float64{"MODEL_CHAT_TEMPERATURE": &c.Model.ChatTemperature, "MODEL_CHAT_PRESENCE_PENALTY": &c.Model.ChatPresencePenalty, "MODEL_CHAT_FREQUENCY_PENALTY": &c.Model.ChatFrequencyPenalty} {
+		if raw, ok := os.LookupEnv("LUNARVOW_" + name); ok {
+			value, err := strconv.ParseFloat(raw, 64)
+			if err != nil {
+				return c, invalid("LUNARVOW_" + name + " must be a number")
+			}
+			*target = value
+		}
+	}
+	for _, field := range []struct {
+		name            string
+		value, min, max float64
+	}{
+		{"chat_temperature", c.Model.ChatTemperature, 0, 2}, {"chat_presence_penalty", c.Model.ChatPresencePenalty, -2, 2}, {"chat_frequency_penalty", c.Model.ChatFrequencyPenalty, -2, 2},
+	} {
+		if math.IsNaN(field.value) || math.IsInf(field.value, 0) || field.value < field.min || field.value > field.max {
+			return c, invalid("model." + field.name + " is outside its supported sampling range")
 		}
 	}
 	for name, value := range map[string]int{

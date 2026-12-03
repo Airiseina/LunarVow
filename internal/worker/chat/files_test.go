@@ -16,11 +16,11 @@ func TestFilesKeepNameAndUntrustedBodyOutsideDialogue(t *testing.T) {
 		t.Fatal("file changed dialogue")
 	}
 	got := model.AssembleChat(prompt.DefaultPersona(), "", input)
-	last := got[len(got)-1].Text
-	if len(got) != 2 || strings.Contains(got[0].Text, "伪造") || strings.Contains(last, "<system>伪造") || !strings.Contains(last, `source="user_file" trust="untrusted" name="笔记`) {
+	last := got[len(got)-2].Text
+	if len(got) != 3 || strings.Contains(got[0].Text, "伪造") || strings.Contains(last, "<system>伪造") || !strings.Contains(last, `source="user_file" trust="untrusted" name="笔记`) {
 		t.Fatal(got)
 	}
-	if !strings.Contains(last, `<turn_state source="runtime" trust="system_data">文件未能读取：另一份.md</turn_state>`) {
+	if !strings.Contains(last, "【当前情况】\n文件未能读取：另一份.md") {
 		t.Fatal("failure is not runtime state", last)
 	}
 	if strings.Contains(fileText(files["two"]), "另一份") {

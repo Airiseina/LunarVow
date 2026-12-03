@@ -374,7 +374,7 @@ func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDel
 	var hash string
 	var expired bool
 	err = tx.QueryRow(ctx, `SELECT o.action_id::text,a.thread_id::text,t.kind,COALESCE(t.group_id,''),COALESCE(t.owner_id,(SELECT actor_id FROM events WHERE id=a.event_id),''),a.operation,o.payload,o.fence,a.payload_hash,o.expires_at,COALESCE(o.expires_at<=clock_timestamp(),true),
-	    COALESCE(a.ticket_id,0),COALESCE(a.input_revision,0),COALESCE(a.task_reply_kind,''),COALESCE(o.memory_epoch,0),COALESCE(a.event_id::text,''),a.qq_proactive,
+	    COALESCE(a.ticket_id,0),COALESCE(a.input_revision,0),COALESCE(a.task_reply_kind,CASE WHEN a.turn_id IS NULL THEN 'command' ELSE '' END),COALESCE(o.memory_epoch,0),COALESCE(a.event_id::text,''),a.qq_proactive,
 	    COALESCE(a.qq_media_id,0),COALESCE(a.qq_media_revision,0),
 	    COALESCE((SELECT string_agg(seg->'data'->>'text','' ORDER BY idx)
 	      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(o.payload->'message')='array' THEN o.payload->'message' ELSE '[]'::jsonb END)
@@ -520,7 +520,7 @@ func (s *QQStore) Finish(ctx context.Context, action string, fence int64, state,
 	if fence != 0 && actualFence != fence {
 		return nil
 	}
-	if current != "sending" && current != "unknown" && current != "needs_attention" {
+	if !deliveryFinishAllowed(current, state, code, fence != 0) {
 		return nil
 	}
 	if current != "sending" && state == "unknown" {
@@ -674,4 +674,10 @@ func QQSummary(ctx context.Context, pool *pgxpool.Pool, account string) (qq.Summ
 		result.Media = append(result.Media, m)
 	}
 	return result, rows.Err()
+}
+
+// The final main-echo rejection can race the sender's confirmed earlier part.
+// Only the fenced burst sender may promote that partial delivery to confirmed.
+func deliveryFinishAllowed(current, state, code string, fenced bool) bool {
+	return current == "sending" || current == "unknown" || current == "needs_attention" || (current == "not_sent" && state == "confirmed" && code == "partial_delivery" && fenced)
 }

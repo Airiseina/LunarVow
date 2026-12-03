@@ -44,7 +44,14 @@ func TestMigrationSeedMatchesBuiltinPersona(t *testing.T) {
 	}
 	sql := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	p := DefaultPersona()
-	for _, value := range []string{p.Core, p.AffinityLow, p.AffinityMid, p.AffinityHigh, p.VisionTaste, p.RSIAnchor} {
+	upgrade, err := migrations.FS.ReadFile("00028_persona_sena_v2.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.ReplaceAll(string(upgrade), "\r\n", "\n"), "$sena$"+p.Core+"$sena$") {
+		t.Fatal("v2 migration and core diverged")
+	}
+	for _, value := range []string{p.AffinityLow, p.AffinityMid, p.AffinityHigh, p.VisionTaste, p.RSIAnchor} {
 		if !strings.Contains(sql, "$persona$"+value+"$persona$") {
 			t.Fatal("migration and builtin diverged")
 		}

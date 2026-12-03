@@ -44,7 +44,7 @@ func AssembleChat(p prompt.Persona, style string, input []Message) []Message {
 			continue
 		}
 		if m.Role == "system" {
-			dynamic = append(dynamic, prompt.Block("turn_state", "runtime", "system_data", m.Text))
+			dynamic = append(dynamic, prompt.Background("turn_state", "runtime", "system_data", m.Text))
 			continue
 		}
 		if m.Role == "user" || m.Role == "assistant" {
@@ -71,17 +71,17 @@ func AssembleChat(p prompt.Persona, style string, input []Message) []Message {
 		prefix.WriteString("\n" + rel)
 	}
 	if session.Navigation != "" {
-		prefix.WriteString("\n" + prompt.Block("memory_nav", "bot_memory_l3", "internal", session.Navigation))
+		prefix.WriteString("\n【关于对方】\n" + prompt.EscapeText(session.Navigation))
 	}
 	if session.Summary != "" {
-		prefix.WriteString("\n" + prompt.Block("conversation_summary", "bot_memory_summary", "internal", session.Summary))
+		prefix.WriteString("\n【之前聊过】\n" + prompt.EscapeText(session.Summary))
 	}
 	result := []Message{{Role: "system", Kind: "system", Text: prefix.String()}}
 	// A scheduled DM has no new real user message. Its task belongs to context,
 	// and no historical utterance is relabeled as the current trigger.
 	tail := ""
 	if len(dynamic) > 0 {
-		tail = "<turn_context>\n" + strings.Join(dynamic, "\n") + "\n</turn_context>"
+		tail = "【这次聊天的背景】\n" + strings.Join(dynamic, "\n")
 	}
 	// Usually the last entry is the triggering user; group patrol may include
 	// later real speakers, all of whom remain genuine dialogue.
@@ -93,19 +93,13 @@ func AssembleChat(p prompt.Persona, style string, input []Message) []Message {
 		}
 		return result
 	}
-	current := dialogue[last]
-	if current.Speaker != "" {
-		current.Text = strings.TrimPrefix(current.Text, "["+current.Speaker+"]: ")
-	}
-	current.Kind = "context"
-	if tail != "" {
-		tail += "\n"
-	}
-	current.Text = tail + prompt.UserMessage(current.Speaker, current.Text)
 	result = append(result, dialogue[:last]...)
-	return append(result, current)
+	if tail != "" {
+		result = append(result, Message{Role: "user", Kind: "context", Text: tail})
+	}
+	return append(result, dialogue[last])
 }
 
 func RuntimeMessage(text string) Message {
-	return Message{Role: "user", Kind: "context", Text: prompt.Block("turn_state", "runtime", "system_data", text)}
+	return Message{Role: "user", Kind: "context", Text: prompt.Background("turn_state", "runtime", "system_data", text)}
 }

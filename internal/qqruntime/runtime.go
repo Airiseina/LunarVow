@@ -481,19 +481,16 @@ func (r Runtime) sendLoop(ctx context.Context, ledger *store.QQStore) {
 		} else if !active {
 			code = "task_revision_revoked"
 		} else if decoder.Decode(&params) == nil {
-			mediaReady := false
-			if segments, ok := params["message"].([]any); ok && delivery.MediaID != 0 {
+			var mediaSegment any
+			if _, ok := params["message"].([]any); ok && delivery.MediaID != 0 {
 				media, cancel := context.WithTimeout(ctx, time.Second)
 				segment, err := ledger.StickerSegment(media, delivery, r.Policy)
 				cancel()
 				if err == nil && len(segment) != 0 {
-					mediaReady = true
-					if delivery.Text == "" {
-						segments = nil
-					}
-					params["message"] = append(segments, segment)
+					mediaSegment = segment
 				}
 			}
+			mediaReady := mediaSegment != nil
 			if delivery.MediaID != 0 && delivery.Text == "" && !mediaReady {
 				db, cancel := context.WithTimeout(ctx, 2*time.Second)
 				_ = ledger.Finish(db, delivery.ActionID, delivery.Fence, "not_sent", "media_unavailable", "")
@@ -501,26 +498,41 @@ func (r Runtime) sendLoop(ctx context.Context, ledger *store.QQStore) {
 				continue
 			}
 			send, cancel := context.WithDeadline(ctx, *delivery.ExpiresAt)
+			markMedia := func(attached bool) error {
+				db, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+				defer stop()
+				return ledger.MarkStickerAttached(db, delivery, attached)
+			}
 			if delivery.MediaID != 0 {
-				db, stop := context.WithTimeout(ctx, 2*time.Second)
-				err := ledger.MarkStickerAttached(db, delivery, mediaReady)
-				stop()
-				if err != nil {
+				if err := markMedia(false); err != nil {
 					cancel()
 					r.Log.Warn("QQ 配图状态保存失败", "code", "database_unavailable")
 					continue
 				}
 			}
-			response, attempted, err := r.Client.Send(send, delivery.Operation, params, "action:"+delivery.ActionID)
-			cancel()
-			switch {
-			case err == nil:
-				state, code, receipt = response.Outcome()
-			case attempted:
-				state, code = "unknown", "receipt_not_observed"
-			default:
-				state, code = "not_sent", "not_submitted"
+			part := 0
+			sendPart := func(call context.Context, operation string, payload map[string]any, echo string) (napcat.Response, bool, error) {
+				// A burst spans multiple requests. Recheck scoped memory/permission
+				// changes before later bubbles, just as we did before the first.
+				if part > 0 {
+					read, stop := context.WithTimeout(call, time.Second)
+					allowed, err := ledger.TaskDeliveryActive(read, delivery)
+					if allowed && err == nil {
+						allowed, err = ledger.ReplyAllowed(read, delivery.Kind, delivery.Owner, delivery.Group, r.AdminID, r.Policy.CheckText(delivery.Text))
+					}
+					if allowed && err == nil {
+						allowed, err = ledger.DeliveryParticipationActive(read, delivery, r.Policy)
+					}
+					stop()
+					if err != nil || !allowed {
+						return napcat.Response{}, false, context.Canceled
+					}
+				}
+				part++
+				return r.Client.Send(call, operation, payload, echo)
 			}
+			state, code, receipt = sendDeliveryBubbles(send, delivery, params, mediaSegment, sendPart, pause, markMedia, r.Log)
+			cancel()
 		}
 		// Persist uncertainty even during shutdown; the process is allowed 12 s in Compose.
 		finishCtx, finishCancel := context.WithTimeout(context.Background(), 3*time.Second)

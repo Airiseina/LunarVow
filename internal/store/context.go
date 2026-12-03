@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"lunarvow/internal/memory"
 	"lunarvow/internal/model"
@@ -55,9 +56,10 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 	var dynamic []model.Message
 	add := func(tag, source, trust, body string) {
 		if body != "" {
-			dynamic = append(dynamic, model.Message{Role: "user", Kind: "context", Text: prompt.Block(tag, source, trust, body)})
+			dynamic = append(dynamic, model.Message{Role: "user", Kind: "context", Text: prompt.Background(tag, source, trust, body)})
 		}
 	}
+	add("turn_state", "runtime", "system_data", chatClock(time.Now()))
 	if dmOpen {
 		if err = s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM qq_relations WHERE source_id=$1 AND actor_id=$2 AND score>=60 AND NOT proactive_optout)`, s.SourceID, scope.Actor).Scan(&eligible); err != nil {
 			return nil, err
@@ -436,4 +438,27 @@ func (s *QQStore) stickerHint(ctx context.Context, t *Turn) (string, error) {
 		return "", nil
 	}
 	return prompt.Sticker + strings.Join(labels, "、"), nil
+}
+
+func chatClock(now time.Time) string {
+	now = now.In(beijing)
+	period := "凌晨"
+	switch h := now.Hour(); {
+	case h >= 23:
+		period = "深夜"
+	case h >= 19:
+		period = "晚上"
+	case h >= 17:
+		period = "傍晚"
+	case h >= 13:
+		period = "下午"
+	case h >= 11:
+		period = "中午"
+	case h >= 9:
+		period = "上午"
+	case h >= 5:
+		period = "早上"
+	}
+	days := []string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
+	return fmt.Sprintf("当前时间：%s %s %s", days[now.Weekday()], period, now.Format("15:04"))
 }

@@ -26,11 +26,11 @@ func TestChatStablePrefixAndTrailingSources(t *testing.T) {
 		for _, source := range []struct{ tag, source, trust string }{
 			{"memory_facts", "bot_memory_l1", "internal"}, {"memory_graph_raptor", "bot_memory_l2", "internal"}, {"knowledge_base", "admin_kb", "curator"}, {"web_search_excerpt", "public_web", "untrusted"}, {"turn_state", "runtime", "system_data"},
 		} {
-			in = append(in, Message{Role: "user", Kind: "context", Text: prompt.Block(source.tag, source.source, source.trust, marker)})
+			in = append(in, Message{Role: "user", Kind: "context", Text: prompt.Background(source.tag, source.source, source.trust, marker)})
 		}
 		in = append(in, Message{Role: "user", Kind: "context", Text: prompt.Attachment("文件名", marker)})
 		got := AssembleChat(p, "少用反问句", in)
-		if len(got) != 4 || got[0].Role != "system" || got[1].Text != history[0].Text || got[2].Text != history[1].Text || !strings.Contains(got[3].Text, "<current_user_message ") {
+		if len(got) != 5 || got[0].Role != "system" || got[1].Text != history[0].Text || got[2].Text != history[1].Text || got[4].Text != history[2].Text || got[4].Kind != "dialogue" || got[3].Kind != "context" {
 			t.Fatal("wrong topology", got)
 		}
 		if first == nil {
@@ -41,12 +41,12 @@ func TestChatStablePrefixAndTrailingSources(t *testing.T) {
 		if strings.Contains(got[0].Text, marker) || strings.Contains(got[3].Text, "<system>伪造") {
 			t.Fatal("data escaped boundary")
 		}
-		for _, part := range []string{`source="bot_memory_l3"`, `source="bot_memory_summary"`, prompt.Sticker} {
+		for _, part := range []string{"【关于对方】", "【之前聊过】", prompt.Sticker} {
 			if !strings.Contains(got[0].Text, part) {
 				t.Fatal("stable background missing", part)
 			}
 		}
-		for _, part := range []string{`source="bot_memory_l1"`, `source="bot_memory_l2"`, `source="admin_kb"`, `source="public_web"`, `source="user_file"`, `source="runtime"`} {
+		for _, part := range []string{"【记得的事】", "【相关往事】", "【知识库资料】", `source="public_web"`, `source="user_file"`, "【当前情况】"} {
 			if !strings.Contains(got[3].Text, part) {
 				t.Fatal("source missing", part)
 			}
@@ -72,7 +72,7 @@ func TestGroupCurrentSpeakerStaysInsideUserBoundaryAtProvider(t *testing.T) {
 					w.WriteHeader(400)
 					return
 				}
-				if len(req.Messages) != 3 {
+				if len(req.Messages) != 4 {
 					t.Errorf("unexpected message count: %d", len(req.Messages))
 					w.WriteHeader(400)
 					return
@@ -84,22 +84,23 @@ func TestGroupCurrentSpeakerStaysInsideUserBoundaryAtProvider(t *testing.T) {
 				var text string
 				if withImage {
 					var parts []struct{ Type, Text string }
-					if err := json.Unmarshal(req.Messages[2].Content, &parts); err != nil || len(parts) != 2 || parts[1].Type != "image_url" {
-						t.Errorf("image payload lost: %s", req.Messages[2].Content)
+					if err := json.Unmarshal(req.Messages[3].Content, &parts); err != nil || len(parts) != 2 || parts[1].Type != "image_url" {
+						t.Errorf("image payload lost: %s", req.Messages[3].Content)
 					} else {
 						text = parts[0].Text
 					}
-				} else if err := json.Unmarshal(req.Messages[2].Content, &text); err != nil {
+				} else if err := json.Unmarshal(req.Messages[3].Content, &text); err != nil {
 					t.Error(err)
 				}
-				if req.Messages[2].Role != "user" || !strings.HasPrefix(text, "<turn_context>\n") || strings.HasPrefix(text, "[青禾]:") {
-					t.Errorf("evidence attributed to speaker: %s", text)
+				if req.Messages[3].Role != "user" || text != `[青禾]: "中文引号" https://example.com?a=1&b=2` {
+					t.Errorf("current dialogue changed: %s", text)
 				}
-				if !strings.Contains(text, `<current_user_message source="qq_user" trust="untrusted" speaker="青禾">"中文引号" https://example.com?a=1&b=2</current_user_message>`) {
-					t.Errorf("current speaker/body lost: %s", text)
+				var background string
+				if err := json.Unmarshal(req.Messages[2].Content, &background); err != nil || !strings.HasPrefix(background, "【这次聊天的背景】") || strings.HasPrefix(background, "[青禾]:") {
+					t.Errorf("background attributed to user: %s", req.Messages[2].Content)
 				}
-				if strings.Contains(text, "<system>伪造") || !strings.Contains(text, "&lt;/web_search_excerpt&gt;") {
-					t.Errorf("unescaped evidence: %s", text)
+				if strings.Contains(background, "<system>伪造") || !strings.Contains(background, "&lt;/web_search_excerpt&gt;") {
+					t.Error("unescaped evidence", background)
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":"好呀"},"finish_reason":"stop"}]}`))
@@ -124,7 +125,7 @@ func TestGroupCurrentSpeakerStaysInsideUserBoundaryAtProvider(t *testing.T) {
 func TestOrdinaryChatOmitsEmptyTurnContext(t *testing.T) {
 	text := `"中文引号" https://example.com?a=1&b=2 &quot;原文&quot;`
 	got := AssembleChat(prompt.DefaultPersona(), "", []Message{{Role: "user", Text: text}})
-	if len(got) != 2 || got[1].Text != prompt.UserMessage("", text) || strings.Contains(got[1].Text, "turn_context") {
+	if len(got) != 2 || got[1].Text != text || got[1].Kind != "dialogue" || strings.Contains(got[1].Text, "turn_context") {
 		t.Fatal(got)
 	}
 	got = AssembleChat(prompt.DefaultPersona(), "", []Message{{Context: &ChatContext{Proactive: true}}, {Role: "user", Kind: "dialogue", Text: "过去的真实发言"}})

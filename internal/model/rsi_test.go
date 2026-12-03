@@ -114,7 +114,7 @@ func TestProactiveCriticKeepsDialogueRolesAndExcludesSystemBlocks(t *testing.T) 
 		}
 		return Result{Text: `{"verdict":"allow"}`}, nil
 	}), b, map[string]bool{"fixture": true})
-	_, err := g.CritiqueProactive(context.Background(), "turn", []Message{{Role: "system", Text: "INTERNAL_PERSONA"}, {Role: "user", Speaker: "阿川", Text: "这个问题怎么解"}, {Role: "assistant", Text: "可以试第一个方法"}, {Role: "system", Text: "INTERNAL_PERSONA"}, {Role: "user", Speaker: "青禾", Text: "我试过了，第二个才对"}}, "那就试试", nil)
+	_, err := g.CritiqueProactive(context.Background(), "turn", []Message{{Role: "system", Text: "INTERNAL_PERSONA"}, {Role: "user", Kind: "dialogue", Speaker: "阿川", Text: "这个问题怎么解"}, {Role: "assistant", Kind: "dialogue", Text: "可以试第一个方法"}, {Role: "system", Text: "INTERNAL_PERSONA"}, {Role: "user", Kind: "dialogue", Speaker: "青禾", Text: "我试过了，第二个才对"}}, "那就试试", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

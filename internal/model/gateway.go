@@ -114,6 +114,7 @@ var BindingRoles = append(append([]string{}, Roles...), "embedding", "reranker")
 
 type Gateway struct {
 	Budgets         Budgets
+	ChatSampling    Sampling
 	Providers       ProviderSource
 	Retrieval       func(context.Context, string, Target) (retriever.Remote, error)
 	ledger          Ledger
@@ -453,7 +454,11 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 			}
 			res = Result{Text: string(raw), Usage: &Usage{}}
 		} else {
-			res, err = g.adapter.Generate(attempt, c.Target, in, maxTokens)
+			if adapter, ok := g.adapter.(SamplingAdapter); ok && c.Purpose == "chat" {
+				res, err = adapter.GenerateWithOptions(attempt, c.Target, in, maxTokens, g.ChatSampling)
+			} else {
+				res, err = g.adapter.Generate(attempt, c.Target, in, maxTokens)
+			}
 		}
 		cancel()
 		if c.Purpose == "probe" && Code(err) == "empty_response" && res.Usage != nil && res.Usage.Total > 0 {

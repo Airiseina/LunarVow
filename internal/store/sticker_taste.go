@@ -24,7 +24,7 @@ func (l Library) StickerInterests(ctx context.Context) ([]string, error) {
 }
 
 func (s *QQStore) MarkStickerAttached(ctx context.Context, d *QQDelivery, attached bool) error {
-	_, err := s.Pool.Exec(ctx, `UPDATE actions a SET qq_media_attached=$4 FROM outbox o WHERE a.id=$1 AND a.source_id=$2 AND o.action_id=a.id AND o.status='sending' AND o.fence=$3`, d.ActionID, s.SourceID, d.Fence, attached)
+	_, err := s.Pool.Exec(ctx, `UPDATE actions a SET qq_media_attached=$4 FROM outbox o WHERE a.id=$1 AND a.source_id=$2 AND o.action_id=a.id AND o.status IN ('sending','unknown','not_sent') AND o.fence=$3`, d.ActionID, s.SourceID, d.Fence, attached)
 	return err
 }
 

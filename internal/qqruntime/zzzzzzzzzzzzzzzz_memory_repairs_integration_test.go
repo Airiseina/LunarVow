@@ -293,12 +293,10 @@ func TestMemoryRepairFactsPrecedeStructuredNavigation(t *testing.T) {
 			if message.Kind != "context" {
 				continue
 			}
-			if !strings.HasPrefix(message.Text, "<memory_facts ") && !strings.HasPrefix(message.Text, "<memory_graph_raptor ") {
-				continue
+			if strings.HasPrefix(message.Text, "【记得的事】\n") || strings.HasPrefix(message.Text, "【相关往事】\n") {
+				_, text, _ := strings.Cut(message.Text, "\n")
+				evidence.WriteString(strings.NewReplacer("&lt;", "<", "&gt;", ">").Replace(text))
 			}
-			_, text, _ := strings.Cut(message.Text, ">")
-			text, _, _ = strings.Cut(text, "</")
-			evidence.WriteString(strings.NewReplacer("&lt;", "<", "&gt;", ">").Replace(text))
 		}
 		body := evidence.String()
 		if len(body) > 3400 || !utf8.ValidString(body) || !strings.Contains(body, "分层回忆") {

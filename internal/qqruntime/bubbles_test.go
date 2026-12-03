@@ -1,0 +1,125 @@
+package qqruntime
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"lunarvow/internal/napcat"
+	"lunarvow/internal/store"
+)
+
+func TestBubbleDeliveryShapesAndEchoes(t *testing.T) {
+	for _, tc := range []struct {
+		name, text, task string
+		media            bool
+		count            int
+	}{
+		{"text", "第一条。\n第二条。", "", false, 2}, {"text-and-sticker", "第一条。\n第二条。", "", true, 3}, {"pure-sticker", "", "", true, 1}, {"command", "列表\n1. 第一项\n2. 第二项", "command", false, 1}, {"task", "查询\n结果", "result", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &store.QQDelivery{ActionID: "01234567-0123-0123-0123-012345678901", Text: tc.text, TaskKind: tc.task, Operation: "send_group_msg"}
+			params := map[string]any{"group_id": "123", "message": []any{map[string]any{"type": "text", "data": map[string]string{"text": tc.text}}}}
+			var media any
+			if tc.media {
+				media = map[string]any{"type": "face", "data": map[string]string{"id": "1"}}
+			}
+			calls, pauses := 0, 0
+			send := func(_ context.Context, operation string, p map[string]any, echo string) (napcat.Response, bool, error) {
+				calls++
+				if operation != d.Operation || p["group_id"] != "123" {
+					t.Fatal("destination changed")
+				}
+				main := "action:" + d.ActionID
+				if calls == tc.count {
+					if echo != main {
+						t.Fatal("last part lost main echo", echo)
+					}
+				} else if !strings.HasPrefix(echo, main+":part-") || validUUID(strings.TrimPrefix(echo, "action:")) {
+					t.Fatal("part can finalize the action", echo)
+				}
+				raw, _ := json.Marshal(p["message"])
+				var segments []struct {
+					Type string
+					Data map[string]string
+				}
+				_ = json.Unmarshal(raw, &segments)
+				if len(segments) != 1 {
+					t.Fatal("mixed text and media", string(raw))
+				}
+				if tc.media && calls == tc.count {
+					if segments[0].Type != "face" {
+						t.Fatal("sticker not separate", string(raw))
+					}
+				} else if segments[0].Type != "text" {
+					t.Fatal("missing text", string(raw))
+				}
+				if tc.task != "" && segments[0].Data["text"] != tc.text {
+					t.Fatal("task was split")
+				}
+				if tc.task == "" && segments[0].Type == "text" && strings.HasSuffix(segments[0].Data["text"], "。") {
+					t.Fatal("short written period remains")
+				}
+				zero := 0
+				return napcat.Response{Status: "ok", Retcode: &zero, Data: json.RawMessage(`{"message_id":12345}`)}, true, nil
+			}
+			wait := func(_ context.Context, delay time.Duration) bool {
+				pauses++
+				min, max := 500*time.Millisecond, 1400*time.Millisecond
+				if tc.media && pauses == tc.count-1 {
+					min, max = 400*time.Millisecond, 800*time.Millisecond
+				}
+				if delay < min || delay > max {
+					t.Fatal("bad typing delay", delay)
+				}
+				return true
+			}
+			state, _, receipt := sendDeliveryBubbles(t.Context(), d, params, media, send, wait, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if state != "confirmed" || receipt != "12345" || calls != tc.count || pauses != tc.count-1 {
+				t.Fatal(state, receipt, calls, pauses)
+			}
+		})
+	}
+}
+
+func TestPartialBubbleDeliveryNeverRequestsReplay(t *testing.T) {
+	for _, mode := range []string{"not-submitted", "unknown", "rejected", "pause-cancelled", "media-mark-failed"} {
+		t.Run(mode, func(t *testing.T) {
+			calls := 0
+			d := &store.QQDelivery{ActionID: "test", Text: "第一条\n第二条"}
+			var media any
+			if mode == "media-mark-failed" {
+				d.Text = "第一条"
+				media = map[string]string{"type": "face"}
+			}
+			send := func(context.Context, string, map[string]any, string) (napcat.Response, bool, error) {
+				calls++
+				if calls == 1 {
+					zero := 0
+					return napcat.Response{Status: "ok", Retcode: &zero, Data: json.RawMessage(`{"message_id":123}`)}, true, nil
+				}
+				if mode == "rejected" {
+					n := 1
+					return napcat.Response{Status: "failed", Retcode: &n}, true, nil
+				}
+				return napcat.Response{}, mode == "unknown", errors.New("offline")
+			}
+			wait := func(context.Context, time.Duration) bool { return mode != "pause-cancelled" }
+			mark := func(bool) error {
+				if mode == "media-mark-failed" {
+					return errors.New("db timeout")
+				}
+				return nil
+			}
+			state, code, receipt := sendDeliveryBubbles(t.Context(), d, map[string]any{}, media, send, wait, mark, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if state != "confirmed" || code != "partial_delivery" || receipt != "123" {
+				t.Fatal("confirmed text could replay", state, code, receipt)
+			}
+		})
+	}
+}

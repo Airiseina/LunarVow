@@ -36,6 +36,10 @@ func ValidProvider(p Provider) bool {
 }
 
 func (a TRPC) Generate(ctx context.Context, t Target, messages []Message, maxTokens int) (Result, error) {
+	return a.GenerateWithOptions(ctx, t, messages, maxTokens, Sampling{})
+}
+
+func (a TRPC) GenerateWithOptions(ctx context.Context, t Target, messages []Message, maxTokens int, sampling Sampling) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
@@ -113,7 +117,7 @@ func (a TRPC) Generate(ctx context.Context, t Target, messages []Message, maxTok
 	}
 	responses, err := cm.GenerateContent(ctx, &tmodel.Request{
 		Messages:         input,
-		GenerationConfig: tmodel.GenerationConfig{MaxTokens: &maxTokens, Stream: false},
+		GenerationConfig: tmodel.GenerationConfig{MaxTokens: &maxTokens, Stream: false, Temperature: sampling.Temperature, PresencePenalty: sampling.PresencePenalty, FrequencyPenalty: sampling.FrequencyPenalty},
 	})
 	if err != nil {
 		return Result{}, classify(ctx, err, 0)
