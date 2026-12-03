@@ -9,7 +9,7 @@ import (
 // dist includes a small committed shell so a Go-only checkout compiles. Docker
 // and npm builds replace it with the Vue application before compiling the bot.
 //
-//go:embed dist
+//go:embed all:dist
 var frontend embed.FS
 
 func Frontend() http.Handler {

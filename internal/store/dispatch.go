@@ -49,14 +49,13 @@ func (s *QQStore) dispatch(ctx context.Context, tx pgx.Tx, m qq.Message, event, 
 		}
 		return nil
 	}
-	if m.Kind == "dm" && !m.Anonymous && in.AdminID != "" && m.Actor == in.AdminID {
+	if isAdminDM(m, in) {
 		if handled, err := s.adminParticipation(ctx, tx, m, event, thread, text); handled || err != nil {
 			return err
 		}
-	}
-	if strings.HasPrefix(text, "收藏表情：") && !m.Anonymous && in.AdminID != "" && m.Actor == in.AdminID &&
-		m.Kind == "dm" {
-		return s.bookmarkSticker(ctx, tx, m, event, thread, strings.TrimSpace(strings.TrimPrefix(text, "收藏表情：")))
+		if body, ok := stickerBookmarkText(text); ok {
+			return s.bookmarkSticker(ctx, tx, m, event, thread, body)
+		}
 	}
 	if err := s.observeMemory(ctx, tx, s.scope(thread, m), event, text); err != nil {
 		return err

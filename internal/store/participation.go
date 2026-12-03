@@ -50,18 +50,15 @@ func (s *QQStore) participationReply(ctx context.Context, tx pgx.Tx, m qq.Messag
 }
 
 func (s *QQStore) adminParticipation(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread, text string) (bool, error) {
-	words := strings.Fields(text)
-	if text == "/help" {
-		words = []string{"/bot", "help"}
-	}
-	if len(words) < 2 || words[0] != "/bot" {
+	words := parseAdminCommand(text)
+	if len(words) < 2 {
 		return false, nil
 	}
 	switch words[1] {
 	case "briefing":
 		return true, s.adminBriefing(ctx, tx, m, event, thread, words)
 	case "help":
-		return true, s.participationReply(ctx, tx, m, event, thread, "管理员命令：\n/bot status\n/bot stop [dm|group QQ号或群号]\n/bot relation <QQ号> [分数|刷屏|辱骂|恢复|禁图|开图|禁主动|开主动]\n/bot group <群号> [分数|恢复|静默|解除静默]\n/bot todo <add|list|done>\n/bot interest <add|list|remove>\n/bot trigger <memory|group|dm|rsi|sticker_patrol|briefing>\n/bot briefing [status|on|off|time HH:MM|limit N|topic|target]\n引用消息后发送 收藏表情：标签1 标签2 | 可选描述")
+		return true, s.participationReply(ctx, tx, m, event, thread, adminHelp)
 	case "stop":
 		target := thread
 		if len(words) == 4 && (words[2] == "dm" || words[2] == "group") && qq.ID(words[3]).Positive() {
@@ -69,7 +66,7 @@ func (s *QQStore) adminParticipation(ctx context.Context, tx pgx.Tx, m qq.Messag
 				return true, err
 			}
 		} else if len(words) != 2 {
-			return true, s.participationReply(ctx, tx, m, event, thread, "格式为 /bot stop [dm|group QQ号或群号]。")
+			return true, s.participationReply(ctx, tx, m, event, thread, "格式为 /管理 停止 [私聊|群 QQ号或群号]。")
 		}
 		if err := stopThread(ctx, tx, target); err != nil {
 			return true, err
@@ -83,12 +80,12 @@ func (s *QQStore) adminParticipation(ctx context.Context, tx pgx.Tx, m qq.Messag
 			target = words[3]
 		}
 		if len(words) < 3 || len(words) > 4 || !validTrigger(words[2]) || len(words) == 4 && target == "" {
-			return true, s.participationReply(ctx, tx, m, event, thread, "格式为 /bot trigger <memory|group|dm|rsi|sticker_patrol|briefing> [dm 可选好友QQ]。")
+			return true, s.participationReply(ctx, tx, m, event, thread, "格式为 /管理 触发 记忆|群巡检|主动私聊|评判|表情巡视|简报 [主动私聊可选好友QQ]。")
 		}
 		if _, err := queueAdminTrigger(ctx, tx, s.SourceID, words[2], m.Actor, event, target); err != nil {
 			return true, err
 		}
-		return true, s.participationReply(ctx, tx, m, event, thread, "已触发 "+words[2]+"，完成后回报结果。")
+		return true, s.participationReply(ctx, tx, m, event, thread, "已触发 "+adminTriggerName(words[2])+"，完成后回报结果。")
 	case "group":
 		if len(words) == 4 && qq.ID(words[2]).Positive() {
 			if score, err := strconv.Atoi(words[3]); err == nil && score >= -100 && score <= 100 {
@@ -126,7 +123,7 @@ func (s *QQStore) adminParticipation(ctx context.Context, tx pgx.Tx, m qq.Messag
 			return true, s.participationReply(ctx, tx, m, event, thread, reply)
 		}
 		if len(words) != 3 || !qq.ID(words[2]).Positive() {
-			return true, s.participationReply(ctx, tx, m, event, thread, "格式为 /bot group 群号，可在末尾加「恢复」解封。")
+			return true, s.participationReply(ctx, tx, m, event, thread, "格式为 /管理 群 群号 [分数|恢复|静默|解除静默]。")
 		}
 		var score, retained, sampled, suppressed int
 		var band string
@@ -159,7 +156,7 @@ func (s *QQStore) adminParticipation(ctx context.Context, tx pgx.Tx, m qq.Messag
 		label := strings.Join(words[min(3, len(words)):], " ")
 		if len(words) < 4 || (words[2] != "add" && words[2] != "remove") || len(label) > 120 ||
 			strings.ContainsFunc(text, unicode.IsControl) {
-			return true, s.participationReply(ctx, tx, m, event, thread, "格式为 /bot interest add 兴趣名 或 /bot interest remove 兴趣名。")
+			return true, s.participationReply(ctx, tx, m, event, thread, "格式为 /管理 兴趣 添加 兴趣名、/管理 兴趣 删除 兴趣名 或 /管理 兴趣 列表。")
 		}
 		tag, err := tx.Exec(ctx, `INSERT INTO qq_interests(source_id,label,source_event_id,active)
           SELECT $1::uuid,$2,$3::uuid,$4 WHERE (SELECT count(*) FROM qq_interests WHERE source_id=$1 AND active)<24

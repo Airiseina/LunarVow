@@ -12,6 +12,25 @@ import (
 func validTrigger(kind string) bool {
 	return kind == "memory" || kind == "group" || kind == "dm" || kind == "rsi" || kind == "sticker_patrol" || kind == "briefing"
 }
+
+func adminTriggerName(kind string) string {
+	switch kind {
+	case "memory":
+		return "记忆整理"
+	case "group":
+		return "群聊巡检"
+	case "dm":
+		return "主动私聊"
+	case "rsi":
+		return "回复评判"
+	case "sticker_patrol":
+		return "表情巡视"
+	case "briefing":
+		return "热点简报"
+	default:
+		return kind
+	}
+}
 func queueAdminTrigger(ctx context.Context, tx pgx.Tx, source, kind, actor, event string, target ...string) (int64, error) {
 	if !validTrigger(kind) {
 		return 0, errors.New("unknown trigger")
@@ -80,7 +99,7 @@ func (s *QQStore) FinishAdminTrigger(ctx context.Context, t *AdminTrigger, resul
 		}
 		m.Kind = "dm"
 		// A second controlled result uses its own idempotency key.
-		if err = s.enqueue(ctx, tx, m, t.Event, thread, "", fmt.Sprintf("%s：%s", t.Kind, result), nil, taskReply{Kind: "command", Part: 1}); err != nil {
+		if err = s.enqueue(ctx, tx, m, t.Event, thread, "", fmt.Sprintf("%s：%s", adminTriggerName(t.Kind), result), nil, taskReply{Kind: "command", Part: 1}); err != nil {
 			return err
 		}
 	}

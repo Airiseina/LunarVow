@@ -14,7 +14,7 @@ import (
 // Called only after the OneBot actor and administrator's friend DM are verified.
 func (s *QQStore) adminTodo(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread string, words []string) error {
 	reply := func(text string) error { return s.participationReply(ctx, tx, m, event, thread, text) }
-	const usage = "使用 /bot todo add 内容、/bot todo list 或 /bot todo done 编号。"
+	const usage = "使用 /管理 待办 添加 内容、/管理 待办 列表 或 /管理 待办 完成 编号。"
 	if len(words) < 3 {
 		return reply(usage)
 	}
@@ -22,7 +22,7 @@ func (s *QQStore) adminTodo(ctx context.Context, tx pgx.Tx, m qq.Message, event,
 	case "add":
 		body := strings.Join(words[3:], " ")
 		if body == "" || len(body) > 480 {
-			return reply("请在 add 后填写待办内容，最多 480 字节。")
+			return reply("请在「添加」后填写待办内容，最多 480 字节。")
 		}
 		var id int64
 		err := tx.QueryRow(ctx, `INSERT INTO qq_admin_todos(source_id,actor_id,event_id,body)

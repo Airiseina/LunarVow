@@ -51,7 +51,7 @@ func (s *QQStore) PrivateReplyAllowed(ctx context.Context, kind, actor, admin st
 func (s *QQStore) adminRelation(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread string, words []string) error {
 	reply := func(text string) error { return s.participationReply(ctx, tx, m, event, thread, text) }
 	if len(words) < 3 || len(words) > 4 || !qq.ID(words[2]).Positive() || words[2] == s.Account {
-		return reply("用法为 /bot relation QQ号，或在末尾加「刷屏」「辱骂」「恢复」。")
+		return reply("用法为 /管理 好友 QQ号 [分数|刷屏|辱骂|恢复|禁图|开图|禁主动|开主动]。")
 	}
 	actor := words[2]
 	var score int

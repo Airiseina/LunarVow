@@ -12,7 +12,7 @@ import (
 	"lunarvow/internal/worker/briefing"
 )
 
-const briefingHelp = "/bot briefing [status|on|off|time HH:MM|limit 3–30]\n/bot briefing topic add|remove|list [主题]\n/bot briefing target add|remove|list [dm|group ID]\n/bot trigger briefing"
+const briefingHelp = "/管理 简报 [状态|开启|关闭|时间 HH:MM|条数 3–30]\n/管理 简报 主题 添加|删除|列表 [主题]\n/管理 简报 目标 添加|删除|列表 [私聊|群 ID]\n/管理 触发 简报"
 
 func (s *QQStore) adminBriefing(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread string, w []string) error {
 	reply := func(text string) error { return s.participationReply(ctx, tx, m, event, thread, text) }
