@@ -130,19 +130,16 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 			facts = facts[:min(3, len(facts))]
 			navigation = navigation[:min(2, len(navigation))]
 		}
+		factText, included := memoryFactsContext(facts, scope.Actor)
 		var body strings.Builder
-		// Atomic facts consume the budget first, retaining dates and ownership.
-		for _, f := range facts {
-			line := memoryFactLine(f, scope.Actor)
-			if body.Len()+len(line)+1 > 3000 {
-				break
-			}
+		body.WriteString(factText)
+		// Dependencies and hits cover exactly the facts admitted to the prompt.
+		for _, f := range included {
 			if _, err = s.Pool.Exec(ctx, `WITH used AS (INSERT INTO memory_dependencies(kind,derived_id,resource_kind,resource_id,resource_revision)
     VALUES('turn',$1,'memory',$2,$3) ON CONFLICT DO NOTHING RETURNING resource_id)
     UPDATE user_memories m SET hits=hits+1,last_access=now() FROM used WHERE m.id=used.resource_id AND m.active AND m.revision=$3`, t.ID, f.ID, f.Revision); err != nil {
 				return nil, err
 			}
-			body.WriteString(line + "\n")
 		}
 		add("memory_facts", "bot_memory_l1", "internal", body.String())
 		// All summaries and L2 navigation share the remainder of the same budget,
@@ -223,6 +220,47 @@ func appendMemoryContext(body *strings.Builder, text string) {
 	}
 }
 
+// Atomic facts have priority over navigation. When peer facts are present,
+// keep ownership sections explicit and charge their headings to the same budget.
+func memoryFactsContext(facts []memory.Fact, actor string) (string, []memory.Fact) {
+	var ownFacts, peerFacts []memory.Fact
+	for _, f := range facts {
+		if f.Subject == "" || f.Subject == actor {
+			ownFacts = append(ownFacts, f)
+		} else {
+			peerFacts = append(peerFacts, f)
+		}
+	}
+	type section struct {
+		heading string
+		facts   []memory.Fact
+	}
+	sections := []section{{facts: facts}}
+	if len(peerFacts) > 0 {
+		sections = nil
+		if len(ownFacts) > 0 {
+			sections = append(sections, section{"当前发言者本人记忆：\n", ownFacts})
+		}
+		sections = append(sections, section{"被提及群友的公开信息（非当前发言者本人，请严格按姓名区分归属）：\n", peerFacts})
+	}
+	var body strings.Builder
+	var included []memory.Fact
+	for _, group := range sections {
+		heading := group.heading
+		for _, f := range group.facts {
+			line := memoryFactLine(f, actor) + "\n"
+			if body.Len()+len(heading)+len(line) > 3000 {
+				return body.String(), included
+			}
+			body.WriteString(heading)
+			heading = ""
+			body.WriteString(line)
+			included = append(included, f)
+		}
+	}
+	return body.String(), included
+}
+
 func memoryFactLine(f memory.Fact, actor string) string {
 	label := ""
 	if !f.ValidFrom.IsZero() {
@@ -236,7 +274,7 @@ func memoryFactLine(f memory.Fact, actor string) string {
 		if label != "" {
 			label += " · "
 		}
-		label += "关于" + owner
+		label += "群友 " + owner
 	}
 	if label != "" {
 		label = "[" + label + "] "

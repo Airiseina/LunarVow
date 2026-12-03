@@ -115,7 +115,7 @@ func TestMemoryRepairCrossSessionMentionPrivacyAndDates(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := fmt.Sprint(prompt)
-	if !strings.Contains(text, "关于小北") || !strings.Contains(text, "芒果") || !strings.Contains(text, time.Now().In(time.FixedZone("BJ", 8*3600)).Format("[2006-01-02")) {
+	if !strings.Contains(text, "群友 小北") || !strings.Contains(text, "芒果") || !strings.Contains(text, time.Now().In(time.FixedZone("BJ", 8*3600)).Format("[2006-01-02")) {
 		t.Fatal("missing owner/date/public fact", text)
 	}
 	if strings.Contains(text+strings.Join(models.docs, " ")+strings.Join(models.embeddedText, " "), "PRIVATE_CANARY") {

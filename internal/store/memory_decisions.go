@@ -74,7 +74,16 @@ func memoryInput(ctx context.Context, q memoryReader, a AccessScope, event, text
 	}
 	rows.Close()
 	if a.Kind == "group" {
-		groupRows, e := q.Query(ctx, `SELECT newer.id::text,coalesce(nullif(body.sender_name,''),'群友'),'['||coalesce(nullif(body.sender_name,''),'群友')||'] '||left(body.text_body,300) FROM events newer JOIN qq_messages body ON body.event_id=newer.id JOIN events original ON original.id=$3 JOIN qq_group_activity g ON g.thread_id=newer.thread_id WHERE newer.source_id=$1 AND newer.thread_id=$2 AND g.score>=60 AND newer.received_at BETWEEN original.received_at AND original.received_at+interval '10 minutes' AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=newer.id) ORDER BY newer.seq DESC LIMIT 12`, a.Source, a.Thread, event)
+		groupRows, e := q.Query(ctx, `SELECT newer.id::text,coalesce(nullif(body.sender_name,''),'群友'),
+ CASE WHEN EXISTS(SELECT FROM qq_topic_members tm WHERE tm.event_id=newer.id AND tm.quoted_event_id=original.id)
+      THEN '[回复原消息] ' ELSE '' END || '['||coalesce(nullif(body.sender_name,''),'群友')||'] '||left(body.text_body,300)
+ FROM events newer JOIN qq_messages body ON body.event_id=newer.id
+ JOIN events original ON original.id=$3 AND original.source_id=$1 AND original.thread_id=$2
+ JOIN qq_group_activity g ON g.thread_id=newer.thread_id
+ WHERE newer.source_id=$1 AND newer.thread_id=$2 AND g.score>=60 AND newer.seq>original.seq
+ AND newer.received_at<=original.received_at+interval '10 minutes'
+ AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=newer.id)
+ ORDER BY newer.seq ASC LIMIT 12`, a.Source, a.Thread, event)
 		if e != nil {
 			return in, e
 		}

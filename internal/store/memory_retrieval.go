@@ -201,7 +201,11 @@ func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, e
 		for _, id := range ids {
 			if f, ok := byID[id]; ok {
 				selected = append(selected, f)
-				inputs = append(inputs, f.Key+" "+f.Body)
+				input := f.Key + " " + f.Body
+				if a.Kind == "group" && f.SubjectName != "" && f.SubjectName != f.Subject {
+					input = f.SubjectName + " " + input
+				}
+				inputs = append(inputs, input)
 			}
 		}
 	}
@@ -242,7 +246,12 @@ func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, e
 
 func (s *QQStore) recallFacts(ctx context.Context, args []any, selection string) ([]memory.Fact, error) {
 	rows, err := s.Pool.Query(ctx, authorizedFacts+`SELECT id,revision,fact_key,full_body,CASE WHEN fact_key='称呼' AND subject=$3 THEN 5 ELSE 0 END,note_format,memory_type,visibility_level,valid_from,subject,
- coalesce((SELECT n.full_body FROM permitted n WHERE n.subject=permitted.subject AND n.fact_key='称呼' ORDER BY n.valid_from DESC LIMIT 1),subject) FROM permitted `+selection, args...)
+ coalesce(
+  (SELECT n.full_body FROM permitted n WHERE n.subject=permitted.subject AND n.fact_key='称呼' ORDER BY n.valid_from DESC LIMIT 1),
+  (SELECT nullif(btrim(q.sender_name),'') FROM events e JOIN qq_messages q ON q.event_id=e.id
+   WHERE e.source_id=$1 AND e.thread_id=$2 AND e.actor_id=permitted.subject AND NOT q.anonymous
+   AND nullif(btrim(q.sender_name),'') IS NOT NULL ORDER BY e.seq DESC LIMIT 1),
+  subject) FROM permitted `+selection, args...)
 	if err != nil {
 		return nil, err
 	}

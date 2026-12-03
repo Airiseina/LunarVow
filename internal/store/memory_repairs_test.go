@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"lunarvow/internal/memory"
 	"strings"
 	"testing"
@@ -12,8 +13,57 @@ func TestMemoryFactDateAndOwner(t *testing.T) {
 	if line := memoryFactLine(f, "22"); line != "- [2026-03-02] 生日：3月5日" {
 		t.Fatal(line)
 	}
-	if line := memoryFactLine(f, "33"); !strings.Contains(line, "[2026-03-02 · 关于小北]") {
+	if line := memoryFactLine(f, "33"); !strings.Contains(line, "[2026-03-02 · 群友 小北]") {
 		t.Fatal(line)
+	}
+}
+
+func TestMemoryFactsContextSeparatesOwners(t *testing.T) {
+	date := time.Date(2026, 3, 1, 18, 0, 0, 0, time.UTC)
+	peer := memory.Fact{ID: 1, Subject: "peer", SubjectName: "小北", Key: "忌口", Body: "不吃芒果", ValidFrom: date}
+	own := memory.Fact{ID: 2, Subject: "self", Key: "偏好", Body: "清汤", ValidFrom: date}
+	public := memory.Fact{ID: 3, Key: "安排", Body: "周六聚餐"}
+	text, included := memoryFactsContext([]memory.Fact{peer, own, public}, "self")
+	want := "当前发言者本人记忆：\n- [2026-03-02] 偏好：清汤\n- 安排：周六聚餐\n" +
+		"被提及群友的公开信息（非当前发言者本人，请严格按姓名区分归属）：\n- [2026-03-02 · 群友 小北] 忌口：不吃芒果\n"
+	if text != want || len(included) != 3 || included[0].ID != 2 || included[1].ID != 3 || included[2].ID != 1 {
+		t.Fatal(text, included)
+	}
+	text, included = memoryFactsContext([]memory.Fact{public, own}, "self")
+	if text != "- 安排：周六聚餐\n- [2026-03-02] 偏好：清汤\n" || len(included) != 2 || included[0].ID != 3 {
+		t.Fatal("single-owner formatting or rank changed", text, included)
+	}
+	peer.SubjectName = ""
+	if line := memoryFactLine(peer, "self"); !strings.Contains(line, "群友 peer") {
+		t.Fatal("missing identifier fallback", line)
+	}
+	text, _ = memoryFactsContext([]memory.Fact{peer}, "self")
+	if strings.Contains(text, "当前发言者本人记忆") || !strings.HasPrefix(text, "被提及群友的公开信息") {
+		t.Fatal("empty own section", text)
+	}
+}
+
+func TestMemoryFactsContextBudgetIncludesHeadings(t *testing.T) {
+	var facts []memory.Fact
+	for i := range 40 {
+		f := memory.Fact{ID: int64(i + 1), Subject: "self", Key: fmt.Sprintf("事实%02d", i), Body: strings.Repeat("记忆", 20)}
+		if i >= 10 {
+			f.Subject, f.SubjectName = "peer", "小北"
+		}
+		facts = append(facts, f)
+	}
+	text, included := memoryFactsContext(facts, "self")
+	if len(text) > 3000 || len(included) <= 10 || len(included) >= len(facts) {
+		t.Fatal("invalid bounded selection", len(text), len(included))
+	}
+	for i, f := range facts {
+		if got := strings.Contains(text, memoryFactLine(f, "self")+"\n"); got != (i < len(included)) {
+			t.Fatalf("fact %d membership differs from dependency selection", i)
+		}
+	}
+	oversized := memory.Fact{Subject: "peer", Body: strings.Repeat("长", 1000)}
+	if text, selected := memoryFactsContext([]memory.Fact{oversized}, "self"); text != "" || len(selected) != 0 {
+		t.Fatal("empty header consumed the budget", text, selected)
 	}
 }
 func TestRecallTimeWindows(t *testing.T) {
