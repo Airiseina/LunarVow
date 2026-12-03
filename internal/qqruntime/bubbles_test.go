@@ -123,3 +123,32 @@ func TestPartialBubbleDeliveryNeverRequestsReplay(t *testing.T) {
 		})
 	}
 }
+
+func TestUncertainStickerRetainsLateReceiptAccounting(t *testing.T) {
+	for _, pure := range []bool{true, false} {
+		d := &store.QQDelivery{ActionID: "test"}
+		if !pure {
+			d.Text = "先说一句"
+		}
+		calls := 0
+		send := func(context.Context, string, map[string]any, string) (napcat.Response, bool, error) {
+			calls++
+			if !pure && calls == 1 {
+				zero := 0
+				return napcat.Response{Status: "ok", Retcode: &zero, Data: json.RawMessage(`{"message_id":123}`)}, true, nil
+			}
+			return napcat.Response{}, true, errors.New("receipt timeout")
+		}
+		var attached []bool
+		mark := func(v bool) error { attached = append(attached, v); return nil }
+		wait := func(context.Context, time.Duration) bool { return true }
+		state, _, _ := sendDeliveryBubbles(t.Context(), d, map[string]any{}, map[string]string{"type": "face"}, send, wait, mark, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if pure {
+			if state != "unknown" || len(attached) != 1 || !attached[0] {
+				t.Fatal("late pure-sticker receipt lost its media", state, attached)
+			}
+		} else if state != "confirmed" || len(attached) != 2 || attached[1] {
+			t.Fatal("partial text confirmation counted an uncertain image", state, attached)
+		}
+	}
+}

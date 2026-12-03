@@ -89,7 +89,10 @@ func sendDeliveryBubbles(ctx context.Context, d *store.QQDelivery, params map[st
 			confirmed = receipt
 			continue
 		}
-		if part.media && markMedia != nil {
+		// An uncertain pure-image send can still receive a late confirmation.
+		// Keep its media flag for that receipt; a partial text burst instead
+		// finishes against the already confirmed text and excludes the image.
+		if part.media && markMedia != nil && (state == "not_sent" || confirmed != "") {
 			if err := markMedia(false); err != nil {
 				log.WarnContext(ctx, "未确认表情的发送状态保存失败", "action_id", d.ActionID)
 			}
