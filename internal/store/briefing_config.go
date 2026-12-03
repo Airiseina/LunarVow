@@ -12,7 +12,7 @@ import (
 
 func readBriefingConfig(ctx context.Context, q taskQuery) (briefing.Config, error) {
 	var c briefing.Config
-	e := q.QueryRow(ctx, `SELECT enabled,push_time_bj,topics,max_items,fetch_article_body,last_scheduled_day FROM briefing_config WHERE singleton`).Scan(&c.Enabled, &c.PushTimeBJ, &c.Topics, &c.MaxItems, &c.FetchArticleBody, &c.LastScheduledDay)
+	e := q.QueryRow(ctx, `SELECT enabled,push_time_bj,topics,max_items,fetch_article_body,last_scheduled_day,mode FROM briefing_config WHERE singleton`).Scan(&c.Enabled, &c.PushTimeBJ, &c.Topics, &c.MaxItems, &c.FetchArticleBody, &c.LastScheduledDay, &c.Mode)
 	if c.Topics == nil {
 		c.Topics = []string{}
 	}
@@ -29,7 +29,8 @@ func saveBriefingConfig(ctx context.Context, tx pgx.Tx, c briefing.Config) error
 		c.Topics = []string{}
 	}
 	topics, _ := json.Marshal(c.Topics)
-	_, e := tx.Exec(ctx, `UPDATE briefing_config SET enabled=$1,push_time_bj=$2,topics=$3,max_items=$4,fetch_article_body=$5,updated_at=now() WHERE singleton`, c.Enabled, c.PushTimeBJ, topics, c.MaxItems, c.FetchArticleBody)
+	mode := c.EffectiveMode()
+	_, e := tx.Exec(ctx, `UPDATE briefing_config SET enabled=$1,push_time_bj=$2,topics=$3,max_items=$4,fetch_article_body=$5,mode=$6,updated_at=now() WHERE singleton`, mode != "off", c.PushTimeBJ, topics, c.MaxItems, c.FetchArticleBody, mode)
 	return e
 }
 func briefingAudit(ctx context.Context, tx pgx.Tx, actor, kind, key string) error {
@@ -132,5 +133,5 @@ func (s *QQStore) DeleteBriefing(ctx context.Context, kind string, id int64, act
 	return tx.Commit(ctx)
 }
 func (s *QQStore) BriefingRuns(ctx context.Context) ([]map[string]any, error) {
-	return consoleRows(ctx, s.Pool, `SELECT id,trigger_kind,state,item_count,summary_json,delivery_report,error,created_at,finished_at FROM briefing_runs WHERE source_id=$1 ORDER BY id DESC LIMIT 30`, s.SourceID)
+	return consoleRows(ctx, s.Pool, `SELECT id,trigger_kind,origin,state,item_count,summary_json,delivery_report,error,created_at,finished_at FROM briefing_runs WHERE source_id=$1 ORDER BY id DESC LIMIT 30`, s.SourceID)
 }

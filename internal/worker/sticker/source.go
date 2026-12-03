@@ -60,9 +60,9 @@ func Reference(in qq.Segment) (key string, ref qq.Segment) {
 	}
 	if in.Type == "image" {
 		data := map[string]string{}
-		file := d["file_id"]
+		file := d["file"]
 		if !imageFile.MatchString(file) {
-			file = d["file"]
+			file = d["file_id"]
 		}
 		id := ""
 		if imageFile.MatchString(file) {

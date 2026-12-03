@@ -13,6 +13,7 @@ import (
 )
 
 type Config struct {
+	Mode             string   `json:"mode"`
 	Enabled          bool     `json:"enabled"`
 	PushTimeBJ       string   `json:"push_time_bj"`
 	Topics           []string `json:"topics"`
@@ -22,6 +23,9 @@ type Config struct {
 }
 
 func (c Config) Validate() error {
+	if c.Mode != "" && c.Mode != "off" && c.Mode != "cloud_only" && c.Mode != "cloud_fallback" {
+		return errors.New("简报模式无效")
+	}
 	t, err := time.Parse("15:04", c.PushTimeBJ)
 	if err != nil || t.Format("15:04") != c.PushTimeBJ {
 		return errors.New("推送时间须为 HH:MM")
@@ -38,6 +42,21 @@ func (c Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+func (c Config) EffectiveMode() string {
+	if c.Mode != "" {
+		return c.Mode
+	}
+	if c.Enabled {
+		return "cloud_fallback"
+	}
+	return "off"
+}
+
+func (c Config) CloudDue(now time.Time) bool {
+	bj := now.In(time.FixedZone("Asia/Shanghai", 8*3600))
+	return c.EffectiveMode() != "off" && c.LastScheduledDay < bj.Format("2006-01-02") && bj.Format("15:04") >= c.PushTimeBJ
 }
 
 type SourceConfig struct {

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 type ForwardNode struct {
@@ -15,10 +16,11 @@ type ForwardNode struct {
 	Images []string `json:"images,omitempty"`
 }
 type ForwardRequest struct {
-	Kind         string        `json:"kind"`
-	TargetID     string        `json:"target_id"`
-	Nodes        []ForwardNode `json:"nodes,omitempty"`
-	FallbackText string        `json:"fallback_text,omitempty"`
+	IdempotencyKey string        `json:"idempotency_key,omitempty"`
+	Kind           string        `json:"kind"`
+	TargetID       string        `json:"target_id"`
+	Nodes          []ForwardNode `json:"nodes,omitempty"`
+	FallbackText   string        `json:"fallback_text,omitempty"`
 }
 type ForwardResult struct {
 	State        string `json:"state"`
@@ -28,6 +30,9 @@ type ForwardResult struct {
 }
 
 func (r ForwardRequest) Validate() error {
+	if len(r.IdempotencyKey) > 128 || strings.ContainsFunc(r.IdempotencyKey, unicode.IsControl) {
+		return errors.New("幂等键最多 128 字节且不能含控制字符")
+	}
 	id, err := strconv.ParseInt(r.TargetID, 10, 64)
 	if (r.Kind != "dm" && r.Kind != "group") || err != nil || id <= 0 || strconv.FormatInt(id, 10) != r.TargetID {
 		return errors.New("目标须为 dm/group 和有效 QQ/群号")

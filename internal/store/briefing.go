@@ -37,7 +37,7 @@ func (s *QQStore) ClaimBriefing(ctx context.Context, now time.Time, manual bool)
 	}
 	bj := now.In(time.FixedZone("Asia/Shanghai", 8*3600))
 	day := bj.Format("2006-01-02")
-	if !manual && (!c.Enabled || c.LastScheduledDay >= day || bj.Format("15:04") < c.PushTimeBJ) {
+	if !manual && !c.CloudDue(now) {
 		return 0, c, tx.Commit(ctx)
 	}
 	// A process can die between collection and publication; report the expired
@@ -79,7 +79,7 @@ func (s *QQStore) expireBriefingDeliveries(ctx context.Context, tx pgx.Tx) error
 	if err != nil || len(ids) == 0 {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE briefing_deliveries SET state='not_sent',code='delivery_expired',lease_until=NULL WHERE run_id=ANY($1::bigint[]) AND state IN ('queued','sending')`, ids); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE briefing_deliveries SET state='not_sent',code='delivery_expired',lease_until=NULL,payload=`+briefingWithoutInlineImages+` WHERE run_id=ANY($1::bigint[]) AND state IN ('queued','sending')`, ids); err != nil {
 		return err
 	}
 	_, err = tx.Exec(ctx, `UPDATE briefing_runs r SET delivery_report=(SELECT coalesce(jsonb_agg(jsonb_build_object('kind',kind,'target_id',target_id,'state',state,'code',code,'receipt',receipt,'fallback_used',fallback_used) ORDER BY id),'[]') FROM briefing_deliveries WHERE run_id=r.id),
@@ -264,15 +264,19 @@ func (s *QQStore) FinishBriefingDelivery(ctx context.Context, d *BriefingDeliver
 		return e
 	}
 	defer tx.Rollback(ctx)
-	// Lock only this run, serializing its final target reports and dedup writes.
+	// Match the scheduled claimant's lock order before advancing its watermark.
+	if _, e = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,633))`, s.SourceID); e != nil {
+		return e
+	}
 	var edition briefing.Edition
-	if e = tx.QueryRow(ctx, `SELECT summary_json FROM briefing_runs WHERE id=$1 AND source_id=$2 FOR UPDATE`, d.RunID, s.SourceID).Scan(&edition); e != nil {
+	var origin, trigger string
+	if e = tx.QueryRow(ctx, `SELECT summary_json,origin,trigger_kind FROM briefing_runs WHERE id=$1 AND source_id=$2 FOR UPDATE`, d.RunID, s.SourceID).Scan(&edition, &origin, &trigger); e != nil {
 		return e
 	}
 	if (state == "unknown" || code == "not_submitted") && d.Attempts < 2 {
 		state = "queued"
 	}
-	tag, e := tx.Exec(ctx, `UPDATE briefing_deliveries SET state=$3,code=$4,receipt=$5,lease_until=NULL WHERE id=$1 AND attempts=$2 AND state='sending'`, d.ID, d.Attempts, state, code, receipt)
+	tag, e := tx.Exec(ctx, `UPDATE briefing_deliveries SET state=$3,code=$4,receipt=$5,lease_until=NULL,payload=CASE WHEN $3 IN ('queued','sending') THEN payload ELSE `+briefingWithoutInlineImages+` END WHERE id=$1 AND attempts=$2 AND state='sending'`, d.ID, d.Attempts, state, code, receipt)
 	if e != nil {
 		return e
 	}
@@ -280,6 +284,11 @@ func (s *QQStore) FinishBriefingDelivery(ctx context.Context, d *BriefingDeliver
 		return tx.Commit(ctx)
 	}
 	if state == "confirmed" {
+		if origin == "local" && trigger == "scheduled" {
+			if _, e = tx.Exec(ctx, `UPDATE briefing_config SET last_scheduled_day=greatest(last_scheduled_day,to_char(now() AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD')) WHERE singleton AND NOT EXISTS(SELECT FROM briefing_deliveries WHERE run_id=$1 AND id<>$2 AND state='confirmed')`, d.RunID, d.ID); e != nil {
+				return e
+			}
+		}
 		for _, item := range edition.SeenItems {
 			if _, e = tx.Exec(ctx, `INSERT INTO briefing_seen_items(source_id,dedup_hash,canonical_url,title) VALUES($1,$2,$3,$4) ON CONFLICT(source_id,dedup_hash) DO UPDATE SET seen_at=now(),canonical_url=excluded.canonical_url,title=excluded.title`, s.SourceID, item.Hash, item.CanonicalURL, item.Title); e != nil {
 				return e

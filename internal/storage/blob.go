@@ -69,6 +69,21 @@ type SeaweedFSBlobStore struct {
 	Client                       *http.Client
 }
 
+// Briefing images have their own namespace and never enter the sticker pool.
+func BriefingStore(blobs BlobStore) BlobStore {
+	switch value := blobs.(type) {
+	case SeaweedFSBlobStore:
+		value.Prefix = "/buckets/lunarvow/briefing"
+		return value
+	case *SeaweedFSBlobStore:
+		copy := *value
+		copy.Prefix = "/buckets/lunarvow/briefing"
+		return copy
+	default:
+		return blobs
+	}
+}
+
 func (s SeaweedFSBlobStore) Backend() string { return "seaweedfs" }
 func blobURL(base, key string) string {
 	u, err := url.Parse(base)

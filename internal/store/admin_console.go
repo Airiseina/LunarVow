@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"lunarvow/internal/memory"
+	"lunarvow/internal/storage"
 	"lunarvow/internal/trace"
 )
 
@@ -17,13 +18,14 @@ type Console struct {
 	AdminID string
 	Memory  MemoryServices
 	RSI     *RSI
+	Blobs   storage.BlobStore
 }
 type InputError string
 
 func (e InputError) Error() string { return string(e) }
 
 func (c Console) Ledger(ctx context.Context) (*QQStore, error) {
-	s := &QQStore{Pool: c.Pool, Account: c.Account, AdminID: c.AdminID, Memory: c.Memory, RSI: c.RSI}
+	s := &QQStore{Pool: c.Pool, Account: c.Account, AdminID: c.AdminID, Memory: c.Memory, RSI: c.RSI, Blobs: c.Blobs}
 	err := c.Pool.QueryRow(ctx, `SELECT id::text FROM sources WHERE kind='qq_onebot11' AND account_id=$1 AND enabled`, c.Account).Scan(&s.SourceID)
 	return s, err
 }

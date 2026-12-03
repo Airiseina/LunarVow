@@ -148,6 +148,8 @@ func (l Library) cleanupStickerBlobWithContext(ctx context.Context, backend, key
 }
 
 type StickerConfig struct {
+	DailyAutoLimit     int        `json:"daily_auto_limit"`
+	MaxPerMessage      int        `json:"max_per_message"`
 	AutoCollect        bool       `json:"auto_collect"`
 	AutoSend           bool       `json:"auto_send"`
 	MinTasteScore      int        `json:"min_taste_score"`
@@ -160,10 +162,13 @@ type StickerConfig struct {
 
 func (l Library) StickerConfig(ctx context.Context) (StickerConfig, error) {
 	var c StickerConfig
-	err := l.Pool.QueryRow(ctx, `SELECT auto_collect,auto_send,min_taste_score,max_items,patrol_enabled,patrol_interval_days,patrol_batch_size,last_patrol_at FROM sticker_global_config`).Scan(&c.AutoCollect, &c.AutoSend, &c.MinTasteScore, &c.MaxItems, &c.PatrolEnabled, &c.PatrolIntervalDays, &c.PatrolBatchSize, &c.LastPatrolAt)
+	err := l.Pool.QueryRow(ctx, `SELECT auto_collect,auto_send,min_taste_score,max_items,patrol_enabled,patrol_interval_days,patrol_batch_size,last_patrol_at,daily_auto_limit,max_per_message FROM sticker_global_config`).Scan(&c.AutoCollect, &c.AutoSend, &c.MinTasteScore, &c.MaxItems, &c.PatrolEnabled, &c.PatrolIntervalDays, &c.PatrolBatchSize, &c.LastPatrolAt, &c.DailyAutoLimit, &c.MaxPerMessage)
 	return c, err
 }
 func (l Library) SetStickerConfig(ctx context.Context, c StickerConfig) error {
+	if c.DailyAutoLimit < 1 || c.DailyAutoLimit > 200 || c.MaxPerMessage < 1 || c.MaxPerMessage > 10 {
+		return InputError("每日自动收录应为1～200张，每条消息应为1～10张")
+	}
 	if c.MinTasteScore < 1 || c.MinTasteScore > 10 || c.MaxItems < 20 || c.MaxItems > 5000 {
 		return InputError("品味门槛应为1～10分，容量应为20～5000张")
 	}
@@ -175,7 +180,7 @@ func (l Library) SetStickerConfig(ctx context.Context, c StickerConfig) error {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	_, err = tx.Exec(ctx, `UPDATE sticker_global_config SET auto_collect=$1,auto_send=$2,min_taste_score=$3,max_items=$4,patrol_enabled=$5,patrol_interval_days=$6,patrol_batch_size=$7,updated_at=now()`, c.AutoCollect, c.AutoSend, c.MinTasteScore, c.MaxItems, c.PatrolEnabled, c.PatrolIntervalDays, c.PatrolBatchSize)
+	_, err = tx.Exec(ctx, `UPDATE sticker_global_config SET auto_collect=$1,auto_send=$2,min_taste_score=$3,max_items=$4,patrol_enabled=$5,patrol_interval_days=$6,patrol_batch_size=$7,daily_auto_limit=$8,max_per_message=$9,updated_at=now()`, c.AutoCollect, c.AutoSend, c.MinTasteScore, c.MaxItems, c.PatrolEnabled, c.PatrolIntervalDays, c.PatrolBatchSize, c.DailyAutoLimit, c.MaxPerMessage)
 	if err != nil {
 		return err
 	}

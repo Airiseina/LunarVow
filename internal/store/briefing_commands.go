@@ -66,6 +66,11 @@ func (s *QQStore) adminBriefing(ctx context.Context, tx pgx.Tx, m qq.Message, ev
 	switch {
 	case len(args) == 1 && (args[0] == "on" || args[0] == "off"):
 		c.Enabled = args[0] == "on"
+		if !c.Enabled {
+			c.Mode = "off"
+		} else if c.Mode == "off" {
+			c.Mode = "cloud_fallback"
+		}
 	case len(args) == 2 && args[0] == "time":
 		c.PushTimeBJ = args[1]
 	case len(args) == 2 && args[0] == "limit":

@@ -31,6 +31,7 @@ import (
 	"lunarvow/internal/task"
 	"lunarvow/internal/trace"
 	"lunarvow/internal/transport"
+	"lunarvow/internal/worker/briefing"
 	"lunarvow/internal/worker/search"
 )
 
@@ -232,7 +233,14 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		RSI:       rsiService,
 		Personas:  personaStore,
 		Trace:     ring,
-		Console:   &store.Console{Pool: pool, Account: cfg.QQ.AccountID, AdminID: cfg.QQ.AdminID, RSI: rsiService, Memory: mem},
+		Console:   &store.Console{Pool: pool, Account: cfg.QQ.AccountID, AdminID: cfg.QQ.AdminID, RSI: rsiService, Memory: mem, Blobs: blobs},
+	}
+	options.BriefingIngest = func(c context.Context, input briefing.LocalEdition) (briefing.IngestResult, error) {
+		ledger, err := options.Console.Ledger(c)
+		if err != nil {
+			return briefing.IngestResult{}, err
+		}
+		return ledger.IngestBriefing(c, input)
 	}
 	srv := &http.Server{
 		ReadHeaderTimeout: 3 * time.Second,

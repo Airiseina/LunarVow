@@ -42,6 +42,7 @@ func TestForwardNodesPreserveTextAndImages(t *testing.T) {
 func TestForwardValidationAndTextOnly(t *testing.T) {
 	base := ForwardRequest{Kind: "dm", TargetID: "20001", Nodes: []ForwardNode{{Text: "正常内容"}}}
 	for _, edit := range []func(*ForwardRequest){
+		func(r *ForwardRequest) { r.IdempotencyKey = strings.Repeat("x", 129) }, func(r *ForwardRequest) { r.IdempotencyKey = "key\n" }, func(r *ForwardRequest) { r.IdempotencyKey = strings.Repeat("中", 43) },
 		func(r *ForwardRequest) { r.Kind = "other" }, func(r *ForwardRequest) { r.TargetID = "0" }, func(r *ForwardRequest) { r.TargetID = "+20001" }, func(r *ForwardRequest) { r.TargetID = "020001" }, func(r *ForwardRequest) { r.Nodes = nil }, func(r *ForwardRequest) { r.Nodes = []ForwardNode{{Name: "空"}} },
 		func(r *ForwardRequest) { r.Nodes = []ForwardNode{{Images: []string{"file:///private"}}} }, func(r *ForwardRequest) { r.Nodes = []ForwardNode{{Images: []string{"base64://??"}}} }, func(r *ForwardRequest) {
 			r.Nodes = []ForwardNode{{Images: []string{"https://key:secret@example.com/a"}}}

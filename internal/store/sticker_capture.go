@@ -32,7 +32,7 @@ func (s *QQStore) EvaluateAndCaptureSticker(ctx context.Context, download func(c
 	var data []byte
 	err := s.Pool.QueryRow(ctx, `WITH next AS (
  SELECT m.id FROM qq_media_items m WHERE m.source_id=$1 AND m.capture_after<=now() AND m.capture_attempts<3 AND `+captureAllowed+`
- AND (m.is_manual OR $2) ORDER BY m.capture_after,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED)
+ AND (m.is_manual OR ($2 AND `+dailyAutoStickerCount+`<(SELECT daily_auto_limit FROM sticker_global_config))) ORDER BY m.capture_after,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED)
  UPDATE qq_media_items m SET capture_attempts=m.capture_attempts+1,capture_after=now()+interval '1 minute' FROM next WHERE next.id=m.id
  RETURNING m.id,m.revision,m.capture_attempts,m.platform_ref,m.is_manual`, s.SourceID, tagger != nil).Scan(&id, &revision, &attempt, &data, &manual)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -52,6 +52,16 @@ func (s *QQStore) EvaluateAndCaptureSticker(ctx context.Context, download func(c
 	clean, err := stickerPixels(raw)
 	if err != nil {
 		return false, err
+	}
+	sha := stickerSHA(clean)
+	duplicate, err := stickerContentExists(ctx, s.Pool, s.SourceID, sha)
+	if err != nil {
+		return false, err
+	}
+	if !manual && duplicate {
+		_, err = s.Pool.Exec(ctx, `DELETE FROM qq_media_items WHERE id=$1 AND revision=$2 AND capture_attempts=$3`, id, revision, attempt)
+		slog.InfoContext(ctx, "表情内容已在公共池，跳过鉴图与存储", "id", id, "content_sha", sha)
+		return err == nil, err
 	}
 	var vision sticker.Vision
 	if !manual {
@@ -91,9 +101,9 @@ func (s *QQStore) EvaluateAndCaptureSticker(ctx context.Context, download func(c
 		return false, err
 	}
 	defer tx.Rollback(ctx)
-	var minimum, capacity int
+	var minimum, capacity, dailyLimit int
 	var collect bool
-	if err = tx.QueryRow(ctx, `SELECT min_taste_score,max_items,auto_collect FROM sticker_global_config FOR UPDATE`).Scan(&minimum, &capacity, &collect); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT min_taste_score,max_items,auto_collect,daily_auto_limit FROM sticker_global_config FOR UPDATE`).Scan(&minimum, &capacity, &collect, &dailyLimit); err != nil {
 		return false, err
 	}
 	var tags []string
@@ -104,6 +114,36 @@ func (s *QQStore) EvaluateAndCaptureSticker(ctx context.Context, download func(c
 	}
 	if err != nil {
 		return false, err
+	}
+	duplicate, err = stickerContentExists(ctx, tx, s.SourceID, blob.sha)
+	if err != nil {
+		return false, err
+	}
+	var dailyCount int
+	if !manual {
+		if err = tx.QueryRow(ctx, `SELECT `+dailyAutoStickerCount, s.SourceID).Scan(&dailyCount); err != nil {
+			return false, err
+		}
+	}
+	if !stickerAdmissionAllowed(manual, duplicate, dailyCount, dailyLimit) {
+		if manual && duplicate {
+			tags = sticker.ParseTags(strings.Join(append(tags, vision.Tags...), " "))
+			tag := ""
+			if len(tags) > 0 {
+				tag = tags[0]
+			}
+			if _, err = tx.Exec(ctx, `UPDATE qq_media_items SET is_manual=true,tag=CASE WHEN $3='' THEN tag ELSE $3 END,tags=CASE WHEN cardinality($4::text[])=0 THEN tags ELSE $4 END,description=CASE WHEN $5='' THEN description ELSE $5 END,taste_score=10,revision=revision+1 WHERE id=(SELECT id FROM qq_media_items WHERE source_id=$1 AND thread_id IS NULL AND state='ready' AND content_sha=$2 ORDER BY id LIMIT 1)`, s.SourceID, blob.sha, tag, tags, description); err != nil {
+				return false, err
+			}
+		}
+		if _, err = tx.Exec(ctx, `DELETE FROM qq_media_items WHERE id=$1`, id); err != nil {
+			return false, err
+		}
+		if err = tx.Commit(ctx); err != nil {
+			return false, err
+		}
+		slog.InfoContext(ctx, "表情候选跳过入池", "id", id, "manual", manual, "duplicate", duplicate, "daily_count", dailyCount, "daily_auto_limit", dailyLimit)
+		return true, nil
 	}
 	// A concurrent configuration edit may have raised the threshold during the PUT.
 	if !manual && (!collect || !vision.IsMeme || vision.TasteScore < minimum) {
@@ -130,9 +170,10 @@ func (s *QQStore) EvaluateAndCaptureSticker(ctx context.Context, download func(c
 		score = 10
 	}
 	_, err = tx.Exec(ctx, `UPDATE qq_media_items SET blob_sha=NULLIF($2,''),storage_backend=$3,storage_key=$4,platform_ref=NULL,
+	 origin_asset_key=CASE WHEN origin_asset_key='' THEN asset_key ELSE origin_asset_key END,content_sha=$11,
  asset_key=CASE WHEN thread_id IS NOT NULL THEN asset_key||':pool:'||id::text ELSE asset_key END,thread_id=NULL,
  state='ready',vision_state=$5,vision_until=NULL,tag=$6,tags=$7,description=$8,taste_score=$9,taste_reason=$10,
- revision=revision+1,last_reviewed_at=now() WHERE id=$1`, id, blob.pgSHA, blob.backend, blob.key, state, tag, tags, description, score, vision.TasteReason)
+ revision=revision+1,last_reviewed_at=now() WHERE id=$1`, id, blob.pgSHA, blob.backend, blob.key, state, tag, tags, description, score, vision.TasteReason, blob.sha)
 	if err != nil {
 		return false, err
 	}

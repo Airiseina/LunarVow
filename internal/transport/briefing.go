@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"net/http"
 	"strconv"
 	"time"
 
@@ -9,6 +10,38 @@ import (
 	"lunarvow/internal/store"
 	"lunarvow/internal/worker/briefing"
 )
+
+func registerBriefingIngest(admin *gin.RouterGroup, ingest func(context.Context, briefing.LocalEdition) (briefing.IngestResult, error)) {
+	admin.POST("/briefing/ingest", func(c *gin.Context) {
+		rc := http.NewResponseController(c.Writer)
+		_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
+		_ = rc.SetWriteDeadline(time.Now().Add(47 * time.Second))
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<20)
+		var input briefing.LocalEdition
+		if c.ShouldBindJSON(&input) != nil {
+			c.JSON(400, gin.H{"error": "简报格式无效或超过16 MiB"})
+			return
+		}
+		if err := input.Validate(); err != nil {
+			c.JSON(400, gin.H{"error": err.Error()})
+			return
+		}
+		if ingest == nil {
+			c.JSON(503, gin.H{"error": "简报摄入服务未就绪"})
+			return
+		}
+		result, err := ingest(c.Request.Context(), input)
+		if err != nil {
+			apiResult(c, nil, err)
+			return
+		}
+		status := 202
+		if result.Duplicate {
+			status = 200
+		}
+		c.JSON(status, result)
+	})
+}
 
 func registerBriefing(admin *gin.RouterGroup, a *store.Console, actor string) {
 	with := func(c *gin.Context, fn func(*store.QQStore)) {

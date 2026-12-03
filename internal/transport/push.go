@@ -15,10 +15,13 @@ type ForwardAdmin struct {
 }
 
 func registerForwardPush(admin *gin.RouterGroup, a *ForwardAdmin) {
+	cache := &forwardCache{}
 	admin.POST("/push/forward", func(c *gin.Context) {
 		// A forward may take 30 s plus a bounded text fallback. Extend only this
-		// route's HTTP write deadline, keeping the rest of the panel unchanged.
-		_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(47 * time.Second))
+		// route's HTTP deadlines, keeping the rest of the panel unchanged.
+		rc := http.NewResponseController(c.Writer)
+		_ = rc.SetReadDeadline(time.Now().Add(20 * time.Second))
+		_ = rc.SetWriteDeadline(time.Now().Add(47 * time.Second))
 		var request qq.ForwardRequest
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8<<20)
 		if c.ShouldBindJSON(&request) != nil {
@@ -39,6 +42,6 @@ func registerForwardPush(admin *gin.RouterGroup, a *ForwardAdmin) {
 			c.JSON(503, qq.ForwardResult{State: "not_sent", Code: "qq_unavailable"})
 			return
 		}
-		c.JSON(200, a.Send(c.Request.Context(), request))
+		c.JSON(200, cache.send(c.Request.Context(), request, a.Send))
 	})
 }

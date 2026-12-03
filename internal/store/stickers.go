@@ -111,8 +111,24 @@ func (l Library) ImportSticker(ctx context.Context, kind, target, tag string, ra
 	if len(description) > 0 {
 		desc = sticker.Bound(description[0], 500)
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO qq_media_items(source_id,thread_id,asset_key,blob_sha,tag,tags,description,state,vision_state,storage_backend,storage_key,is_manual,taste_score)
- VALUES($1,NULLIF($2,'')::uuid,'sha:'||$3,NULLIF($4,''),$5,$6,$7,'ready',CASE WHEN $8 THEN 'queued' ELSE '' END,$9,$10,true,10)
+	if _, err = tx.Exec(ctx, `SELECT singleton FROM sticker_global_config FOR UPDATE`); err != nil {
+		return err
+	}
+	var existing int64
+	err = tx.QueryRow(ctx, `SELECT id FROM qq_media_items WHERE source_id=$1 AND thread_id IS NOT DISTINCT FROM NULLIF($2,'')::uuid AND state='ready' AND content_sha=$3 ORDER BY id LIMIT 1`, source, thread, blob.sha).Scan(&existing)
+	if err == nil {
+		_, err = tx.Exec(ctx, `UPDATE qq_media_items SET is_manual=true,tag=$2,tags=$3,description=$4,revision=revision+1,
+ vision_state=CASE WHEN vision_state='running' THEN 'queued' ELSE vision_state END,vision_until=NULL WHERE id=$1`, existing, tags[0], tags, desc)
+		if err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO qq_media_items(source_id,thread_id,asset_key,blob_sha,tag,tags,description,state,vision_state,storage_backend,storage_key,is_manual,taste_score,origin_asset_key,content_sha)
+ VALUES($1,NULLIF($2,'')::uuid,'sha:'||$3,NULLIF($4,''),$5,$6,$7,'ready',CASE WHEN $8 THEN 'queued' ELSE '' END,$9,$10,true,10,'sha:'||$3,$3)
  ON CONFLICT(source_id,thread_id,asset_key) DO UPDATE SET is_manual=true`, source, thread, blob.sha, blob.pgSHA, tags[0], tags, desc, vision, blob.backend, blob.key)
 	if err != nil {
 		return err
@@ -273,20 +289,18 @@ func (s *QQStore) collectStickers(ctx context.Context, tx pgx.Tx, m qq.Message, 
 	if m.Anonymous || (m.Kind != "dm" && m.Kind != "group") {
 		return nil
 	}
+	if len(stickerCandidates(m.Segments, 1)) == 0 {
+		return nil
+	}
 	var collect bool
-	for _, seg := range m.Segments {
-		key, ref := sticker.Reference(seg)
-		if key == "" {
-			continue
-		}
-		if !collect {
-			if err := tx.QueryRow(ctx, `SELECT auto_collect AND (CASE WHEN $2='dm' THEN true ELSE EXISTS(SELECT FROM qq_group_activity WHERE thread_id=$1 AND score>=60 AND (muted_until IS NULL OR muted_until<=now())) END)
- FROM sticker_global_config`, thread, m.Kind).Scan(&collect); err != nil || !collect {
-				return err
-			}
-		}
-		var rejected bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM qq_media_rejected WHERE source_id=$1 AND asset_key=$2 AND rejected_at>now()-interval '30 days')`, s.SourceID, key).Scan(&rejected); err != nil {
+	var maxPerMessage int
+	if err := tx.QueryRow(ctx, `SELECT auto_collect AND `+dailyAutoStickerCount+`<daily_auto_limit AND (CASE WHEN $3='dm' THEN true ELSE EXISTS(SELECT FROM qq_group_activity WHERE thread_id=$2 AND score>=60 AND (muted_until IS NULL OR muted_until<=now())) END),max_per_message FROM sticker_global_config`, s.SourceID, thread, m.Kind).Scan(&collect, &maxPerMessage); err != nil || !collect {
+		return err
+	}
+	for _, candidate := range stickerCandidates(m.Segments, maxPerMessage) {
+		key, ref := candidate.key, candidate.ref
+		rejected, err := stickerOriginKnown(ctx, tx, s.SourceID, key)
+		if err != nil {
 			return err
 		}
 		if rejected {
@@ -318,8 +332,8 @@ func (s *QQStore) saveStickerReference(ctx context.Context, tx pgx.Tx, event, th
 	}
 	var saved bool
 	err := tx.QueryRow(ctx, `WITH item AS (
-		INSERT INTO qq_media_items(source_id,thread_id,asset_key,face_id,platform_ref,tag,tags,description,state,is_manual,taste_score)
-		SELECT $1,$2,$3,nullif($4,''),$5::jsonb,$6,$8,coalesce($9,''),CASE WHEN $6='' OR $5::jsonb->>'type'='image' THEN 'pending' ELSE 'ready' END,$6<>'',CASE WHEN $6<>'' THEN 10 ELSE 0 END
+		INSERT INTO qq_media_items(source_id,thread_id,asset_key,face_id,platform_ref,tag,tags,description,state,is_manual,taste_score,origin_asset_key)
+		SELECT $1,$2,$3,nullif($4,''),$5::jsonb,$6,$8,coalesce($9,''),CASE WHEN $6='' OR $5::jsonb->>'type'='image' THEN 'pending' ELSE 'ready' END,$6<>'',CASE WHEN $6<>'' THEN 10 ELSE 0 END,$3
 		WHERE ($6<>'' OR NOT EXISTS(SELECT FROM qq_media_rejected WHERE source_id=$1 AND asset_key=$3 AND rejected_at>now()-interval '30 days'))
 		 AND (EXISTS(SELECT FROM qq_media_items WHERE source_id=$1 AND thread_id=$2 AND asset_key=$3)
 		   OR (SELECT count(*) FROM qq_media_items WHERE thread_id=$2)<128)

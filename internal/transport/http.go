@@ -16,24 +16,26 @@ import (
 	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
 	"lunarvow/internal/trace"
+	"lunarvow/internal/worker/briefing"
 	"lunarvow/internal/worker/search"
 	"lunarvow/web"
 )
 
 type Options struct {
-	OneBot    http.Handler
-	QQSummary func(context.Context) (qq.Summary, error)
-	Models    *ModelAdmin
-	Tasks     *store.Tasks
-	Library   *store.Library
-	Relations *store.Relations
-	Plugins   *pluginhost.Service
-	RSI       *store.RSI
-	Personas  *store.Personas
-	Console   *store.Console
-	Trace     *trace.Ring
-	Search    *search.Fallback
-	Push      *ForwardAdmin
+	OneBot         http.Handler
+	QQSummary      func(context.Context) (qq.Summary, error)
+	Models         *ModelAdmin
+	Tasks          *store.Tasks
+	Library        *store.Library
+	Relations      *store.Relations
+	Plugins        *pluginhost.Service
+	RSI            *store.RSI
+	Personas       *store.Personas
+	Console        *store.Console
+	Trace          *trace.Ring
+	Search         *search.Fallback
+	Push           *ForwardAdmin
+	BriefingIngest func(context.Context, briefing.LocalEdition) (briefing.IngestResult, error)
 }
 
 func NewHTTP(status app.StatusService, username, password string, log *slog.Logger, options ...Options) http.Handler {
@@ -62,7 +64,7 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 			return
 		}
 		timeout := 20 * time.Second
-		if c.Request.URL.Path == "/api/admin/push/forward" {
+		if c.Request.URL.Path == "/api/admin/push/forward" || c.Request.URL.Path == "/api/admin/briefing/ingest" {
 			timeout = 45 * time.Second
 		}
 		if c.Request.URL.Path == "/api/admin/library/upload" {
@@ -77,6 +79,7 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 	if len(options) > 0 {
 		registerConsoleAPI(api, options[0], username)
 		registerForwardPush(api, options[0].Push)
+		registerBriefingIngest(api, options[0].BriefingIngest)
 	} else {
 		registerForwardPush(api, nil)
 	}
