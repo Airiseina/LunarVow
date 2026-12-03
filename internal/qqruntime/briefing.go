@@ -7,8 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"lunarvow/internal/napcat"
+	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
-	"lunarvow/internal/worker/briefing"
 )
 
 // This independent outbox is drained by sendLoop. It never calls chat Finish,
@@ -34,56 +35,48 @@ func (r Runtime) sendBriefing(ctx context.Context, s *store.QQStore) {
 	if d == nil {
 		return
 	}
-	state, code, receipt := "not_sent", "target_unavailable", ""
-	send, cancel := context.WithTimeout(ctx, 20*time.Second)
+	result := qq.ForwardResult{State: "not_sent", Code: "target_unavailable", FallbackUsed: d.FallbackUsed}
+	send, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	var friends []string
 	if d.Recipient.Kind == "dm" && d.Recipient.TargetID != s.AdminID {
-		friends, err = r.Client.FriendIDs(send)
+		check, stop := context.WithTimeout(send, 3*time.Second)
+		friends, err = r.Client.FriendIDs(check)
+		stop()
 	}
 	allowed := false
 	if err == nil {
-		allowed, err = s.BriefingTargetAllowed(send, d.Recipient, r.Policy, friends)
+		check, stop := context.WithTimeout(send, 2*time.Second)
+		allowed, err = s.BriefingTargetAllowed(check, d.Recipient, r.Policy, friends)
+		stop()
 	}
+	id := "briefing:" + strconv.FormatInt(d.ID, 10) + ":" + strconv.Itoa(d.Attempts)
+	sent := false
 	if err != nil {
-		code = "target_check_failed"
+		result.Code = "target_check_failed"
 	} else if allowed && d.Attempts <= 2 {
 		var params map[string]any
 		decoder := json.NewDecoder(strings.NewReader(string(d.Payload)))
 		decoder.UseNumber()
 		if decoder.Decode(&params) == nil {
-			response, attempted, e := r.Client.Send(send, d.Operation, params, "briefing:"+strconv.FormatInt(d.ID, 10)+":"+strconv.Itoa(d.Attempts))
-			// Only an explicit unsupported-action/parameter rejection falls back.
-			// Network failures never cause an immediate second text broadcast.
-			if e == nil && response.Retcode != nil && !response.OK() && briefing.ProtocolRejected(*response.Retcode) && !d.FallbackUsed {
-				db, done := context.WithTimeout(send, 2*time.Second)
-				saveErr := s.UseBriefingFallback(db, d)
-				done()
-				if saveErr == nil {
-					r.Log.Info("合并转发不受支持，简报降级为文本", "delivery", d.ID)
-					op, p := briefing.TextParams(d.Recipient, d.FallbackText)
-					response, attempted, e = r.Client.Send(send, op, p, "briefing-text:"+strconv.FormatInt(d.ID, 10))
-				} else {
-					e = saveErr
-					attempted = false
-				}
-			}
-			if e == nil {
-				state, code, receipt = response.Outcome()
-			} else if attempted {
-				state, code = "unknown", "receipt_not_observed"
-			} else {
-				code = "not_submitted"
-			}
+			sent = true
+			result = deliverForward(send, r.Client.Send, r.Log, id, d.Recipient, d.Operation, params, d.FallbackText, d.FallbackUsed, func(c context.Context) error {
+				db, done := context.WithTimeout(c, 2*time.Second)
+				defer done()
+				return s.UseBriefingFallback(db, d)
+			})
 		} else {
-			code = "invalid_payload"
+			result.Code = "invalid_payload"
 		}
 	} else if d.Attempts > 2 {
-		code = "retry_exhausted"
+		result.Code = "retry_exhausted"
+	}
+	if !sent {
+		logForward(ctx, r.Log, id, d.Recipient, d.Operation, napcat.Response{}, result)
 	}
 	db, stop = context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer stop()
-	if err = s.FinishBriefingDelivery(db, d, state, code, receipt); err != nil {
-		r.Log.Warn("简报投递回执保存失败", "delivery", d.ID)
+	if err = s.FinishBriefingDelivery(db, d, result.State, result.Code, result.Receipt); err != nil {
+		r.Log.WarnContext(ctx, "简报投递回执保存失败", "delivery", d.ID, "kind", d.Recipient.Kind, "target", d.Recipient.TargetID, "operation", d.Operation, "retcode", nil, "state", result.State, "code", result.Code, "fallback_used", result.FallbackUsed, "reason", "数据库回执未保存")
 	}
 }

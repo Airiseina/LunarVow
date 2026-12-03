@@ -296,7 +296,7 @@ func TestForwardNodeAndFallbackProtocol(t *testing.T) {
 			t.Fatal(fallback, p)
 		}
 	}
-	if !ProtocolRejected(1404) || ProtocolRejected(100) || ProtocolRejected(0) {
+	if !ProtocolRejected(1404) || !ProtocolRejected(100) || ProtocolRejected(0) {
 		t.Fatal("protocol classification")
 	}
 }

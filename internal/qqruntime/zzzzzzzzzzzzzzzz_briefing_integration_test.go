@@ -432,9 +432,12 @@ func TestBriefingPipelineForwardFallbackAndSideEffectIsolation(t *testing.T) {
 		return nil, io.ErrUnexpectedEOF
 	}}
 	result, e := f.s.RunBriefing(f.ctx, time.Now(), true)
-	if e != nil || !strings.Contains(result, "送达 2 个") {
+	if e != nil || !strings.Contains(result, "已进入独立投递队列") {
 		t.Fatal(result, e)
 	}
+	eventually(t, "briefing asynchronous delivery finished", func() bool {
+		return f.n(`SELECT count(*) FROM briefing_runs WHERE source_id=$1 AND state='sending'`, f.s.SourceID) == 0
+	})
 	mu.Lock()
 	requests := append([]request{}, sent...)
 	mu.Unlock()
@@ -458,7 +461,7 @@ func TestBriefingPipelineForwardFallbackAndSideEffectIsolation(t *testing.T) {
 	}
 	// A second manual run sees the 72-hour dedup ledger, producing an empty edition.
 	result, e = f.s.RunBriefing(f.ctx, time.Now(), true)
-	if e != nil || !strings.Contains(result, "精选 0 条") {
+	if e != nil || !strings.Contains(result, "empty") {
 		t.Fatal("72h dedup", result, e)
 	}
 	f.s.AdminID = ""

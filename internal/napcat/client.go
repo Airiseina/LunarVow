@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,11 +31,15 @@ func (r Response) OK() bool { return r.Status == "ok" && r.Retcode != nil && *r.
 // Outcome never contains the platform's error message or raw response.
 func (r Response) Outcome() (state, code, messageID string) {
 	if r.OK() {
-		var d struct {
-			ID qq.ID `json:"message_id"`
-		}
-		if json.Unmarshal(r.Data, &d) == nil && d.ID.ValidMessage() {
-			return "confirmed", "receipt", string(d.ID)
+		var object map[string]json.RawMessage
+		if json.Unmarshal(r.Data, &object) == nil && object != nil {
+			for _, key := range []string{"message_id", "res_id"} {
+				if id := responseReceipt(object[key]); id != "" {
+					return "confirmed", "receipt", id
+				}
+			}
+		} else if id := responseReceipt(r.Data); id != "" {
+			return "confirmed", "receipt", id
 		}
 	}
 	if r.Status == "failed" && r.Retcode != nil && *r.Retcode != 0 {
@@ -417,7 +422,7 @@ func (c *Client) Send(ctx context.Context, action string, params map[string]any,
 	return c.call(ctx, s, action, params, echo, true)
 }
 func (c *Client) call(ctx context.Context, s *session, action string, params map[string]any, echo string, requireReady bool) (Response, bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
+	ctx, cancel := context.WithTimeout(ctx, c.requestTimeout(action))
 	defer cancel()
 	if echo == "" {
 		echo = "probe:" + rand.Text()
@@ -454,4 +459,31 @@ func (c *Client) call(ctx context.Context, s *session, action string, params map
 	case <-s.ctx.Done():
 		return Response{}, true, fmt.Errorf("onebot disconnected")
 	}
+}
+
+func responseReceipt(raw json.RawMessage) string {
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		text = strings.TrimSpace(text)
+		if text == "" {
+			return ""
+		}
+		if n, err := strconv.ParseInt(text, 10, 64); err == nil && n == 0 {
+			return ""
+		}
+		return text
+	}
+	var number json.Number
+	if json.Unmarshal(raw, &number) == nil {
+		if value := number.String(); value != "" && value != "0" && value != "-0" && !strings.ContainsAny(value, ".eE") {
+			return value
+		}
+	}
+	return ""
+}
+func (c *Client) requestTimeout(action string) time.Duration {
+	if action == "send_private_forward_msg" || action == "send_group_forward_msg" {
+		return 30 * time.Second
+	}
+	return c.Timeout
 }

@@ -11,7 +11,7 @@ import (
 // OneBot: malformed/missing/unsupported API and NapCat parameter errors.
 // Permission, account risk-control and transport failures are not protocol errors.
 func ProtocolRejected(code int) bool {
-	return code == 1400 || code == 1404 || code == 1405 || code == 10002 || code == 10003
+	return code == 100 || code == 200 || code == 1200 || code == 1400 || code == 1404 || code == 1405 || code == 10002 || code == 10003
 }
 
 func Forward(account string, target Recipient, edition Edition, now time.Time) (string, map[string]any, string) {

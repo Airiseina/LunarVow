@@ -65,12 +65,16 @@ type AdminTrigger struct {
 	Kind, Event, Target string
 }
 
-func (s *QQStore) ClaimAdminTrigger(ctx context.Context) (*AdminTrigger, error) {
+func (s *QQStore) ClaimAdminTrigger(ctx context.Context, kinds ...string) (*AdminTrigger, error) {
+	kind := ""
+	if len(kinds) > 0 {
+		kind = kinds[0]
+	}
 	t := &AdminTrigger{}
 	err := s.Pool.QueryRow(ctx, `WITH pick AS (SELECT id FROM admin_triggers WHERE source_id=$1 AND
-		(state='queued' OR state='running' AND lease_until<now()) ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
+		(state='queued' OR state='running' AND lease_until<now()) AND ($2='' OR kind=$2) ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
 		UPDATE admin_triggers t SET state='running',lease_until=now()+interval '5 minutes',fence=fence+1 FROM pick p
-		WHERE t.id=p.id RETURNING t.id,t.fence,t.kind,coalesce(t.event_id::text,''),t.target_actor`, s.SourceID).Scan(&t.ID, &t.Fence, &t.Kind, &t.Event, &t.Target)
+		WHERE t.id=p.id RETURNING t.id,t.fence,t.kind,coalesce(t.event_id::text,''),t.target_actor`, s.SourceID, kind).Scan(&t.ID, &t.Fence, &t.Kind, &t.Event, &t.Target)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

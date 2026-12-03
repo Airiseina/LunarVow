@@ -1,0 +1,44 @@
+package transport
+
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"lunarvow/internal/qq"
+)
+
+type ForwardAdmin struct {
+	AdminID string
+	Send    func(context.Context, qq.ForwardRequest) qq.ForwardResult
+}
+
+func registerForwardPush(admin *gin.RouterGroup, a *ForwardAdmin) {
+	admin.POST("/push/forward", func(c *gin.Context) {
+		// A forward may take 30 s plus a bounded text fallback. Extend only this
+		// route's HTTP write deadline, keeping the rest of the panel unchanged.
+		_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(47 * time.Second))
+		var request qq.ForwardRequest
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8<<20)
+		if c.ShouldBindJSON(&request) != nil {
+			c.JSON(400, gin.H{"error": "推送内容无效或超过 8 MiB"})
+			return
+		}
+		if request.Kind == "" {
+			request.Kind = "dm"
+		}
+		if request.Kind == "dm" && request.TargetID == "" && a != nil {
+			request.TargetID = a.AdminID
+		}
+		if err := request.Validate(); err != nil {
+			c.JSON(400, gin.H{"error": err.Error()})
+			return
+		}
+		if a == nil || a.Send == nil {
+			c.JSON(503, qq.ForwardResult{State: "not_sent", Code: "qq_unavailable"})
+			return
+		}
+		c.JSON(200, a.Send(c.Request.Context(), request))
+	})
+}

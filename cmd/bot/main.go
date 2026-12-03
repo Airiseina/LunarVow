@@ -255,6 +255,16 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 			qqClient = napcat.NewReverse(secrets.QQToken, cfg.QQ.AccountID, time.Duration(cfg.QQ.RequestTimeoutSeconds)*time.Second)
 			options.OneBot = qqClient
 		}
+		pusher := qqruntime.ForwardPush{Client: qqClient, Account: cfg.QQ.AccountID, AdminID: cfg.QQ.AdminID, Log: log,
+			CheckTarget: func(c context.Context, kind, target string, friends []string) (bool, error) {
+				ledger, err := options.Console.Ledger(c)
+				if err != nil {
+					return false, err
+				}
+				return ledger.PushTargetAllowed(c, kind, target, policy, friends)
+			},
+		}
+		options.Push = &transport.ForwardAdmin{AdminID: cfg.QQ.AdminID, Send: pusher.Forward}
 		status.QQ = qqClient.Probe
 		options.QQSummary = func(ctx context.Context) (qq.Summary, error) { return store.QQSummary(ctx, pool, cfg.QQ.AccountID) }
 		qqCtx, stopQQ := context.WithCancel(ctx)

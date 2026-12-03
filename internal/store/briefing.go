@@ -143,30 +143,10 @@ func (s *QQStore) RunBriefing(ctx context.Context, now time.Time, manual bool) (
 	if e = s.PublishBriefing(ctx, id, edition, targets, now); e != nil {
 		return fail(e)
 	}
-	// Manual commands report actual delivery results. Sending continues from the
-	// durable independent outbox even if this wait is interrupted by shutdown.
-	tick := time.NewTicker(250 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		var state string
-		var count int
-		e = s.Pool.QueryRow(ctx, `SELECT state,(SELECT count(*) FROM briefing_deliveries WHERE run_id=$1 AND state='confirmed') FROM briefing_runs WHERE id=$1 AND source_id=$2`, id, s.SourceID).Scan(&state, &count)
-		if e != nil {
-			return "", e
-		}
-		if state != "sending" {
-			result := fmt.Sprintf("精选 %d 条，送达 %d 个目标，状态 %s（简报 #%d）。", len(edition.Items), count, state, id)
-			if state == "failed" {
-				return result, errors.New(result)
-			}
-			return result, nil
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Sprintf("简报 #%d 已归档，投递结果请查看面板。", id), ctx.Err()
-		case <-tick.C:
-		}
+	if len(edition.Items) == 0 {
+		return fmt.Sprintf("简报 #%d：empty（本轮无精选内容）。", id), nil
 	}
+	return fmt.Sprintf("已生成简报 #%d（精选 %d 条），已进入独立投递队列，送达结果请查看面板。", id, len(edition.Items)), nil
 }
 func (s *QQStore) PublishBriefing(ctx context.Context, id int64, edition briefing.Edition, targets []briefing.Recipient, now time.Time) error {
 	if !qq.ID(s.AdminID).Positive() {
@@ -233,38 +213,46 @@ func (s *QQStore) ClaimBriefingDelivery(ctx context.Context) (*BriefingDelivery,
 	// unbounded broadcast replay loop.
 	d := &BriefingDelivery{}
 	e := s.Pool.QueryRow(ctx, `WITH pick AS (SELECT d.id FROM briefing_deliveries d JOIN briefing_runs r ON r.id=d.run_id WHERE r.source_id=$1 AND r.state='sending' AND r.created_at>now()-interval '30 minutes' AND (d.state='queued' OR d.state='sending' AND d.lease_until<now()) ORDER BY d.id LIMIT 1 FOR UPDATE OF d SKIP LOCKED)
- UPDATE briefing_deliveries d SET state='sending',attempts=attempts+1,lease_until=now()+interval '30 seconds' FROM pick WHERE d.id=pick.id RETURNING d.id,d.run_id,d.kind,d.target_id,d.operation,d.payload,d.fallback_text,d.fallback_used,d.attempts`, s.SourceID).Scan(&d.ID, &d.RunID, &d.Recipient.Kind, &d.Recipient.TargetID, &d.Operation, &d.Payload, &d.FallbackText, &d.FallbackUsed, &d.Attempts)
+ UPDATE briefing_deliveries d SET state='sending',attempts=attempts+1,lease_until=now()+interval '60 seconds' FROM pick WHERE d.id=pick.id RETURNING d.id,d.run_id,d.kind,d.target_id,d.operation,d.payload,d.fallback_text,d.fallback_used,d.attempts`, s.SourceID).Scan(&d.ID, &d.RunID, &d.Recipient.Kind, &d.Recipient.TargetID, &d.Operation, &d.Payload, &d.FallbackText, &d.FallbackUsed, &d.Attempts)
 	if errors.Is(e, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	return d, e
 }
 func (s *QQStore) BriefingTargetAllowed(ctx context.Context, t briefing.Recipient, p qq.Policy, friends []string) (bool, error) {
-	if t.Kind == "dm" && t.TargetID == s.AdminID {
-		return true, nil
+	if t.Kind != "dm" || t.TargetID != s.AdminID {
+		var enabled bool
+		if err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM briefing_recipients WHERE source_id=$1 AND kind=$2 AND target_id=$3 AND enabled)`, s.SourceID, t.Kind, t.TargetID).Scan(&enabled); err != nil || !enabled {
+			return false, err
+		}
 	}
-	if t.Kind == "group" && p.DisabledGroups[t.TargetID] {
+	return s.PushTargetAllowed(ctx, t.Kind, t.TargetID, p, friends)
+}
+
+// PushTargetAllowed shares delivery boundaries without requiring a plugin's
+// destination to be listed in the briefing-specific subscription table.
+func (s *QQStore) PushTargetAllowed(ctx context.Context, kind, target string, p qq.Policy, friends []string) (bool, error) {
+	return pushTargetAllowed(ctx, s.Pool, s.SourceID, s.Account, s.AdminID, kind, target, p, friends)
+}
+func pushTargetAllowed(ctx context.Context, q taskQuery, source, account, admin, kind, target string, p qq.Policy, friends []string) (bool, error) {
+	if !qq.ID(target).Positive() || !p.CanSend(kind, target) {
 		return false, nil
 	}
-	if t.Kind == "dm" && !slices.Contains(friends, t.TargetID) {
+	if kind == "dm" && target != admin && !slices.Contains(friends, target) {
 		return false, nil
 	}
 	var banned bool
-	var enabled bool
-	if err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM briefing_recipients WHERE source_id=$1 AND kind=$2 AND target_id=$3 AND enabled)`, s.SourceID, t.Kind, t.TargetID).Scan(&enabled); err != nil || !enabled {
-		return false, err
+	if kind == "dm" {
+		err := q.QueryRow(ctx, `SELECT EXISTS(SELECT FROM qq_relations WHERE source_id=$1 AND actor_id=$2 AND score<0)`, source, target).Scan(&banned)
+		return err == nil && !banned, err
 	}
-	if t.Kind == "dm" {
-		e := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM qq_relations WHERE source_id=$1 AND actor_id=$2 AND score<0)`, s.SourceID, t.TargetID).Scan(&banned)
-		return !banned, e
-	}
-	e := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM qq_group_activity g JOIN threads t ON t.id=g.thread_id WHERE t.logical_key=$1 AND g.score<0)`, "qq:"+s.Account+":group:"+t.TargetID).Scan(&banned)
-	return !banned, e
+	err := q.QueryRow(ctx, `SELECT EXISTS(SELECT FROM qq_group_activity g JOIN threads t ON t.id=g.thread_id WHERE t.logical_key=$1 AND g.score<0)`, "qq:"+account+":group:"+target).Scan(&banned)
+	return err == nil && !banned, err
 }
 func (s *QQStore) UseBriefingFallback(ctx context.Context, d *BriefingDelivery) error {
 	op, params := briefing.TextParams(d.Recipient, d.FallbackText)
 	raw, _ := json.Marshal(params)
-	tag, e := s.Pool.Exec(ctx, `UPDATE briefing_deliveries SET fallback_used=true,operation=$3,payload=$4,lease_until=now()+interval '30 seconds' WHERE id=$1 AND attempts=$2 AND state='sending' AND NOT fallback_used`, d.ID, d.Attempts, op, raw)
+	tag, e := s.Pool.Exec(ctx, `UPDATE briefing_deliveries SET fallback_used=true,operation=$3,payload=$4,lease_until=now()+interval '60 seconds' WHERE id=$1 AND attempts=$2 AND state='sending' AND NOT fallback_used`, d.ID, d.Attempts, op, raw)
 	if e == nil && tag.RowsAffected() == 0 {
 		return errors.New("简报投递权已失效")
 	}

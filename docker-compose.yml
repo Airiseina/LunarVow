@@ -85,9 +85,14 @@ services:
     logging: *log
 
   napcat:
+    hostname: ${LUNARVOW_NAPCAT_HOSTNAME:-lunarvow-napcat}
+    mac_address: ${LUNARVOW_NAPCAT_MAC:-02:42:ac:11:01:99}
+    shm_size: "512m"
     mem_limit: 1g
     image: mlikiowa/napcat-docker:v4.18.42
     environment:
+      TZ: Asia/Shanghai
+      ACCOUNT: "${LUNARVOW_QQ_ACCOUNT_ID:-}"
       WEBUI_TOKEN: "${LUNARVOW_NAPCAT_WEBUI_TOKEN:?Set it in .env}"
     volumes:
       - napcat_qq:/app/.config/QQ
