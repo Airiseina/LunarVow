@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -228,8 +229,8 @@ func Graph(ctx context.Context, leaves []Node, analyze Analyze) ([]Edge, error) 
 		if err != nil {
 			return nil, err
 		}
-		var triples []json.RawMessage
-		if strings.TrimSpace(raw) == "null" || json.Unmarshal([]byte(raw), &triples) != nil {
+		triples, err := graphTriples(raw)
+		if err != nil {
 			return nil, errors.New("invalid memory relation list")
 		}
 		for _, raw := range triples[:min(16, len(triples))] {
@@ -245,4 +246,41 @@ func Graph(ctx context.Context, leaves []Node, analyze Analyze) ([]Edge, error) 
 		}
 	}
 	return out, nil
+}
+
+var graphThinking = regexp.MustCompile(`(?is)<think>.*?</think>|<analysis>.*?</analysis>`)
+
+func graphTriples(raw string) ([]json.RawMessage, error) {
+	raw = strings.TrimSpace(graphThinking.ReplaceAllString(raw, ""))
+	start := strings.IndexAny(raw, "[{")
+	if start < 0 {
+		return nil, errors.New("missing memory relation JSON")
+	}
+	// Decode one complete JSON value, tolerating surrounding prose and fences
+	// without treating brackets inside quoted fields as the end of an array.
+	var payload json.RawMessage
+	if err := json.NewDecoder(strings.NewReader(raw[start:])).Decode(&payload); err != nil {
+		return nil, err
+	}
+	if payload[0] == '{' {
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(payload, &object); err != nil {
+			return nil, err
+		}
+		payload = nil
+		for _, key := range []string{"triples", "edges", "relations"} {
+			if value, ok := object[key]; ok {
+				payload = value
+				break
+			}
+		}
+	}
+	var triples []json.RawMessage
+	if len(payload) == 0 || strings.TrimSpace(string(payload)) == "null" {
+		return nil, errors.New("missing memory relation array")
+	}
+	if err := json.Unmarshal(payload, &triples); err != nil {
+		return nil, err
+	}
+	return triples, nil
 }

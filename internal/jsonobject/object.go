@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-var thinking = regexp.MustCompile(`(?is)<think>.*?</think>`)
+var thinking = regexp.MustCompile(`(?is)<think>.*?</think>|<analysis>.*?</analysis>`)
 
 func Extract(raw string) (string, error) {
 	raw = strings.TrimSpace(thinking.ReplaceAllString(raw, ""))

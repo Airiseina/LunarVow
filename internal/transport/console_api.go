@@ -200,13 +200,20 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 		})
 	}
 	if a := o.Console; a != nil {
-		registerBriefing(admin, a, actor)
 		admin.GET("/threads", func(c *gin.Context) { v, err := a.Threads(c.Request.Context()); apiResult(c, v, err) })
 		admin.GET("/audit", func(c *gin.Context) { v, err := a.Audit(c.Request.Context()); apiResult(c, v, err) })
 		admin.GET("/usage", func(c *gin.Context) { v, err := a.Usage(c.Request.Context()); apiResult(c, v, err) })
 		admin.GET("/memories", func(c *gin.Context) {
 			v, err := a.Memories(c.Request.Context(), c.DefaultQuery("layer", "L1"), c.Query("subject"))
 			apiResult(c, v, err)
+		})
+		admin.GET("/memories/config", func(c *gin.Context) { v, err := a.MemoryIndexSettings(c.Request.Context()); apiResult(c, v, err) })
+		admin.PUT("/memories/config", func(c *gin.Context) {
+			var v store.MemoryIndexSettings
+			if !apiInput(c, &v) {
+				return
+			}
+			apiResult(c, gin.H{"saved": true}, a.SaveMemoryIndexSettings(c.Request.Context(), v))
 		})
 		admin.POST("/memories", func(c *gin.Context) {
 			var in store.MemoryEdit
@@ -253,7 +260,7 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 			}
 			id, err := s.QueueAdminTrigger(c.Request.Context(), in.Kind, actor, in.Target)
 			if err != nil {
-				c.JSON(400, gin.H{"error": "请选择 memory、group、dm、rsi、sticker_patrol 或 briefing"})
+				c.JSON(400, gin.H{"error": "请选择 memory、group、dm、rsi 或 sticker_patrol"})
 				return
 			}
 			c.JSON(202, gin.H{"id": id, "state": "queued"})
@@ -359,6 +366,7 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 				Revision  int64  `json:"revision"`
 				Auto      *bool  `json:"auto"`
 				Gate      *bool  `json:"gate"`
+				Enable    *bool  `json:"enabled"`
 			}
 			if !apiInput(c, &in) {
 				return
@@ -366,7 +374,7 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 			var err error
 			switch in.Operation {
 			case "settings":
-				err = a.SetSettings(c.Request.Context(), in.Auto, in.Gate, actor)
+				err = a.SetSettings(c.Request.Context(), in.Auto, in.Gate, actor, in.Enable)
 			case "active", "disabled":
 				err = a.SetRule(c.Request.Context(), in.Key, in.Operation, actor)
 			case "rollback":
@@ -378,27 +386,7 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 			apiResult(c, gin.H{"saved": true}, err)
 		})
 	}
-	if a := o.Plugins; a != nil {
-		admin.GET("/plugins", func(c *gin.Context) { v, err := a.List(c.Request.Context()); apiResult(c, v, err) })
-		admin.POST("/plugins/:id", func(c *gin.Context) {
-			var in struct {
-				Operation string `json:"operation"`
-			}
-			if !apiInput(c, &in) {
-				return
-			}
-			if in.Operation == "check" {
-				v, err := a.Check(c.Request.Context(), c.Param("id"))
-				apiResult(c, v, err)
-				return
-			}
-			if in.Operation != "enable" && in.Operation != "disable" {
-				c.JSON(400, gin.H{"error": "未知操作"})
-				return
-			}
-			apiResult(c, gin.H{"saved": true}, a.SetEnabled(c.Request.Context(), c.Param("id"), in.Operation == "enable", username))
-		})
-	}
+	registerPluginAPI(admin, o, username)
 	if a := o.Library; a != nil {
 		registerLibraryAPI(admin, a)
 	}

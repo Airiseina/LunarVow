@@ -281,13 +281,14 @@ func TestRSIOnlineOnlyProactiveAndFailureAllowsDraft(t *testing.T) {
 		want          int
 	}{{false, true, "suppress", 0}, {true, false, "suppress", 0}, {true, true, "suppress", 1}, {true, true, "timeout", 2}} {
 		actor := strconv.Itoa(26320 + i)
+		f.sql(`UPDATE actions SET created_at=now()-interval '3 minutes' WHERE source_id=$1 AND qq_proactive='dm'`, f.s.SourceID)
 		f.set("friend", actor, 85)
 		s.Defaults.Enabled, s.Defaults.ProactiveGate = tc.enabled, tc.gate
 		mode = tc.mode
 		worker.Friends = func(context.Context) ([]string, error) { return []string{actor}, nil }
 		day := time.Now().In(time.FixedZone("CST", 8*3600))
 		noon := time.Date(day.Year(), day.Month(), day.Day()+1, 12, 0, 0, 0, day.Location())
-		if _, _, err := f.s.SchedulePrivateChat(f.ctx, f.p, []string{actor}, noon, true); err != nil {
+		if _, _, err := f.s.SchedulePrivateChat(f.ctx, f.p, []string{actor}, noon.Add(time.Duration(i)*3*time.Minute), true); err != nil {
 			t.Fatal(err)
 		}
 		turn := f.turn(true, true)
@@ -327,7 +328,7 @@ func TestRSINightlyBudgetAndUnavailableCritic(t *testing.T) {
 	f.sql(`UPDATE rsi_deliveries SET confirmed_at=now()-interval '3 hours' WHERE source_id=$1`, f.s.SourceID)
 	check := s.CheckModel
 	s.CheckModel = func(context.Context) error { return model.Failure{Code: "disabled"} }
-	if p, err := s.RunBatch(f.ctx, f.s.SourceID, rsiNight()); err != nil || p {
+	if p, err := s.RunBatch(f.ctx, f.s.SourceID, rsiNight()); model.Code(err) != "disabled" || p {
 		t.Fatal(p, err)
 	}
 	if f.n(`SELECT count(*) FROM rsi_watermarks WHERE source_id=$1`, f.s.SourceID) != 0 {

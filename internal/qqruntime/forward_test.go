@@ -11,7 +11,6 @@ import (
 
 	"lunarvow/internal/napcat"
 	"lunarvow/internal/qq"
-	"lunarvow/internal/worker/briefing"
 )
 
 func TestForwardFallbackAndSafeDiagnostics(t *testing.T) {
@@ -29,7 +28,7 @@ func TestForwardFallbackAndSafeDiagnostics(t *testing.T) {
 			zero := 0
 			return napcat.Response{Status: "ok", Retcode: &zero, Data: json.RawMessage(`{"message_id":123}`)}, true, nil
 		}
-		r := deliverForward(t.Context(), send, slog.New(slog.NewJSONHandler(&logs, nil)), "delivery-1", briefing.Recipient{Kind: "group", TargetID: "20001"}, "send_group_forward_msg", nil, "private-body", false, func(context.Context) error { prepared++; return nil })
+		r := deliverForward(t.Context(), send, slog.New(slog.NewJSONHandler(&logs, nil)), "delivery-1", qq.PushRecipient{Kind: "group", TargetID: "20001"}, "send_group_forward_msg", nil, "private-body", false, func(context.Context) error { prepared++; return nil })
 		if r.State != "confirmed" || r.Receipt != "123" || !r.FallbackUsed || calls != 2 || prepared != 1 {
 			t.Fatal(retcode, r, calls, prepared)
 		}
@@ -70,7 +69,7 @@ func TestUncertainForwardNeverImmediatelyFallsBack(t *testing.T) {
 				calls++
 				return tc.response, tc.attempted, tc.err
 			}
-			r := deliverForward(t.Context(), send, slog.New(slog.NewJSONHandler(&logs, nil)), "id", briefing.Recipient{Kind: "dm", TargetID: "10001"}, "send_private_forward_msg", nil, "secret-body", false, nil)
+			r := deliverForward(t.Context(), send, slog.New(slog.NewJSONHandler(&logs, nil)), "id", qq.PushRecipient{Kind: "dm", TargetID: "10001"}, "send_private_forward_msg", nil, "secret-body", false, nil)
 			if calls != 1 || r.State != tc.state || r.FallbackUsed {
 				t.Fatal(r, calls)
 			}
@@ -85,7 +84,7 @@ func TestUncertainForwardNeverImmediatelyFallsBack(t *testing.T) {
 		calls++
 		return napcat.Response{Status: "failed", Retcode: &retcode}, true, nil
 	}
-	r := deliverForward(t.Context(), send, nil, "id", briefing.Recipient{Kind: "dm", TargetID: "10001"}, "send_private_forward_msg", nil, "text", false, func(context.Context) error { return errors.New("save failed") })
+	r := deliverForward(t.Context(), send, nil, "id", qq.PushRecipient{Kind: "dm", TargetID: "10001"}, "send_private_forward_msg", nil, "text", false, func(context.Context) error { return errors.New("save failed") })
 	if calls != 1 || r.Code != "fallback_state_unavailable" {
 		t.Fatal("sent fallback without its fence", r, calls)
 	}

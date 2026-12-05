@@ -16,11 +16,7 @@ func TestAdminCommandChineseAndEnglishAliases(t *testing.T) {
 		{"/管理 群 56789", "/bot group 56789"}, {"/管理 群 56789 85", "/bot group 56789 85"},
 		{"/管理 待办 添加 删除 群 的记录", "/bot todo add 删除 群 的记录"}, {"/管理 待办 列表", "/bot todo list"}, {"/管理 待办 完成 8", "/bot todo done 8"},
 		{"/管理 兴趣 添加 列表 群 游戏", "/bot interest add 列表 群 游戏"}, {"/管理 兴趣 删除 city walk", "/bot interest remove city walk"}, {"/管理 兴趣 列表", "/bot interest list"},
-		{"/管理 触发 记忆", "/bot trigger memory"}, {"/管理 触发 群巡检", "/bot trigger group"}, {"/管理 触发 主动私聊", "/bot trigger dm"}, {"/管理 触发 主动私聊 12345", "/bot trigger dm 12345"}, {"/管理 触发 评判", "/bot trigger rsi"}, {"/管理 触发 表情巡视", "/bot trigger sticker_patrol"}, {"/管理 触发 简报", "/bot trigger briefing"},
-		{"/管理 简报", "/bot briefing"}, {"/管理 简报 状态", "/bot briefing status"}, {"/管理 简报 开启", "/bot briefing on"}, {"/管理 简报 关闭", "/bot briefing off"}, {"/管理 简报 时间 21:30", "/bot briefing time 21:30"}, {"/管理 简报 条数 10", "/bot briefing limit 10"},
-		{"/管理 简报 主题 添加 群 列表", "/bot briefing topic add 群 列表"}, {"/管理 简报 主题 删除 city walk", "/bot briefing topic remove city walk"}, {"/管理 简报 主题 列表", "/bot briefing topic list"},
-		{"/管理 简报 目标 添加 私聊 12345", "/bot briefing target add dm 12345"}, {"/管理 简报 目标 删除 群 56789", "/bot briefing target remove group 56789"}, {"/管理 简报 目标 列表", "/bot briefing target list"},
-		{"/bot 简报 target 添加 群 56789", "/bot briefing target add group 56789"}, {"/管理 trigger memory", "/bot trigger memory"},
+		{"/管理 触发 记忆", "/bot trigger memory"}, {"/管理 触发 群巡检", "/bot trigger group"}, {"/管理 触发 主动私聊", "/bot trigger dm"}, {"/管理 触发 主动私聊 12345", "/bot trigger dm 12345"}, {"/管理 触发 评判", "/bot trigger rsi"}, {"/管理 触发 表情巡视", "/bot trigger sticker_patrol"}, {"/管理 trigger memory", "/bot trigger memory"},
 	} {
 		t.Run(pair[0], func(t *testing.T) {
 			want := strings.Fields(pair[1])
@@ -67,7 +63,7 @@ func TestAdminCommandsRequireNonAnonymousAdministratorDM(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := qq.Message{Kind: tc.kind, Actor: tc.actor, Anonymous: tc.anonymous}
-			for _, text := range []string{"/帮助", "/管理 状态", "/管理 简报 开启", "/help", "/bot status", "收藏表情: 开心"} {
+			for _, text := range []string{"/帮助", "/管理 状态", "/help", "/bot status", "收藏表情: 开心"} {
 				m.Text = text
 				if got := isAdminDM(m, ChatIngress{AdminID: tc.admin}); got != tc.want {
 					t.Fatalf("%q: admin gate got %t", text, got)
@@ -90,7 +86,7 @@ func TestStickerBookmarkAcceptsBothColons(t *testing.T) {
 }
 
 func TestAdminTriggerFriendlyNames(t *testing.T) {
-	for kind, want := range map[string]string{"memory": "记忆整理", "group": "群聊巡检", "dm": "主动私聊", "rsi": "回复评判", "sticker_patrol": "表情巡视", "briefing": "热点简报"} {
+	for kind, want := range map[string]string{"memory": "记忆整理", "group": "群聊巡检", "dm": "主动私聊", "rsi": "回复评判", "sticker_patrol": "表情巡视"} {
 		if got := adminTriggerName(kind); got != want {
 			t.Fatalf("%s: %s", kind, got)
 		}

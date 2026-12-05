@@ -30,26 +30,26 @@ func (a *adminAuth) matches(user, password string) bool {
 	return subtle.ConstantTimeCompare(u[:], a.user[:])&subtle.ConstantTimeCompare(p[:], a.password[:]) == 1
 }
 func (a *adminAuth) credentials(c *gin.Context) (string, bool) {
+	if id, err := c.Cookie("lunarvow_session"); err == nil {
+		a.mu.Lock()
+		s, ok := a.sessions[id]
+		valid := ok && time.Now().Before(s.Expires)
+		if !valid {
+			delete(a.sessions, id)
+		}
+		a.mu.Unlock()
+		if valid {
+			return s.CSRF, true
+		}
+	}
 	if user, password, ok := c.Request.BasicAuth(); ok && a.matches(user, password) {
 		return a.basicCSRF, true
 	}
-	id, err := c.Cookie("lunarvow_session")
-	if err != nil {
-		return "", false
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	s, ok := a.sessions[id]
-	if !ok || time.Now().After(s.Expires) {
-		delete(a.sessions, id)
-		return "", false
-	}
-	return s.CSRF, true
+	return "", false
 }
 func (a *adminAuth) protect(c *gin.Context) {
 	token, ok := a.credentials(c)
 	if !ok {
-		c.Header("WWW-Authenticate", `Basic realm="LunarVow", charset="UTF-8"`)
 		c.AbortWithStatusJSON(401, gin.H{"error": "请先登录"})
 		return
 	}

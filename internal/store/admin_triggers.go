@@ -10,7 +10,7 @@ import (
 )
 
 func validTrigger(kind string) bool {
-	return kind == "memory" || kind == "group" || kind == "dm" || kind == "rsi" || kind == "sticker_patrol" || kind == "briefing"
+	return kind == "memory" || kind == "group" || kind == "dm" || kind == "rsi" || kind == "sticker_patrol"
 }
 
 func adminTriggerName(kind string) string {
@@ -25,8 +25,6 @@ func adminTriggerName(kind string) string {
 		return "回复评判"
 	case "sticker_patrol":
 		return "表情巡视"
-	case "briefing":
-		return "热点简报"
 	default:
 		return kind
 	}

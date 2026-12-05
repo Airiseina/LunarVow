@@ -59,7 +59,11 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 			dynamic = append(dynamic, model.Message{Role: "user", Kind: "context", Text: prompt.Background(tag, source, trust, body)})
 		}
 	}
-	add("turn_state", "runtime", "system_data", chatClock(time.Now()))
+	status, err := s.buildStatusBar(ctx, t, session, hot)
+	if err != nil {
+		return nil, err
+	}
+	add("turn_state", "runtime", "system_data", status)
 	if dmOpen {
 		if err = s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM qq_relations WHERE source_id=$1 AND actor_id=$2 AND score>=60 AND NOT proactive_optout)`, s.SourceID, scope.Actor).Scan(&eligible); err != nil {
 			return nil, err
@@ -78,7 +82,13 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 	history := hot.messages
 	query := t.Message.Text
 	if len(history) > 0 {
-		query = history[len(history)-1].Text
+		query = t.Message.Text
+		if query == "" {
+			query = history[len(history)-1].OriginalText
+			if query == "" {
+				query = history[len(history)-1].Text
+			}
+		}
 		if speaker := history[len(history)-1].Speaker; speaker != "" {
 			query = strings.TrimPrefix(query, "["+speaker+"]: ")
 		}
@@ -100,14 +110,11 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
    ON CONFLICT DO NOTHING`, append(referenceArgs, t.ID)...); err != nil {
 			return nil, err
 		}
-		var nav []string
-		if err = s.readMemoryLines(ctx, &nav, personaNavigation, scopeArgs(scope, ""), "画像与话题目录："); err != nil {
-			return nil, err
+		nav, e := s.memoryOpening(ctx, scope)
+		if e != nil {
+			return nil, e
 		}
-		if err = s.readMemoryLines(ctx, &nav, authorizedFacts+`SELECT full_body FROM permitted WHERE fact_key='称呼' AND subject=$3 ORDER BY (thread_id=$2) DESC,revision DESC LIMIT 1`, scopeArgs(scope, ""), "对方希望的称呼："); err != nil {
-			return nil, err
-		}
-		session.Navigation = strings.Join(nav, "\n")
+		session.Navigation = memory.Bound(strings.Join(nav, "\n"), 1500)
 	}
 
 	if t.lookupID != 0 {
@@ -118,11 +125,10 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		}
 	}
 	var queryVector []float32
-	recallQuery := query
+	recallQuery := contextualMemoryQuery(hot.messages, query)
 	if dmOpen {
 		recallQuery = followup
 	}
-	memoryBytes := 0
 	if eligible && recallQuery != "" && !memory.Greeting(recallQuery) {
 		facts, navigation, err := s.recall(ctx, scope, recallQuery, epoch, &queryVector)
 		if err != nil {
@@ -132,6 +138,7 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 			facts = facts[:min(3, len(facts))]
 			navigation = navigation[:min(2, len(navigation))]
 		}
+		facts = facts[:min(5, len(facts))]
 		factText, included := memoryFactsContext(facts, scope.Actor)
 		var body strings.Builder
 		body.WriteString(factText)
@@ -144,13 +151,13 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 			}
 		}
 		add("memory_facts", "bot_memory_l1", "internal", body.String())
-		// All summaries and L2 navigation share the remainder of the same budget,
-		// while their source boundaries remain separate in the model request.
+		var l2Budget strings.Builder
 		appendBudget := func(text string) string {
-			before := body.Len()
-			appendMemoryContext(&body, text)
-			return body.String()[before:]
+			before := l2Budget.Len()
+			appendMemoryContext(&l2Budget, text)
+			return l2Budget.String()[before:]
 		}
+
 		var l2 strings.Builder
 		summary := ""
 		if !dmOpen {
@@ -167,11 +174,34 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 				session.Summary = appendBudget(summary)
 			}
 		}
-		for _, line := range navigation {
+		usedL2 := 0
+		if summary != "" {
+			usedL2 = 1
+		}
+		for _, line := range navigation[:min(3-usedL2, len(navigation))] {
 			l2.WriteString(appendBudget(line))
 		}
 		add("memory_graph_raptor", "bot_memory_l2", "internal", l2.String())
-		memoryBytes = body.Len()
+	}
+
+	if session.Group {
+		ambient, err := s.groupAmbient(ctx, t, hot)
+		if err != nil {
+			return nil, err
+		}
+		add("group_ambient", "group_recent", "untrusted", ambient)
+	}
+	if eligible && !memory.Greeting(query) {
+		episodes, err := s.recallEpisodes(ctx, scope, recallQuery, queryVector)
+		if err != nil {
+			return nil, err
+		}
+		for _, episode := range episodes {
+			if _, err = s.Pool.Exec(ctx, `INSERT INTO memory_dependencies(kind,derived_id,resource_kind,resource_id,resource_revision) VALUES('turn',$1,'episode',$2,1) ON CONFLICT DO NOTHING`, t.ID, episode.ID); err != nil {
+				return nil, err
+			}
+			add("memory_episodes", "bot_memory_l0", "internal", episode.Label+"\n"+episode.Summary)
+		}
 	}
 
 	// Administrator knowledge has its own authorization, independent of affinity.
@@ -195,9 +225,6 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 			return nil, err
 		}
 		return nil, context.Canceled
-	}
-	if !t.Proactive && memoryBytes < 2600 {
-		add("turn_state", "runtime", "system_data", s.presence(ctx, t, query))
 	}
 
 	session.StickerHint, err = s.stickerHint(ctx, t)
@@ -284,32 +311,6 @@ func memoryFactLine(f memory.Fact, actor string) string {
 	return "- " + label + f.Key + "：" + f.Body
 }
 
-func (s *QQStore) presence(ctx context.Context, t *Turn, query string) string {
-	var status, interests string
-	if strings.Contains(query, "在忙") || strings.Contains(query, "在做什么") {
-		_ = s.Pool.QueryRow(ctx, `SELECT CASE
-           WHEN EXISTS(SELECT 1 FROM tickets WHERE source_id=$1 AND thread_id=$2 AND requester=$3
-             AND workflow='chat.lookup.v1' AND state IN ('queued','running') AND deadline_at>now())
-             THEN '本会话有你的查询正在处理。'
-           WHEN EXISTS(SELECT 1 FROM tickets WHERE source_id=$1 AND workflow='chat.lookup.v1'
-             AND state='running' AND deadline_at>now())
-             THEN '我正在整理公开资料。'
-           ELSE '目前没有正在处理的查询。' END`, s.SourceID, t.Thread, t.Message.Actor).Scan(&status)
-	}
-	if strings.Contains(query, "你的兴趣") || strings.Contains(query, "你喜欢") {
-		_ = s.Pool.QueryRow(ctx, `SELECT COALESCE(string_agg(label,'、'),'') FROM (
-          SELECT label FROM qq_interests WHERE source_id=$1 AND active ORDER BY revision DESC,label LIMIT 3
-        ) x`, s.SourceID).Scan(&interests)
-	}
-	if status != "" {
-		status = "当前活动：" + status + "\n"
-	}
-	if interests != "" {
-		status += "已发布的兴趣：" + interests + "\n"
-	}
-	return status
-}
-
 func (s *QQStore) summarizeTopic(ctx context.Context, t *Turn, hot historyWindow, query string) string {
 	if t.topic.topicID == "" {
 		return ""
@@ -360,14 +361,13 @@ func (s *QQStore) summarizeHistory(ctx context.Context, t *Turn, epoch int64) (s
 	}
 	// Rebuild from bounded, complete pairs; a failed refresh leaves raw history intact.
 	rows, err := s.Pool.Query(ctx, `SELECT left(q.text_body,110),left(coalesce(c.segments#>>'{0,data,text}',o.payload#>>'{message,0,data,text}'),110)
-   FROM turns tr JOIN events e ON e.id=tr.input_event_id JOIN conversation_messages q ON q.event_id=e.id AND q.role='user'
+   FROM turns tr JOIN threads th ON th.id=tr.thread_id JOIN events e ON e.id=tr.input_event_id JOIN conversation_messages q ON q.event_id=e.id AND q.role='user'
    LEFT JOIN qq_topic_members tm ON tm.event_id=e.id
    JOIN actions a ON a.turn_id=tr.id JOIN outbox o ON o.action_id=a.id LEFT JOIN conversation_replies_cold c ON c.action_id=a.id
-   WHERE tr.thread_id=$1 AND e.source_id=$2 AND tr.input_watermark<=$3 AND tr.status='completed' AND q.memory_eligible
-   AND tm.topic_id IS NOT DISTINCT FROM NULLIF($5,'')::uuid
-   AND o.status='confirmed' AND (o.memory_epoch IS NULL OR o.memory_epoch=$4)
+   WHERE tr.thread_id=$1 AND e.source_id=$2 AND tr.input_watermark<=$3 AND $4::bigint IS NOT NULL AND $5::text IS NOT NULL AND tr.status='completed' AND q.memory_eligible
+     AND o.status='confirmed' AND `+validMemoryReferences+`
    AND NOT EXISTS(SELECT 1 FROM events affected JOIN memory_hidden_events mh ON mh.event_id=affected.id
-     WHERE affected.thread_id=tr.thread_id AND affected.seq BETWEEN e.seq AND tr.input_watermark)
+     WHERE affected.id=e.id)
    ORDER BY tr.input_watermark DESC LIMIT 10`, t.Thread, s.SourceID, cutoff, epoch, t.topic.topicID)
 	if err != nil {
 		return body, nil
@@ -460,5 +460,70 @@ func chatClock(now time.Time) string {
 		period = "早上"
 	}
 	days := []string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
-	return fmt.Sprintf("当前时间：%s %s %s", days[now.Weekday()], period, now.Format("15:04"))
+	dayType := "工作日"
+	if now.Weekday() == time.Saturday || now.Weekday() == time.Sunday {
+		dayType = "周末"
+	}
+	return fmt.Sprintf("时间：%s（%s）%s（%s · %s）", now.Format("2006-01-02"), days[now.Weekday()], now.Format("15:04"), period, dayType)
+}
+
+func contextualMemoryQuery(history []model.Message, current string) string {
+	if memory.Greeting(current) {
+		return current
+	}
+	var parts []string
+	for _, m := range history[max(0, len(history)-5):] {
+		text := m.OriginalText
+		if text == "" {
+			text = m.Text
+		}
+		if m.Role == "user" && m.EventID != "" && text != current {
+			parts = append(parts, memory.Bound(text, 240))
+		}
+	}
+	parts = append(parts, current)
+	text := strings.Join(parts, "\n")
+	r := []rune(text)
+	if len(r) > 600 {
+		r = r[len(r)-600:]
+	}
+	return string(r)
+}
+func (s *QQStore) groupAmbient(ctx context.Context, t *Turn, hot historyWindow) (string, error) {
+	rows, err := s.groupAmbientRows(ctx, t, hot)
+	if err != nil {
+		return "", err
+	}
+	var lines []string
+	for _, m := range rows {
+		lines = append(lines, fmt.Sprintf("[%s %s]: %s", m.ReceivedAt.In(beijing).Format("15:04"), m.Speaker, m.Body))
+	}
+	return strings.Join(lines, "\n"), nil
+}
+func (s *QQStore) groupAmbientRows(ctx context.Context, t *Turn, hot historyWindow) ([]DiagnosticTrajectory, error) {
+	ids := []string{}
+	for _, m := range hot.messages {
+		ids = append(ids, m.EventID)
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT e.received_at,coalesce(nullif(q.sender_name,''),'群友·'||right(e.actor_id,4)),left(coalesce(c.text_body,q.text_body),120),coalesce(tm.topic_id::text,'')
+ FROM events e JOIN qq_messages q ON q.event_id=e.id LEFT JOIN conversation_messages_cold c ON c.event_id=e.id LEFT JOIN qq_topic_members tm ON tm.event_id=e.id
+ WHERE e.thread_id=$1 AND e.seq<=greatest($2,(SELECT checked_through FROM qq_group_activity WHERE thread_id=$1)) AND e.received_at>=now()-interval '10 minutes'
+ AND NOT e.id=ANY($3::uuid[]) AND NOT q.anonymous AND NOT EXISTS(SELECT FROM qq_relations r WHERE r.source_id=e.source_id AND r.actor_id=e.actor_id AND r.score<0)
+ AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id) ORDER BY e.seq DESC LIMIT 8`, t.Thread, t.Watermark, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := []DiagnosticTrajectory{}
+	for rows.Next() {
+		m := DiagnosticTrajectory{Role: "user", Track: "background"}
+		if err = rows.Scan(&m.ReceivedAt, &m.Speaker, &m.Body, &m.TopicID); err != nil {
+			return nil, err
+		}
+		result = append(result, m)
+	}
+	for i, j := 0, len(result)-1; i < j; i, j = i+1, j-1 {
+		result[i], result[j] = result[j], result[i]
+	}
+	return result, rows.Err()
 }

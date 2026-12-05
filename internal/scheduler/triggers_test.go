@@ -2,8 +2,10 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,14 +13,14 @@ import (
 	"lunarvow/internal/store"
 )
 
-func TestSlowBriefingDoesNotBlockOtherTriggerKinds(t *testing.T) {
+func TestSlowSummaryDoesNotBlockOtherTriggerKinds(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	started, dmFinished := make(chan struct{}), make(chan struct{})
 	done := make(chan struct{}, 2)
-	var claimedBriefing, claimedDM atomic.Bool
+	var claimedSummary, claimedDM atomic.Bool
 	claim := func(_ context.Context, kind string) (*store.AdminTrigger, error) {
-		claimed := &claimedBriefing
+		claimed := &claimedSummary
 		id := int64(1)
 		if kind == "dm" {
 			claimed = &claimedDM
@@ -30,7 +32,7 @@ func TestSlowBriefingDoesNotBlockOtherTriggerKinds(t *testing.T) {
 		return &store.AdminTrigger{ID: id, Fence: 7, Kind: kind}, nil
 	}
 	work := func(c context.Context, t *store.AdminTrigger) (string, bool, error) {
-		if t.Kind == "briefing" {
+		if t.Kind == "memory" {
 			close(started)
 			<-c.Done()
 			return "", false, c.Err()
@@ -52,12 +54,12 @@ func TestSlowBriefingDoesNotBlockOtherTriggerKinds(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	go func() {
 		defer func() { done <- struct{}{} }()
-		consumeAdminTriggerKind(ctx, "briefing", time.Millisecond, 500*time.Millisecond, claim, work, finish, log)
+		consumeAdminTriggerKind(ctx, "memory", time.Millisecond, 500*time.Millisecond, claim, work, finish, log)
 	}()
 	select {
 	case <-started:
 	case <-ctx.Done():
-		t.Fatal("briefing did not start")
+		t.Fatal("memory did not start")
 	}
 	go func() {
 		defer func() { done <- struct{}{} }()
@@ -66,7 +68,7 @@ func TestSlowBriefingDoesNotBlockOtherTriggerKinds(t *testing.T) {
 	select {
 	case <-dmFinished:
 	case <-ctx.Done():
-		t.Fatal("briefing blocked DM")
+		t.Fatal("memory blocked DM")
 	}
 	cancel()
 	<-done
@@ -99,5 +101,70 @@ func TestTriggerDeadlineStillFinishesWithFence(t *testing.T) {
 	consumeAdminTriggerKind(ctx, "memory", time.Millisecond, 5*time.Millisecond, claim, work, finish, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if !<-finished {
 		t.Fatal("deadline marked successful")
+	}
+}
+
+type manualMemoryFunc func(context.Context, time.Time, ...bool) (bool, error)
+
+func (f manualMemoryFunc) RunMemoryBatch(ctx context.Context, now time.Time, manual ...bool) (bool, error) {
+	return f(ctx, now, manual...)
+}
+
+func TestManualMemoryDrainsSlicesAndStopsOnErrorOrLimit(t *testing.T) {
+	failure := errors.New("graph failed")
+	for _, tc := range []struct {
+		name                                string
+		slices, failAt, cancelAt, wantCalls int
+		wantResult                          string
+		wantErr                             error
+	}{
+		{name: "six scopes with three stages", slices: 18, wantCalls: 19, wantResult: "共推进 18 个阶段切片"},
+		{name: "empty", wantCalls: 1, wantResult: "当前暂无待整理的记忆切片。"},
+		{name: "failure after progress", slices: 8, failAt: 4, wantCalls: 4, wantResult: "已推进 3 个阶段切片", wantErr: failure},
+		{name: "immediate failure", slices: 8, failAt: 1, wantCalls: 1, wantResult: "已推进 0 个阶段切片", wantErr: failure},
+		{name: "upper bound", slices: 100, wantCalls: 24, wantResult: "已达到单次上限"},
+		{name: "context canceled", slices: 8, cancelAt: 2, wantCalls: 2, wantResult: "已推进 2 个阶段切片", wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			now := time.Now()
+			calls := 0
+			ledger := manualMemoryFunc(func(ctx context.Context, stamp time.Time, manual ...bool) (bool, error) {
+				calls++
+				if ctx != work || stamp != now || len(manual) != 1 || !manual[0] {
+					t.Fatal("lost manual flag or task context")
+				}
+				if calls == tc.failAt {
+					return false, failure
+				}
+				if calls == tc.cancelAt {
+					cancel()
+				}
+				return calls <= tc.slices, nil
+			})
+			result, progress, err := runManualMemory(work, ledger, now)
+			if calls != tc.wantCalls || !strings.Contains(result, tc.wantResult) || !errors.Is(err, tc.wantErr) {
+				t.Fatal(result, progress, err, calls)
+			}
+			if progress != (tc.slices > 0 && tc.failAt != 1) {
+				t.Fatal("wrong progress", progress)
+			}
+			if err != nil && !strings.Contains(result, "请查看链路日志") {
+				t.Fatal("missing failure explanation", result)
+			}
+		})
+	}
+}
+
+func TestManualMemoryDoesNotRunAfterCancellation(t *testing.T) {
+	work, cancel := context.WithCancel(t.Context())
+	cancel()
+	result, progress, err := runManualMemory(work, manualMemoryFunc(func(context.Context, time.Time, ...bool) (bool, error) {
+		t.Fatal("ran after cancellation")
+		return false, nil
+	}), time.Now())
+	if progress || !errors.Is(err, context.Canceled) || !strings.Contains(result, "0 个阶段切片") {
+		t.Fatal(result, progress, err)
 	}
 }

@@ -108,7 +108,7 @@ func (m *memoryModels) Embed(_ context.Context, input []string) ([][]float32, er
 			vec[0] = 1
 		case strings.Contains(v, "阿青"):
 			vec[1] = 1
-		case strings.Contains(v, "生日"):
+		case strings.Contains(v, "生日") || strings.Contains(v, "过敏") || strings.Contains(v, "蛋糕"):
 			vec[2] = 1
 		default:
 			vec[3] = 1

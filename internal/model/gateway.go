@@ -53,6 +53,8 @@ type Revision struct {
 }
 type Message struct {
 	Role, Text, ImageData, Speaker, EventID, Kind string
+	OriginalText                                  string
+	Timestamp                                     time.Time
 	Images                                        []string
 	Context                                       *ChatContext
 }
@@ -130,6 +132,8 @@ type Gateway struct {
 
 // Budgets can be partially specified; zero fields retain the standard defaults.
 type Budgets struct {
+	CriticMaxTokens          int
+	CriticTimeout            time.Duration
 	ChatMaxTokens            int
 	MemoryExtractMaxTokens   int
 	MemoryTransformMaxTokens int
@@ -466,9 +470,6 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 		}
 		if err == nil {
 			outputLimit := 1200
-			if c.Purpose == "briefing" {
-				outputLimit = 48000
-			}
 			res.Text = truncate(strings.TrimSpace(res.Text), outputLimit)
 			if res.Text == "" && !(c.Purpose == "probe" && res.Usage != nil && res.Usage.Total > 0) {
 				err = Failure{Code: "empty_response"}

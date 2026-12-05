@@ -51,11 +51,13 @@ type Log struct {
 	Format string `json:"format"`
 }
 type RSI struct {
-	Enabled         bool   `json:"enabled"`
-	AutoApplyGlobal bool   `json:"auto_apply_global"`
-	ProactiveGate   bool   `json:"proactive_gate"`
-	CriticProvider  string `json:"critic_provider"`
-	CriticModel     string `json:"critic_model"`
+	CriticMaxTokens      int    `json:"critic_max_tokens"`
+	CriticTimeoutSeconds int    `json:"critic_timeout_seconds"`
+	Enabled              bool   `json:"enabled"`
+	AutoApplyGlobal      bool   `json:"auto_apply_global"`
+	ProactiveGate        bool   `json:"proactive_gate"`
+	CriticProvider       string `json:"critic_provider"`
+	CriticModel          string `json:"critic_model"`
 }
 type Memory struct {
 	Embedding       retriever.Endpoint `json:"embedding"`
@@ -198,6 +200,7 @@ func Load(path string) (Config, error) {
 		"MODEL_CHAT_MAX_TOKENS": &c.Model.ChatMaxTokens, "MODEL_MEMORY_EXTRACT_MAX_TOKENS": &c.Model.MemoryExtractMaxTokens,
 		"MODEL_MEMORY_TRANSFORM_MAX_TOKENS": &c.Model.MemoryTransformMaxTokens, "MODEL_MEMORY_TRANSFORM_TIMEOUT_SECONDS": &c.Model.MemoryTransformTimeoutSeconds,
 		"MODEL_ROUTE_MAX_TOKENS": &c.Model.RouteMaxTokens,
+		"RSI_CRITIC_MAX_TOKENS":  &c.RSI.CriticMaxTokens, "RSI_CRITIC_TIMEOUT_SECONDS": &c.RSI.CriticTimeoutSeconds,
 	} {
 		if v, ok := os.LookupEnv("LUNARVOW_" + name); ok {
 			i, err := strconv.Atoi(v)
@@ -259,6 +262,9 @@ func Load(path string) (Config, error) {
 		if (p.URL != "" || p.Model != "") && (!endpoint(p.URL) || strings.TrimSpace(p.Model) == "" || len(p.Model) > 128) {
 			return c, invalid("memory." + name + " requires an HTTP(S) URL and model")
 		}
+	}
+	if c.RSI.CriticMaxTokens < 0 || c.RSI.CriticTimeoutSeconds < 0 {
+		return c, invalid("RSI critic budgets must be positive or zero for defaults")
 	}
 	if (c.RSI.CriticProvider != "" && c.RSI.CriticProvider != "disabled" && c.RSI.CriticModel == "") || len(c.RSI.CriticModel) > 128 {
 		return c, invalid("rsi.critic_model is required for a configured critic provider (maximum 128 bytes)")

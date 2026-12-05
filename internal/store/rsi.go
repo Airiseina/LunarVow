@@ -16,38 +16,44 @@ import (
 )
 
 type RSI struct {
-	Pool       *pgxpool.Pool
-	Defaults   config.RSI
-	CheckModel func(context.Context) error
-	Evaluate   func(context.Context, string, rsi.Input, func(context.Context) bool) (rsi.Scorecard, error)
-	Generalize func(context.Context, rsi.StyleInput, func(context.Context) bool) (rsi.StyleDraft, error)
+	DescribeCritic func(context.Context) (string, error)
+	Pool           *pgxpool.Pool
+	Defaults       config.RSI
+	CheckModel     func(context.Context) error
+	Evaluate       func(context.Context, string, rsi.Input, func(context.Context) bool) (rsi.Scorecard, error)
+	Generalize     func(context.Context, rsi.StyleInput, func(context.Context) bool) (rsi.StyleDraft, error)
 }
 type RSISettings struct {
 	Enabled, AutoApplyGlobal, ProactiveGate bool
+	EnableOverride                          string
 	AutoOverride, GateOverride              string
 }
 
 func (s *RSI) Settings(ctx context.Context) (RSISettings, error) {
 	v := RSISettings{Enabled: s.Defaults.Enabled, AutoApplyGlobal: s.Defaults.AutoApplyGlobal, ProactiveGate: s.Defaults.ProactiveGate}
-	err := s.Pool.QueryRow(ctx, `SELECT coalesce(auto_apply_global,$1),coalesce(proactive_gate,$2),coalesce(auto_apply_global::text,'default'),coalesce(proactive_gate::text,'default') FROM rsi_settings`, v.AutoApplyGlobal, v.ProactiveGate).Scan(&v.AutoApplyGlobal, &v.ProactiveGate, &v.AutoOverride, &v.GateOverride)
+	err := s.Pool.QueryRow(ctx, `SELECT coalesce(auto_apply_global,$1),coalesce(proactive_gate,$2),coalesce(auto_apply_global::text,'default'),coalesce(proactive_gate::text,'default'),coalesce(enabled,$3),coalesce(enabled::text,'default') FROM rsi_settings`, v.AutoApplyGlobal, v.ProactiveGate, v.Enabled).Scan(&v.AutoApplyGlobal, &v.ProactiveGate, &v.AutoOverride, &v.GateOverride, &v.Enabled, &v.EnableOverride)
 	return v, err
 }
 func (s *RSI) ProactiveGate(ctx context.Context) bool {
-	if s == nil || !s.Defaults.Enabled {
+	if s == nil {
 		return false
 	}
 	v, err := s.Settings(ctx)
-	return err == nil && v.ProactiveGate
+	return err == nil && v.Enabled && v.ProactiveGate
 }
 func (s *RSI) ActiveStyle(ctx context.Context) (model.Style, error) {
 	var out model.Style
-	if !s.Defaults.Enabled {
+	settings, err := s.Settings(ctx)
+	if err != nil {
+		return out, err
+	}
+	if !settings.Enabled {
 		return out, nil
 	}
-	err := s.Pool.QueryRow(ctx, `SELECT coalesce(style_revision,0),coalesce((SELECT string_agg(body,E'\n' ORDER BY support DESC,last_hit DESC,lesson_key) FROM rsi_style_rules WHERE state='active'),'') FROM rsi_settings`).Scan(&out.Revision, &out.Body)
+	err = s.Pool.QueryRow(ctx, `SELECT coalesce(style_revision,0),coalesce((SELECT string_agg(body,E'\n' ORDER BY support DESC,last_hit DESC,lesson_key) FROM rsi_style_rules WHERE state='active'),'') FROM rsi_settings`).Scan(&out.Revision, &out.Body)
 	return out, err
 }
-func (s *RSI) SetSettings(ctx context.Context, auto, gate *bool, actor string) error {
+func (s *RSI) SetSettings(ctx context.Context, auto, gate *bool, actor string, enable ...*bool) error {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -56,12 +62,21 @@ func (s *RSI) SetSettings(ctx context.Context, auto, gate *bool, actor string) e
 	if _, err = tx.Exec(ctx, `UPDATE rsi_settings SET auto_apply_global=$1,proactive_gate=$2`, auto, gate); err != nil {
 		return err
 	}
+	if len(enable) > 0 {
+		if _, err = tx.Exec(ctx, `UPDATE rsi_settings SET enabled=$1`, enable[0]); err != nil {
+			return err
+		}
+	}
+	var master bool
+	if err = tx.QueryRow(ctx, `SELECT coalesce(enabled,$1) FROM rsi_settings`, s.Defaults.Enabled).Scan(&master); err != nil {
+		return err
+	}
 	// Switching automatic application on also publishes already supported drafts.
 	enabled := s.Defaults.AutoApplyGlobal
 	if auto != nil {
 		enabled = *auto
 	}
-	if s.Defaults.Enabled && enabled {
+	if master && enabled {
 		tag, e := tx.Exec(ctx, `UPDATE rsi_style_rules SET state='active' WHERE state='staged' AND support>=3 AND body<>''`)
 		if e != nil {
 			return e
@@ -85,6 +100,9 @@ type RSIEvaluation struct {
 	Created       time.Time
 }
 type RSIPage struct {
+	CriticModel string
+	Pending     int64
+	LastError   string
 	Settings    RSISettings
 	Rules       []rsi.Rule
 	Evaluations []RSIEvaluation
@@ -113,6 +131,20 @@ func (s *RSI) Inspect(ctx context.Context) (RSIPage, error) {
 	if p.Settings, err = s.Settings(ctx); err != nil {
 		return p, err
 	}
+	if s.DescribeCritic != nil {
+		p.CriticModel, err = s.DescribeCritic(ctx)
+		if err != nil {
+			return p, err
+		}
+	}
+	if err = s.Pool.QueryRow(ctx, `SELECT count(*) FROM rsi_deliveries WHERE NOT processed`).Scan(&p.Pending); err != nil {
+		return p, err
+	}
+	if s.CheckModel != nil {
+		if check := s.CheckModel(ctx); check != nil {
+			p.LastError = check.Error()
+		}
+	}
 	if p.Rules, err = rsiRules(ctx, s.Pool); err != nil {
 		return p, err
 	}
@@ -124,6 +156,9 @@ func (s *RSI) Inspect(ctx context.Context) (RSIPage, error) {
 		var e RSIEvaluation
 		if err = rows.Scan(&e.ID, &e.Signal, &e.Card, &e.Error, &e.Created); err != nil {
 			break
+		}
+		if p.LastError == "" && e.Error != "" {
+			p.LastError = e.Error
 		}
 		p.Evaluations = append(p.Evaluations, e)
 	}
@@ -203,7 +238,7 @@ func (s *RSI) SetRule(ctx context.Context, key, state, actor string) error {
 	if _, err = tx.Exec(ctx, `SELECT singleton FROM rsi_settings FOR UPDATE`); err != nil {
 		return err
 	}
-	tag, err := tx.Exec(ctx, `UPDATE rsi_style_rules SET state=$2 WHERE lesson_key=$1 AND ($2='disabled' OR support>=3 AND body<>'')`, key, state)
+	tag, err := tx.Exec(ctx, `UPDATE rsi_style_rules SET state=$2 WHERE lesson_key=$1 AND ($2='disabled' OR support>=2 AND body<>'')`, key, state)
 	if err != nil {
 		return err
 	}
@@ -234,7 +269,7 @@ func (s *RSI) Rollback(ctx context.Context, id int64, actor string) error {
 		return err
 	}
 	for _, r := range rsi.Top(rules) {
-		if _, err = tx.Exec(ctx, `UPDATE rsi_style_rules SET state='active' WHERE lesson_key=$1 AND support>=3`, r.Key); err != nil {
+		if _, err = tx.Exec(ctx, `UPDATE rsi_style_rules SET state='active' WHERE lesson_key=$1 AND support>=2`, r.Key); err != nil {
 			return err
 		}
 	}
@@ -261,35 +296,36 @@ type rsiBatch struct {
 // lexical blacklist that can block ordinary dialogue.
 const feedbackSQL = `WITH feedback AS (SELECT d.id,e.id AS event_id,e.thread_id,e.actor_id,t.kind,d.confirmed_at,
  left(coalesce(cold.text_body,q.text_body,'主动私聊'),1200) AS question,left(coalesce(rc.segments,o.payload->'message')->0->'data'->>'text',1200) AS reply,
- CASE WHEN EXISTS(SELECT FROM events f JOIN qq_messages fq ON fq.event_id=f.id
+ CASE WHEN a.qq_proactive<>'' AND d.confirmed_at>$2::timestamptz-interval '2 hours' THEN 'neutral'
+ WHEN EXISTS(SELECT FROM events f JOIN qq_messages fq ON fq.event_id=f.id
    WHERE f.thread_id=e.thread_id AND (t.kind='group' OR f.actor_id=e.actor_id) AND f.received_at>d.confirmed_at AND f.received_at<=d.confirmed_at+interval '30 minutes'
-   AND (trim(fq.text_body) IN ('请安静','停止回复','关闭主动消息','关闭配图') OR EXISTS(SELECT FROM memory_feedback mf WHERE mf.event_id=f.id)))
+   AND EXISTS(SELECT FROM memory_feedback mf WHERE mf.event_id=f.id))
    OR (a.qq_proactive<>'' AND d.confirmed_at<=$2::timestamptz-interval '2 hours' AND NOT EXISTS(
      SELECT FROM events f WHERE f.thread_id=e.thread_id AND f.received_at>d.confirmed_at AND f.received_at<=d.confirmed_at+interval '2 hours'
      AND (t.kind='group' OR f.actor_id=e.actor_id))) THEN 'negative'
  WHEN EXISTS(SELECT FROM events f JOIN qq_messages fq ON fq.event_id=f.id JOIN message_anchors ma
    ON ma.source_id=f.source_id AND ma.thread_id=f.thread_id AND ma.platform_message_id=fq.reply_to_message_id
-   WHERE ma.turn_id=tr.id AND f.received_at>d.confirmed_at AND f.received_at<=d.confirmed_at+interval '2 hours')
+   WHERE ma.turn_id=tr.id AND f.received_at>d.confirmed_at AND f.received_at<=d.confirmed_at+CASE WHEN a.qq_proactive<>'' THEN interval '2 hours' ELSE interval '30 minutes' END)
    OR (SELECT count(DISTINCT ft.id) FROM turns ft JOIN events f ON f.id=ft.input_event_id JOIN qq_topic_members fm ON fm.event_id=f.id
      WHERE ft.thread_id=e.thread_id AND ft.status='completed' AND f.actor_id=e.actor_id AND fm.topic_id=tm.topic_id
-     AND f.received_at>d.confirmed_at AND f.received_at<=d.confirmed_at+interval '2 hours')>=2 THEN 'positive'
+     AND f.received_at>d.confirmed_at AND f.received_at<=d.confirmed_at+CASE WHEN a.qq_proactive<>'' THEN interval '2 hours' ELSE interval '30 minutes' END)>=2 THEN 'positive'
  ELSE 'neutral' END AS signal
  FROM rsi_deliveries d JOIN actions a ON a.id=d.action_id JOIN turns tr ON tr.id=a.turn_id
  JOIN outbox o ON o.action_id=a.id AND o.status='confirmed'
  JOIN events e ON e.id=tr.input_event_id LEFT JOIN qq_messages q ON q.event_id=e.id JOIN threads t ON t.id=e.thread_id
  LEFT JOIN qq_topic_members tm ON tm.event_id=e.id LEFT JOIN conversation_messages_cold cold ON cold.event_id=e.id
  LEFT JOIN conversation_replies_cold rc ON rc.action_id=a.id
- WHERE d.source_id=$1 AND NOT d.processed AND d.confirmed_at<=$2::timestamptz-interval '30 minutes'
- AND (a.qq_proactive='' OR d.confirmed_at<=$2::timestamptz-interval '2 hours')
+ WHERE d.source_id=$1 AND NOT d.processed AND ($3::bool OR d.confirmed_at<=$2::timestamptz-interval '30 minutes')
+ AND ($3::bool OR a.qq_proactive='' OR d.confirmed_at<=$2::timestamptz-interval '2 hours')
  AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id)
  AND NOT EXISTS(SELECT FROM qq_relations r WHERE r.source_id=e.source_id AND r.actor_id=e.actor_id AND r.score<0)
  AND NOT EXISTS(SELECT FROM qq_group_activity ga WHERE ga.thread_id=e.thread_id AND ga.score<0)
  ), ranked AS (SELECT *,row_number() OVER(PARTITION BY signal ORDER BY id) AS rank FROM feedback),
- picked AS (SELECT * FROM ranked WHERE reply IS NOT NULL AND reply<>'' AND (signal<>'neutral' OR ($3 AND rank=1))
- ORDER BY CASE signal WHEN 'negative' THEN 0 WHEN 'positive' THEN 1 ELSE 2 END,id LIMIT $4)
+ picked AS (SELECT * FROM ranked WHERE reply IS NOT NULL AND reply<>''
+ ORDER BY CASE signal WHEN 'negative' THEN 0 WHEN 'positive' THEN 1 ELSE 2 END,confirmed_at DESC,id DESC LIMIT $4)
  SELECT id,event_id::text,thread_id::text,actor_id,kind,question,reply,signal FROM picked`
 
-func (s *RSI) claim(ctx context.Context, source string, now time.Time) (rsiBatch, error) {
+func (s *RSI) claim(ctx context.Context, source string, now time.Time, manual ...bool) (rsiBatch, error) {
 	var b rsiBatch
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
@@ -312,7 +348,7 @@ func (s *RSI) claim(ctx context.Context, source string, now time.Time) (rsiBatch
 	if used >= 20 {
 		return b, nil
 	}
-	rows, err := tx.Query(ctx, feedbackSQL, source, now, neutrals < 4, min(4, 20-used))
+	rows, err := tx.Query(ctx, feedbackSQL, source, now, len(manual) > 0 && manual[0], min(4, 20-used))
 	if err != nil {
 		return b, err
 	}
@@ -351,18 +387,22 @@ func (s *RSI) batchActive(ctx context.Context, source string, fence int64) bool 
 	return err == nil && ok
 }
 func (s *RSI) RunBatch(ctx context.Context, source string, now time.Time, ignoreWindow ...bool) (bool, error) {
-	if s == nil || !s.Defaults.Enabled || s.Evaluate == nil || s.CheckModel == nil {
+	if s == nil || s.Evaluate == nil || s.CheckModel == nil {
 		return false, nil
+	}
+	settings, err := s.Settings(ctx)
+	if err != nil || !settings.Enabled {
+		return false, err
 	}
 	if _, ok := memory.NightWindow(now); !ok && !(len(ignoreWindow) > 0 && ignoreWindow[0]) {
 		return false, nil
 	}
-	work, stop := context.WithTimeout(ctx, 60*time.Second)
+	work, stop := context.WithTimeout(ctx, 85*time.Second)
 	defer stop()
 	if err := s.CheckModel(work); err != nil {
-		return false, nil
+		return false, err
 	}
-	b, err := s.claim(work, source, now)
+	b, err := s.claim(work, source, now, len(ignoreWindow) > 0 && ignoreWindow[0])
 	if err != nil || len(b.Samples) == 0 {
 		if err != nil {
 			return false, err

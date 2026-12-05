@@ -46,7 +46,6 @@ func decode(raw string, out any) error {
 		return ErrAssessment
 	}
 	d := json.NewDecoder(strings.NewReader(object))
-	d.DisallowUnknownFields()
 	if d.Decode(out) != nil || d.Decode(new(any)) != io.EOF {
 		return ErrAssessment
 	}
@@ -73,14 +72,17 @@ func Parse(raw string) (Scorecard, error) {
 	if s.Verdict != "good" && s.Verdict != "needs_improvement" {
 		return s, ErrAssessment
 	}
+	if s.Verdict == "good" {
+		s.Scope, s.LessonKey, s.LessonBody = "none", "", ""
+		return s, nil
+	}
 	if s.Scope != "none" && s.Scope != "user_procedural" && s.Scope != "global_style" {
 		return s, ErrAssessment
 	}
 	s.LessonKey = clean(s.LessonKey)
 	s.LessonBody = clean(s.LessonBody)
-	if utf8.RuneCountInString(s.LessonKey) > 32 || utf8.RuneCountInString(s.LessonBody) > 120 {
-		return s, ErrAssessment
-	}
+	s.LessonKey = clipRunes(s.LessonKey, 32)
+	s.LessonBody = clipRunes(s.LessonBody, 120)
 	if s.Verdict == "good" && s.Scope != "none" || s.Scope != "none" && (s.LessonKey == "" || s.LessonBody == "") {
 		return s, ErrAssessment
 	}
@@ -142,7 +144,7 @@ func Top(rules []Rule) []Rule {
 	size := 0
 	for _, r := range rules {
 		body := clean(r.Body)
-		if body == "" || utf8.RuneCountInString(body) > 120 || r.Support < 3 {
+		if body == "" || utf8.RuneCountInString(body) > 120 || r.Support < 2 {
 			continue
 		}
 		r.Body = body
@@ -165,3 +167,5 @@ func Mock(in Input) Scorecard {
 	}
 	return s
 }
+
+func clipRunes(s string, n int) string { r := []rune(s); return string(r[:min(len(r), n)]) }

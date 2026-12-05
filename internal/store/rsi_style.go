@@ -19,7 +19,7 @@ func (s *RSI) generalize(ctx context.Context, source string, now time.Time) (boo
 	if s.Generalize == nil {
 		return false, nil
 	}
-	work, stop := context.WithTimeout(ctx, 12*time.Second)
+	work, stop := context.WithTimeout(ctx, 25*time.Second)
 	defer stop()
 	tx, err := s.Pool.Begin(work)
 	if err != nil {
@@ -28,8 +28,8 @@ func (s *RSI) generalize(ctx context.Context, source string, now time.Time) (boo
 	defer tx.Rollback(work)
 	var fence, through int64
 	var key string
-	err = tx.QueryRow(work, `SELECT r.lesson_key,r.last_hit FROM rsi_style_rules r WHERE r.support>=3 AND r.last_hit>r.generalized_through AND r.state<>'disabled'
- AND (SELECT count(*) FROM rsi_rule_evidence ev WHERE ev.lesson_key=r.lesson_key AND ev.lesson_body<>'' AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=ev.event_id))>=3
+	err = tx.QueryRow(work, `SELECT r.lesson_key,r.last_hit FROM rsi_style_rules r WHERE r.support>=2 AND r.last_hit>r.generalized_through AND r.state<>'disabled'
+ AND (SELECT count(*) FROM rsi_rule_evidence ev WHERE ev.lesson_key=r.lesson_key AND ev.lesson_body<>'' AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=ev.event_id))>=2
  AND EXISTS(SELECT FROM rsi_rule_evidence ev JOIN events e ON e.id=ev.event_id WHERE ev.lesson_key=r.lesson_key AND e.source_id=$1)
  ORDER BY r.last_hit LIMIT 1`, source).Scan(&key, &through)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -102,7 +102,7 @@ func (s *RSI) generalize(ctx context.Context, source string, now time.Time) (boo
 		if err = tx.QueryRow(db, `SELECT state,body FROM rsi_style_rules WHERE lesson_key=$1 FOR UPDATE`, key).Scan(&previousState, &previousBody); err != nil {
 			return false, err
 		}
-		tag, e := tx.Exec(db, `UPDATE rsi_style_rules SET body=$2,generalized_through=$3,state=CASE WHEN $2='' THEN 'staged' WHEN $4 THEN 'active' ELSE state END
+		tag, e := tx.Exec(db, `UPDATE rsi_style_rules SET body=$2,generalized_through=$3,state=CASE WHEN $2='' THEN 'staged' WHEN $4 AND support>=3 THEN 'active' ELSE state END
     WHERE lesson_key=$1 AND last_hit=$3 AND generalized_through<$3 AND state<>'disabled'`, key, body, through, auto)
 		if e != nil {
 			return false, e

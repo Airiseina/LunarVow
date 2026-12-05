@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 type ForwardNode struct {
@@ -15,6 +16,23 @@ type ForwardNode struct {
 	Text   string   `json:"text"`
 	Images []string `json:"images,omitempty"`
 }
+
+type PushRecipient struct {
+	ID       int64  `json:"id"`
+	Kind     string `json:"kind"`
+	TargetID string `json:"target_id"`
+	Enabled  bool   `json:"enabled"`
+}
+
+// ProtocolRejected excludes transport, permission and account risk failures.
+func ProtocolRejected(code int) bool {
+	return code == 100 || code == 200 || code == 1200 || code == 1400 || code == 1404 || code == 1405 || code == 10002 || code == 10003
+}
+
+func ForwardTextParams(target PushRecipient, text string) (string, map[string]any) {
+	return TextReply(Message{Kind: target.Kind, Actor: target.TargetID, Group: target.TargetID}, text)
+}
+
 type ForwardRequest struct {
 	IdempotencyKey string        `json:"idempotency_key,omitempty"`
 	Kind           string        `json:"kind"`
@@ -40,15 +58,20 @@ func (r ForwardRequest) Validate() error {
 	if len(r.Nodes) == 0 && strings.TrimSpace(r.FallbackText) == "" {
 		return errors.New("请提供转发节点或 fallback_text 文本")
 	}
+	images := 0
 	for _, n := range r.Nodes {
+		images += len(n.Images)
+		if images > 15 {
+			return errors.New("每次推送最多 15 张图片")
+		}
 		if strings.TrimSpace(n.Text) == "" && len(n.Images) == 0 {
 			return errors.New("转发节点不能只有名称而没有内容")
 		}
 		for _, image := range n.Images {
 			if strings.HasPrefix(image, "base64://") {
 				data, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(image, "base64://"))
-				if err != nil || len(data) == 0 {
-					return errors.New("图片 base64 数据无效")
+				if err != nil || len(data) == 0 || len(data) > 2<<20 {
+					return errors.New("图片 base64 数据无效或超过 2 MiB")
 				}
 				continue
 			}
@@ -59,6 +82,25 @@ func (r ForwardRequest) Validate() error {
 		}
 	}
 	return nil
+}
+
+// SplitForwardNodes preserves order and content, including an oversized single
+// node. Image bodies and URLs do not count towards the visible text budget.
+func SplitForwardNodes(nodes []ForwardNode) [][]ForwardNode {
+	var batches [][]ForwardNode
+	start, runes, bytes, images := 0, 0, 0, 0
+	for i, n := range nodes {
+		r, b, im := utf8.RuneCountInString(n.Text)+utf8.RuneCountInString(n.Name), len(n.Text)+len(n.Name), len(n.Images)
+		if i > start && (runes+r > 3200 || bytes+b > 9000 || i-start >= 14 || images+im > 6) {
+			batches = append(batches, nodes[start:i])
+			start, runes, bytes, images = i, 0, 0, 0
+		}
+		runes, bytes, images = runes+r, bytes+b, images+im
+	}
+	if start < len(nodes) {
+		batches = append(batches, nodes[start:])
+	}
+	return batches
 }
 
 // ForwardParams constructs the protocol payload only; it never downloads images

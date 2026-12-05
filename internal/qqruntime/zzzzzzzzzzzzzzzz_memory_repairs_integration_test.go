@@ -299,22 +299,21 @@ func TestMemoryRepairFactsPrecedeStructuredNavigation(t *testing.T) {
 			}
 		}
 		body := evidence.String()
-		if len(body) > 3400 || !utf8.ValidString(body) || !strings.Contains(body, "分层回忆") {
+		if len(body) > 6400 || !utf8.ValidString(body) || !strings.Contains(body, "分层回忆") {
 			t.Fatalf("invalid context budget or missing navigation, graph=%t bytes=%d", graph, len(body))
 		}
-		for n := 1; n <= 8; n++ {
-			if !strings.Contains(body, fmt.Sprintf("CORE_RESTAURANT_%d", n)) {
-				t.Fatalf("structured navigation displaced an atomic fact, graph=%t fact=%d", graph, n)
-			}
+		if n := strings.Count(body, "CORE_RESTAURANT_"); n != 5 {
+			t.Fatalf("independent L1 quota: %d", n)
 		}
-		if f.n(`SELECT count(*) FROM memory_dependencies WHERE kind='turn' AND derived_id=$1 AND resource_kind='memory'`, turn.ID) != 8 {
-			t.Fatal("prompt facts lost their dependencies")
+		if f.n(`SELECT count(*) FROM memory_dependencies WHERE kind='turn' AND derived_id=$1 AND resource_kind='memory'`, turn.ID) != 5 {
+			t.Fatal("prompt dependencies do not match injected facts")
 		}
 		f.finish(turn, "")
 	}
-	if f.n(`SELECT count(*) FROM user_memories WHERE source_id=$1 AND id=ANY($2::bigint[]) AND hits=2`, f.s.SourceID, ids) != 8 {
-		t.Fatal("prompt facts lost their hit counts")
+	if f.n(`SELECT coalesce(sum(hits),0) FROM user_memories WHERE source_id=$1 AND id=ANY($2::bigint[])`, f.s.SourceID, ids) != 10 {
+		t.Fatal("hit counts include facts not injected")
 	}
+
 }
 
 func TestMemoryRepairCrossMonthQueryKeepsCurrentFacts(t *testing.T) {

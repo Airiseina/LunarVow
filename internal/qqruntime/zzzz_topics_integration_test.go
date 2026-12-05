@@ -123,114 +123,69 @@ func TestA6GroupTopicsAndContext(t *testing.T) {
 	}
 
 	plan := put(group, "1601", "", "计划星露谷联机，周三晚上八点")
-	download := put(group, "1602", "", "下载速度掉到五兆")
 	planTopic, _ := topic(plan)
-	downloadTopic, _ := topic(download)
-	if planTopic == "" || downloadTopic == "" || planTopic == downloadTopic {
-		t.Fatal("independent topics were not created")
+	turn, body := read()
+	if !strings.Contains(body, "星露谷联机") {
+		t.Fatal(body)
 	}
-	if ok, err := ledger.AcceptChat(ctx, plan, policy, store.ChatIngress{}); ok || err != nil {
-		t.Fatalf("topic input replay accepted: %v", err)
+	finish(turn, "旧联机回执：周四晚上八点", "19611")
+	next := put(group, "1602", "", "下载速度掉到五兆")
+	if id, basis := topic(next); id != planTopic || basis != "continuity" {
+		t.Fatalf("same actor continuity %s %s", id, basis)
 	}
-	turn, prompt := read()
-	if turn.Watermark != 1 || !strings.Contains(prompt, "星露谷联机") || strings.Contains(prompt, "下载速度") {
-		t.Fatalf("two topics mixed in first turn: %q", prompt)
-	}
-	finish(turn, "旧联机回执：改到周四晚上八点", "19611")
-	turn, prompt = read()
-	if !strings.Contains(prompt, "下载速度") || strings.Contains(prompt, "星露谷") || strings.Contains(prompt, "旧联机回执") {
-		t.Fatalf("two topics mixed in second turn: %q", prompt)
-	}
-	finish(turn, "下载检查已记录", "19612")
-
-	mixed := put(group, "1603", "", "星露谷联机和下载速度一起说说？")
-	if id, _ := topic(mixed); id != "" {
-		t.Fatal("ambiguous message should be unclassified")
-	}
-	turn, prompt = read()
-	if strings.Contains(prompt, "旧联机回执") || strings.Contains(prompt, "下载检查已记录") {
-		t.Fatalf("unclassified turn borrowed context: %q", prompt)
+	turn, body = read()
+	if !strings.Contains(body, "星露谷联机") || !strings.Contains(body, "下载速度") {
+		t.Fatal("hot ping-pong lost history", body)
 	}
 	finish(turn, "", "")
-
-	board := put(group, "1604", "", "桌游聚会需要准备道具")
-	more := put(group, "1605", "", "补充一下：带两副骰子")
-	if id, basis := topic(more); basis != "supplement" || id == "" {
-		t.Fatal("adjacent supplement was not associated")
-	} else if want, _ := topic(board); id != want {
-		t.Fatal("supplement attached to wrong topic")
-	}
-	turn, prompt = read()
-	if turn.Watermark != 5 || !strings.Contains(prompt, "桌游聚会") || !strings.Contains(prompt, "两副骰子") {
-		t.Fatalf("supplement was not merged: %q", prompt)
-	}
-	finish(turn, "", "")
-
-	if _, err := pool.Exec(ctx, `UPDATE events SET received_at=received_at-interval '1 hour' WHERE source_id=$1 AND dedup_key=$2`,
-		ledger.SourceID, plan.DedupKey); err != nil {
+	// Archive both sides of the exchange; the hot query must read the cold bot reply.
+	_, err = pool.Exec(ctx, `INSERT INTO conversation_replies_cold(action_id,event_id,segments) SELECT a.id,a.event_id,o.payload->'message' FROM actions a JOIN outbox o ON o.action_id=a.id WHERE a.source_id=$1 AND o.platform_message_id='19611'`, ledger.SourceID)
+	if err != nil {
 		t.Fatal(err)
 	}
-	resume := put(group, "1606", "19611", "后来改到哪天了？")
+	_, err = pool.Exec(ctx, `UPDATE outbox o SET payload=jsonb_set(payload,'{message}','[]') FROM actions a WHERE a.id=o.action_id AND a.source_id=$1 AND o.platform_message_id='19611'`, ledger.SourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Age the original text into cold storage; an explicit quote still resolves it.
+	_, err = pool.Exec(ctx, `INSERT INTO conversation_messages_cold(event_id,text_body,segments) SELECT event_id,text_body,segments FROM qq_messages WHERE event_id=(SELECT id FROM events WHERE source_id=$1 AND dedup_key=$2) ON CONFLICT DO NOTHING`, ledger.SourceID, plan.DedupKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = pool.Exec(ctx, `UPDATE qq_messages SET text_body='',segments='[]' WHERE event_id=(SELECT id FROM events WHERE source_id=$1 AND dedup_key=$2)`, ledger.SourceID, plan.DedupKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = pool.Exec(ctx, `UPDATE events SET received_at=received_at-interval '1 hour' WHERE source_id=$1`, ledger.SourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resume := put(group, "1603", "19611", "后来改到哪天了？")
 	if id, basis := topic(resume); id != planTopic || basis != "reference" {
-		t.Fatal("old reply did not recover its topic")
+		t.Fatal("confirmed bot reference", id, basis)
 	}
-	turn, prompt = read()
-	if !strings.Contains(prompt, "较早的同话题摘录") || !strings.Contains(prompt, "旧联机回执：改到周四") ||
-		!strings.Contains(prompt, "星露谷联机") || strings.Contains(prompt, "下载检查已记录") {
-		t.Fatalf("cold recovery used wrong context: %q", prompt)
-	}
-	finish(turn, "", "")
-
-	cross := put("19609", "1607", "19611", "后来改到哪天了？")
-	if id, _ := topic(cross); id != "" {
-		t.Fatal("foreign group reference attached to a topic")
-	}
-	turn, prompt = read()
-	if strings.Contains(prompt, "联机") {
-		t.Fatalf("foreign group obtained old context: %q", prompt)
+	turn, body = read()
+	if !strings.Contains(body, "星露谷联机") || !strings.Contains(body, "旧联机回执") {
+		t.Fatal("cold topology lost original", body)
 	}
 	finish(turn, "", "")
-
-	if _, err := pool.Exec(ctx, `INSERT INTO memory_hidden_events(event_id)
-	  SELECT id FROM events WHERE source_id=$1 AND dedup_key=$2`, ledger.SourceID, plan.DedupKey); err != nil {
+	cross := put("19609", "1604", "19611", "后来改到哪天了？")
+	if id, basis := topic(cross); id == "" || id == planTopic || basis != "start" {
+		t.Fatal("foreign quote should seed its own topic", id, basis)
+	}
+	turn, body = read()
+	if strings.Contains(body, "星露谷") {
+		t.Fatal("cross-thread history", body)
+	}
+	finish(turn, "", "")
+	_, err = pool.Exec(ctx, `INSERT INTO memory_hidden_events(event_id) SELECT id FROM events WHERE source_id=$1 AND dedup_key=$2`, ledger.SourceID, plan.DedupKey)
+	if err != nil {
 		t.Fatal(err)
 	}
-	hidden := put(group, "1608", "19611", "后来改到哪天了？")
-	if id, _ := topic(hidden); id != "" {
-		t.Fatal("hidden source was used to resolve its reply")
-	}
-	turn, prompt = read()
-	if strings.Contains(prompt, "星露谷联机") || strings.Contains(prompt, "旧联机回执") {
-		t.Fatalf("hidden source came back through a reference: %q", prompt)
-	}
-	finish(turn, "", "")
-
-	old := message(group, "1609", "", "旧版入库的地图关卡记录")
-	if ok, err := ledger.Accept(ctx, old, policy); err != nil || !ok {
-		t.Fatalf("accept legacy message: %v", err)
-	}
-	if id, _ := topic(old); id != "" {
-		t.Fatal("legacy input should initially have no topic")
-	}
-	legacyRef := put(group, "1610", "1609", "当时是哪个关卡？")
-	if id, _ := topic(old); id == "" {
-		t.Fatal("verified legacy message did not seed a topic")
-	} else if ref, basis := topic(legacyRef); ref != id || basis != "reference" {
-		t.Fatal("legacy reference did not preserve its original thread")
-	}
-	turn, prompt = read()
-	if !strings.Contains(prompt, "旧版入库的地图关卡记录") || strings.Contains(prompt, "下载检查已记录") {
-		t.Fatalf("legacy recovery used wrong context: %q", prompt)
-	}
-	finish(turn, "", "")
-
-	matched := put(group, "1611", "", "下载速度为什么忽然恢复？")
-	if id, basis := topic(matched); id != downloadTopic || basis != "term_match" {
-		t.Fatal("unique term match did not continue the topic")
-	}
-	turn, prompt = read()
-	if !strings.Contains(prompt, "下载速度掉到五兆") || strings.Contains(prompt, "桌游聚会") {
-		t.Fatalf("term match used wrong context: %q", prompt)
+	put(group, "1605", "19611", "后来改到哪天了？")
+	turn, body = read()
+	if strings.Contains(body, "星露谷联机") || strings.Contains(body, "旧联机回执") {
+		t.Fatal("forgotten quoted source", body)
 	}
 	finish(turn, "", "")
 }

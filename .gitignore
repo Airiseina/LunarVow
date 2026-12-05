@@ -11,7 +11,8 @@
 /web/dist/app.html
 /.agents/
 /local_memeval/
-/docs/
+/docs/*
+!/docs/plugin-protocol.md
 /AGENTS.md
 /README.md
 /CHANGELOG.md

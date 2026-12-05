@@ -528,9 +528,17 @@ func TestA3ChatAndModelConfiguration(t *testing.T) {
 				}
 			}
 		}
+		if strings.HasPrefix(current, "[") {
+			if _, body, ok := strings.Cut(current, "]: "); ok {
+				current = body
+			}
+		}
 		switch current {
 		case "hold":
-			started <- struct{}{}
+			select {
+			case started <- struct{}{}:
+			default:
+			}
 			select {
 			case <-r.Context().Done():
 				return
@@ -642,7 +650,7 @@ func TestA3ChatAndModelConfiguration(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		qqruntime.Runtime{Client: wire, Pool: pool, Policy: qq.NewPolicy("10001", nil), Log: log, Chat: gateway}.Run(runtimeCtx)
+		qqruntime.Runtime{Client: wire, Pool: pool, Policy: qq.NewPolicy("10001", nil), AdminID: "20001", Log: log, Chat: gateway}.Run(runtimeCtx)
 	}()
 	defer func() { stop(); <-done }()
 	eventually(t, "A3 OneBot ready", wire.Ready)
@@ -673,7 +681,7 @@ func TestA3ChatAndModelConfiguration(t *testing.T) {
 	}
 	push(7103, 30701, 20002, "停止回复")
 	// Another member's request cannot cancel the first member's generation.
-	push(7105, 30701, 20001, "停止回复")
+	f.push(map[string]any{"post_type": "message", "message_type": "private", "sub_type": "friend", "self_id": 10001, "user_id": 20001, "message_id": 7105, "time": time.Now().Unix(), "message": "/bot stop group 30701"})
 	replied("30701", "回复：model-a")
 	eventually(t, "own cancellation persisted", func() bool {
 		var n int

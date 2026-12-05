@@ -188,6 +188,9 @@ func (p Providers) MemoryResolver(base MemoryServices, client *http.Client) func
 				result.Reranker = remote
 			}
 		}
+		if err = p.Pool.QueryRow(ctx, `SELECT coalesce(raptor_enabled,$1),coalesce(graph_enabled,$2) FROM memory_runtime_config WHERE singleton`, result.Raptor, result.Graph).Scan(&result.Raptor, &result.Graph); err != nil {
+			return result, err
+		}
 		result.Resolve = nil
 		return result, nil
 	}

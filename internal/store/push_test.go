@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -57,9 +56,6 @@ func TestPushTargetBoundaries(t *testing.T) {
 				t.Fatal(allowed, err, q.calls)
 			}
 			if q.calls > 0 {
-				if strings.Contains(q.query, "briefing_recipients") {
-					t.Fatal("external plugin requires a briefing subscription")
-				}
 				if tc.kind == "dm" {
 					if q.args[0] != "source-1" || q.args[1] != tc.target {
 						t.Fatal(q.args)

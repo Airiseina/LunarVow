@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Activity, BookOpen, Brain, ChevronLeft, Database, FileText, LayoutDashboard, LogOut, Menu, MessageCircle, Moon, Newspaper, Puzzle, Settings2, Sparkles, ShieldCheck, Smile, Sun, Users, Workflow } from 'lucide-vue-next'
+import { Activity, BookOpen, Brain, ChevronLeft, Database, FileText, LayoutDashboard, LogOut, Menu, MessageCircle, Moon, Puzzle, Settings2, Sparkles, ShieldCheck, Smile, Sun, Users, Workflow } from 'lucide-vue-next'
 import { useSession } from './session'
 import { pages } from './router'
 const route = useRoute(), router = useRouter(), session = useSession()
 const ready = ref(false), collapsed = ref(false), dark = ref(localStorage.getItem('theme') === 'dark')
-const icons = [LayoutDashboard, Settings2, Sparkles, Activity, MessageCircle, Users, Brain, BookOpen, Smile, Workflow, Newspaper, Database, Puzzle, ShieldCheck, FileText]
+const icons = [LayoutDashboard, Settings2, Sparkles, Activity, MessageCircle, Users, Brain, BookOpen, Smile, Workflow, Database, Puzzle, ShieldCheck, FileText]
 function theme() { document.documentElement.dataset.theme = dark.value ? 'dark' : 'light'; document.documentElement.setAttribute('theme-mode', dark.value ? 'dark' : 'light'); localStorage.setItem('theme', dark.value ? 'dark' : 'light') }
 watch(dark, theme); theme()
 watch(() => route.path, () => { if (ready.value && !session.authenticated && route.path !== '/login') router.replace('/login') })

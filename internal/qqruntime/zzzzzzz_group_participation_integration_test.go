@@ -34,12 +34,12 @@ type participationModel struct{ calls atomic.Int32 }
 func (m *participationModel) Generate(_ context.Context, _ model.Target, messages []model.Message, _ int) (model.Result, error) {
 	m.calls.Add(1)
 	for _, m := range messages {
-		if strings.TrimPrefix(m.Text, "["+m.Speaker+"]: ") == "哈哈" {
+		if dialogueText(m) == "哈哈" {
 			return model.Result{}, model.Failure{Code: "unrelated_message_in_context"}
 		}
 	}
 	last := messages[len(messages)-1]
-	if strings.TrimPrefix(last.Text, "["+last.Speaker+"]: ") == movieQuestion {
+	if dialogueText(last) == movieQuestion {
 		return model.Result{Text: movieReply}, nil
 	}
 	return model.Result{Text: "保持沉默"}, nil
@@ -128,6 +128,12 @@ func TestA6ProactiveGroupReplyOverOneBot(t *testing.T) {
 		var count int
 		return pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE source_id=$1 AND qq_observed`, ledger.SourceID).Scan(&count) == nil && count == 2
 	})
+	if _, err := pool.Exec(ctx, `UPDATE events SET received_at=now()-interval '10 seconds' WHERE source_id=$1 AND qq_observed`, ledger.SourceID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE qq_group_activity SET next_check_at=now() WHERE thread_id IN(SELECT id FROM threads WHERE group_id=$1)`, group); err != nil {
+		t.Fatal(err)
+	}
 	eventuallyWithin(t, 16*time.Second, "confirmed proactive reply to the unmentioned question", func() bool {
 		var confirmed bool
 		return pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM actions a JOIN outbox o ON o.action_id=a.id
@@ -140,7 +146,7 @@ func TestA6ProactiveGroupReplyOverOneBot(t *testing.T) {
 		t.Fatalf("expected one group chat call, got %d after negative/low-score events", generator.calls.Load())
 	}
 	if len(sent) != 1 || sent[0].Action != "send_group_msg" || string(sent[0].Params["group_id"]) != group ||
-		!strings.Contains(string(sent[0].Params["message"]), movieReply) {
+		!strings.Contains(string(sent[0].Params["message"]), strings.TrimSuffix(movieReply, "。")) {
 		t.Fatalf("unexpected outbound actions: %#v", sent)
 	}
 }

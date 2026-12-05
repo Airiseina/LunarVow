@@ -34,18 +34,22 @@ func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time, ignoreWindo
 	}
 
 	manual := len(ignoreWindow) > 0 && ignoreWindow[0]
+	daytime := len(ignoreWindow) > 1 && ignoreWindow[1]
 	if _, inside := memory.NightWindow(now); !inside && !manual {
 		return false, nil
 	}
 	rsiProgress := false
-	if s.RSI != nil {
+	if s.RSI != nil && !daytime {
 		var err error
 		rsiProgress, err = s.RSI.RunBatch(ctx, s.SourceID, now, manual)
 		if err != nil && ctx.Err() == nil {
 			slog.WarnContext(ctx, "夜间回复评判延后", "code", "rsi_batch_incomplete")
 		}
 	}
-	progress, err := s.stageTrajectories(ctx, now)
+	progress, err := false, error(nil)
+	if !daytime {
+		progress, err = s.stageTrajectories(ctx, now)
+	}
 	progress = progress || rsiProgress
 	if err != nil {
 		return false, err
@@ -54,12 +58,14 @@ func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time, ignoreWindo
 		return progress, nil
 	}
 	// Revisit decay in bounded batches even if a quiet scope receives no new facts.
-	if _, err = s.Pool.Exec(ctx, `WITH due AS (
+	if !daytime {
+		if _, err = s.Pool.Exec(ctx, `WITH due AS (
 		SELECT w.scope_key FROM memory_watermarks w WHERE w.source_id=$1 AND w.next_review_at<=$2 AND w.compressed=w.generation
 		AND EXISTS(SELECT FROM user_memories m WHERE m.source_id=w.source_id AND m.scope_key=w.scope_key AND m.active AND m.external_allowed)
 		ORDER BY w.next_review_at LIMIT 1 FOR UPDATE SKIP LOCKED)
 		UPDATE memory_watermarks w SET generation=generation+1,next_review_at='infinity' FROM due WHERE w.source_id=$1 AND w.scope_key=due.scope_key`, s.SourceID, now); err != nil {
-		return progress, err
+			return progress, err
+		}
 	}
 	j := memoryJob{}
 	if s.Memory.Encoder != nil {
@@ -71,6 +77,9 @@ func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time, ignoreWindo
 		   ELSE 'graph' END AS kind
 		FROM memory_watermarks w WHERE source_id=$1 AND (lease_until IS NULL OR lease_until<=clock_timestamp()) AND retry_at<=clock_timestamp()
 		AND (compressed<>generation OR vector_space<>$2 OR ($3 AND raptor<>generation) OR ($4 AND graph<>generation))
+ AND (NOT $5 OR (dirty_count>=5 AND coalesce(last_compressed_at,'-infinity')<=now()-interval '2 hours')
+ OR (compressed=generation AND last_compressed_at>=now()-interval '10 minutes')
+ OR (compressed<>generation AND NOT EXISTS(SELECT FROM user_persona_nav n WHERE n.source_id=w.source_id AND n.scope_key=w.scope_key)))
 		AND NOT EXISTS(SELECT FROM user_memories m LEFT JOIN qq_relations r ON r.source_id=m.source_id AND r.actor_id=m.subject
 		  WHERE m.source_id=w.source_id AND m.scope_key=w.scope_key AND m.active AND m.external_allowed AND m.visibility<>'BOT_PUBLIC'
 		  AND (coalesce(r.score,0)<60 OR EXISTS(SELECT FROM qq_group_activity g WHERE g.thread_id=m.thread_id AND g.score<0)))
@@ -79,7 +88,7 @@ func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time, ignoreWindo
 		FROM pick p WHERE w.source_id=p.source_id AND w.scope_key=p.scope_key
 		RETURNING w.scope_key,w.generation,w.fence,p.kind)
 	SELECT c.scope_key,c.generation,c.fence,c.kind FROM claimed c`,
-		s.SourceID, j.space, s.Memory.Raptor && j.space != "", s.Memory.Graph && j.space != "").Scan(&j.scope, &j.generation, &j.fence, &j.kind)
+		s.SourceID, j.space, s.Memory.Raptor && j.space != "", s.Memory.Graph && j.space != "", daytime).Scan(&j.scope, &j.generation, &j.fence, &j.kind)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return progress, nil
 	}
@@ -282,6 +291,11 @@ func (s *QQStore) buildMemory(ctx context.Context, now time.Time, j memoryJob) e
 			if _, err = tx.Exec(ctx, `INSERT INTO memory_graph_edges VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(source_id,scope_key,head,relation,tail) DO NOTHING`, s.SourceID, j.scope, generation, e.Head, e.Relation, e.Tail, e.Evidence); err != nil {
 				return err
 			}
+		}
+	}
+	if j.kind == "base" {
+		if _, err = tx.Exec(ctx, `UPDATE memory_watermarks SET dirty_count=0,last_compressed_at=now() WHERE source_id=$1 AND scope_key=$2`, s.SourceID, j.scope); err != nil {
+			return err
 		}
 	}
 	update := map[string]string{"base": `compressed=generation,raptor=0,graph=0,vector_space=$3,

@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"lunarvow/internal/memory"
+	"lunarvow/internal/memory/retriever"
+	"math"
+	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -112,6 +116,9 @@ func (s *QQStore) ClaimTurn(ctx context.Context, worker string, allowProactive .
 			return nil, err
 		}
 	}
+	if err = tx.QueryRow(ctx, `SELECT coalesce(c.text_body,q.text_body),q.sender_name,coalesce(q.reply_to_message_id,'') FROM events e JOIN qq_messages q ON q.event_id=e.id LEFT JOIN conversation_messages_cold c ON c.event_id=e.id WHERE e.thread_id=$1 AND e.seq=$2`, t.Thread, t.Watermark).Scan(&t.Message.Text, &t.Message.DisplayName, &t.Message.ReplyID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
 	if err = tx.QueryRow(ctx, `INSERT INTO turns(thread_id,input_event_id,input_actor,input_watermark,status,lease_owner,lease_until,fence,deadline_at)
         VALUES($1,$2,$3,$4,'running',$5,now()+interval '55 seconds',1,$6) RETURNING id::text`,
 		t.Thread, t.Event, firstActor, t.Watermark, worker, t.Deadline).Scan(&t.ID); err != nil {
@@ -125,6 +132,7 @@ func (s *QQStore) ClaimTurn(ctx context.Context, worker string, allowProactive .
 }
 
 type historyWindow struct {
+	trajectories                []DiagnosticTrajectory
 	messages                    []model.Message
 	firstSeq                    int64
 	hasQuote                    bool
@@ -132,12 +140,16 @@ type historyWindow struct {
 	triggerText, triggerSpeaker string
 }
 
-func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64) (historyWindow, error) {
+func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64, includeLatestReply ...bool) (historyWindow, error) {
 	cutoff := t.received.Add(-topicWarmWindow)
 	if t.Message.Kind == "group" {
 		cutoff = t.received.Add(-10 * time.Minute)
 	}
-	limit := 12
+	limit := 16
+	if t.Message.Kind == "dm" {
+		limit = 20
+		cutoff = time.Unix(0, 0)
+	}
 	opener := t.Proactive && t.Message.Kind == "dm"
 	if opener {
 		cutoff = t.received.AddDate(0, -1, 0)
@@ -145,18 +157,36 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 	if coldBefore > 0 || opener {
 		limit = 6
 	}
-	rows, err := s.Pool.Query(ctx, `WITH entries AS (
+	rows, err := s.Pool.Query(ctx, `WITH RECURSIVE topology(event_id,depth,path) AS (
+ SELECT $5::uuid,0,ARRAY[$5::uuid]
+ UNION ALL
+ SELECT ref.event_id,walk.depth+1,walk.path||ref.event_id FROM topology walk
+ JOIN qq_messages q ON q.event_id=walk.event_id LEFT JOIN qq_topic_members tm ON tm.event_id=q.event_id
+ LEFT JOIN conversation_messages_cold cold ON cold.event_id=q.event_id
+ CROSS JOIN LATERAL (
+  SELECT tm.quoted_event_id AS event_id WHERE tm.quoted_event_id IS NOT NULL
+  UNION SELECT original.id FROM qq_messages target JOIN events original ON original.id=target.event_id
+   WHERE target.platform_message_id=q.reply_to_message_id AND original.thread_id=$2 AND original.source_id=$1
+  UNION SELECT a.event_id FROM message_anchors anchor JOIN outbox o ON o.platform_message_id=anchor.platform_message_id
+   JOIN actions a ON a.id=o.action_id WHERE anchor.thread_id=$2 AND anchor.source_id=$1 AND anchor.platform_message_id=q.reply_to_message_id AND o.status='confirmed'
+ ) ref WHERE walk.depth<5 AND NOT ref.event_id=ANY(walk.path)
+), social AS (
+ SELECT e.id FROM events e JOIN qq_messages q ON q.event_id=e.id
+ JOIN qq_messages trigger ON trigger.event_id=$5
+ WHERE $4 AND e.thread_id=$2 AND e.received_at>=$15::timestamptz-interval '5 minutes' AND e.seq<=$3
+ AND (q.segments @> jsonb_build_array(jsonb_build_object('type','at','data',jsonb_build_object('qq',$14::text)))
+ OR (EXISTS(SELECT FROM jsonb_array_elements(trigger.segments) seg WHERE seg->>'type'='at' AND seg#>>'{data,qq}'=e.actor_id AND e.actor_id<>$17::text)))
+), entries AS (
         SELECT e.seq,0 AS offset_order,'user' AS role,
             CASE WHEN btrim(q.text_body)='' AND q.segments @> '[{"type":"image"}]' THEN '[图片]' ELSE left(q.text_body,1600) END AS body,
             e.id AS event_id,NULL::uuid AS action_id,tm.topic_id,e.received_at
         FROM events e JOIN LATERAL (
-          SELECT hot.text_body,hot.segments FROM qq_messages hot WHERE hot.event_id=e.id AND (($10::bigint=0 AND NOT $12) OR hot.text_body<>'' OR hot.segments<>'[]')
-          UNION ALL SELECT cold.text_body,cold.segments FROM conversation_messages_cold cold WHERE ($10::bigint>0 OR $12) AND cold.event_id=e.id
+          SELECT hot.text_body,hot.segments FROM qq_messages hot WHERE hot.event_id=e.id AND (hot.text_body<>'' OR hot.segments<>'[]')
+          UNION ALL SELECT cold.text_body,cold.segments FROM conversation_messages_cold cold WHERE cold.event_id=e.id AND NOT EXISTS(SELECT FROM qq_messages hot WHERE hot.event_id=e.id AND (hot.text_body<>'' OR hot.segments<>'[]'))
         ) q ON true
         LEFT JOIN qq_topic_members tm ON tm.event_id=e.id
-        WHERE e.source_id=$1 AND e.thread_id=$2 AND (e.seq<=$3 OR ($13 AND e.qq_observed AND e.seq<=(SELECT checked_through FROM qq_group_activity WHERE thread_id=$2))) AND (NOT e.qq_observed OR $4 OR e.id=$5)
+        WHERE e.source_id=$1 AND e.thread_id=$2 AND e.seq<=$3 AND $13::boolean IS NOT NULL AND (NOT e.qq_observed OR $4 OR e.id=$5)
         AND (btrim(q.text_body,E' \t\r\n')<>'' OR q.segments @> '[{"type":"image"}]')
-        AND ($4 OR $12 OR e.id=$5 OR (NOT $4 AND $6='' AND tm.topic_id IS NULL) OR tm.topic_id=NULLIF($6,'')::uuid)
         AND NOT EXISTS(SELECT 1 FROM memory_hidden_events mh WHERE mh.event_id=e.id)
         AND (NOT EXISTS(SELECT 1 FROM event_assignments a WHERE a.event_id=e.id AND a.handler<>'chat')
           OR EXISTS(SELECT 1 FROM tickets k JOIN actions a ON a.ticket_id=k.id JOIN outbox o ON o.action_id=a.id
@@ -167,22 +197,16 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
         JOIN threads th ON th.id=tr.thread_id
         JOIN events first ON first.id=tr.input_event_id LEFT JOIN qq_topic_members tm ON tm.event_id=first.id
         JOIN actions a ON a.turn_id=tr.id JOIN outbox o ON o.action_id=a.id
-        LEFT JOIN conversation_replies_cold c ON ($10>0 OR $12) AND c.action_id=a.id
-        WHERE tr.thread_id=$2 AND a.source_id=$1 AND tr.input_watermark<$3 AND o.status='confirmed'
+        LEFT JOIN conversation_replies_cold c ON c.action_id=a.id
+        WHERE tr.thread_id=$2 AND a.source_id=$1 AND (tr.input_watermark<$3 OR ($18 AND tr.input_watermark=$3)) AND o.status='confirmed'
         AND `+validMemoryReferences+`
-        AND ($4 OR $12 OR (NOT $4 AND $6='' AND tm.topic_id IS NULL) OR tm.topic_id=NULLIF($6,'')::uuid
-			OR (NOT $4 AND first.kind='qq_dm_open' AND NOT EXISTS(SELECT FROM events newer WHERE newer.thread_id=first.thread_id AND newer.kind='qq_message' AND newer.seq>first.seq AND newer.seq<(SELECT seq FROM events WHERE id=$5))))
-        AND (o.memory_epoch IS NULL OR o.memory_epoch=memory_epoch(first.source_id,first.thread_id,first.actor_id))
-        AND NOT EXISTS(SELECT 1 FROM events e JOIN memory_hidden_events mh ON mh.event_id=e.id
-           WHERE e.thread_id=tr.thread_id AND e.seq BETWEEN first.seq AND tr.input_watermark)
+        AND NOT EXISTS(SELECT FROM memory_hidden_events mh WHERE mh.event_id=first.id)
         UNION ALL
         SELECT e.seq,1,'assistant',left(coalesce(c.segments#>>'{0,data,text}',o.payload#>>'{message,0,data,text}'),1200),
             e.id,a.id,tm.topic_id,e.received_at
         FROM tickets k JOIN events e ON e.id=k.origin_event_id JOIN actions a ON a.ticket_id=k.id JOIN outbox o ON o.action_id=a.id
-        LEFT JOIN qq_topic_members tm ON tm.event_id=e.id LEFT JOIN conversation_replies_cold c ON $10>0 AND c.action_id=a.id
-        WHERE k.thread_id=$2 AND k.source_id=$1 AND k.workflow='chat.lookup.v1' AND a.turn_id IS NULL AND e.seq<$3 AND o.status='confirmed'
-        AND ($4 OR (NOT $4 AND $6='' AND tm.topic_id IS NULL) OR tm.topic_id=NULLIF($6,'')::uuid)
-        AND (o.memory_epoch IS NULL OR o.memory_epoch=memory_epoch(e.source_id,e.thread_id,e.actor_id))
+        LEFT JOIN qq_topic_members tm ON tm.event_id=e.id LEFT JOIN conversation_replies_cold c ON c.action_id=a.id
+        WHERE k.thread_id=$2 AND k.source_id=$1 AND k.workflow='chat.lookup.v1' AND a.turn_id IS NULL AND (e.seq<$3 OR ($18 AND e.seq=$3)) AND o.status='confirmed'
         AND NOT EXISTS(SELECT 1 FROM memory_hidden_events mh WHERE mh.event_id=e.id)
         UNION ALL
         SELECT e.seq,1,'assistant',left(o.payload#>>'{message,0,data,text}',1200),e.id,a.id,NULL::uuid,e.received_at
@@ -201,32 +225,103 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
             ELSE q.sender_name||CASE WHEN EXISTS(SELECT FROM qq_messages dup JOIN events other ON other.id=dup.event_id
               WHERE other.thread_id=e.thread_id AND other.actor_id<>e.actor_id AND dup.sender_name=q.sender_name)
               THEN '·'||right(e.actor_id,4) ELSE '' END END FROM qq_messages q JOIN events e ON e.id=q.event_id WHERE e.id=chosen.event_id)
-            ELSE '' END,event_id::text FROM (
-          SELECT role,CASE WHEN $10::bigint>0 THEN left(body,140) ELSE body END AS body,seq,offset_order,quoted,event_id,action_id
+            ELSE '' END,event_id::text,received_at,
+ (event_id IN(SELECT event_id FROM topology) OR event_id IN(SELECT id FROM social) OR EXISTS(SELECT FROM events e WHERE e.id=chosen.event_id AND e.actor_id=$14 AND e.received_at>=$15::timestamptz-interval '120 seconds')),
+ coalesce(topic_id=NULLIF($6,'')::uuid,false),EXISTS(SELECT FROM events e WHERE e.id=chosen.event_id AND e.actor_id=$14),coalesce(topic_id::text,'') FROM (
+          SELECT role,CASE WHEN $10::bigint>0 THEN left(body,140) ELSE body END AS body,seq,offset_order,quoted,event_id,action_id,received_at,topic_id
           FROM marked WHERE CASE WHEN $12 THEN received_at>=$7 AND EXISTS(SELECT FROM events e WHERE e.id=marked.event_id AND `+eligibleMemoryEvent+`)
 			WHEN $10>0
             THEN topic_id=NULLIF($6,'')::uuid AND (seq<$10 OR quoted)
               AND EXISTS(SELECT 1 FROM events e WHERE e.id=marked.event_id AND `+eligibleMemoryEvent+`)
-            ELSE event_id=$5 OR received_at>=$7 END
-          ORDER BY ($13 AND event_id=$5 AND action_id IS NULL) DESC,($10>0 AND quoted) DESC,seq DESC,offset_order DESC LIMIT $11
+            ELSE event_id=$5 OR received_at>=$7 OR event_id IN (SELECT event_id FROM topology) END
+          ORDER BY (NOT $4 AND $10=0 AND NOT $12) DESC,
+ CASE WHEN NOT $4 AND $10=0 AND NOT $12 THEN seq END DESC,
+ (event_id=$5) DESC,(event_id IN (SELECT event_id FROM topology)) DESC,
+ (event_id IN (SELECT id FROM social)) DESC,
+ (EXISTS(SELECT FROM events e WHERE e.id=marked.event_id AND e.actor_id=$14 AND e.received_at>=$15::timestamptz-interval '120 seconds')) DESC,
+ (0.35*CASE WHEN topic_id=NULLIF($6,'')::uuid THEN 1 ELSE 0 END+
+  0.20*CASE WHEN EXISTS(SELECT FROM events e WHERE e.id=marked.event_id AND e.actor_id=$14) THEN 1 ELSE 0 END+
+  0.25*exp(-greatest(0,extract(epoch FROM ($15::timestamptz-received_at)))/900)+
+  0.20*CASE WHEN strpos(lower(body),lower($16))>0 THEN 1 ELSE 0 END) DESC,
+ seq DESC,offset_order DESC LIMIT $11
         ) chosen ORDER BY seq DESC,offset_order DESC`,
 		s.SourceID, t.Thread, t.Watermark, t.Message.Kind == "group", t.Event, t.topic.topicID, cutoff,
-		t.topic.eventID, t.topic.actionID, coldBefore, limit, opener, t.Proactive && t.Message.Kind == "group")
+		t.topic.eventID, t.topic.actionID, coldBefore, func() int {
+			if t.Message.Kind == "group" && coldBefore == 0 {
+				return 48
+			}
+			return limit
+		}(), opener, t.Proactive && t.Message.Kind == "group", t.Message.Actor, t.received, t.Message.Text, s.Account, len(includeLatestReply) > 0 && includeLatestReply[0])
 	if err != nil {
 		return historyWindow{}, err
 	}
 	defer rows.Close()
-	var window historyWindow
-	remaining := 9000
+
+	type candidate struct {
+		topic                                       string
+		m                                           model.Message
+		seq                                         int64
+		quoted, trigger, hard, sameTopic, sameActor bool
+		score                                       float64
+	}
+	var candidates []candidate
+	var docs []memory.Fact
+	query := t.Message.Text
 	for rows.Next() {
-		var m model.Message
-		var seq int64
-		var quoted, trigger bool
-		if err = rows.Scan(&m.Role, &m.Text, &seq, &quoted, &trigger, &m.Speaker, &m.EventID); err != nil {
+		var c candidate
+		if err = rows.Scan(&c.m.Role, &c.m.Text, &c.seq, &c.quoted, &c.trigger, &c.m.Speaker, &c.m.EventID, &c.m.Timestamp, &c.hard, &c.sameTopic, &c.sameActor, &c.topic); err != nil {
 			return historyWindow{}, err
 		}
+		c.m.OriginalText = c.m.Text
+		if c.trigger {
+			query = c.m.Text
+		}
+		candidates = append(candidates, c)
+		docs = append(docs, memory.Fact{ID: int64(len(candidates)), Body: c.m.Text})
+	}
+	if err = rows.Err(); err != nil {
+		return historyWindow{}, err
+	}
+	if t.Message.Kind == "group" && coldBefore == 0 {
+		lexical := map[int64]float64{}
+		for _, v := range retriever.KeywordScores(query, docs) {
+			lexical[v.ID] = v.Score / (1 + v.Score)
+		}
+		for i := range candidates {
+			c := &candidates[i]
+			c.score = .25*math.Exp(-max(0, t.received.Sub(c.m.Timestamp).Seconds())/900) + .20*lexical[int64(i+1)]
+			if c.sameActor {
+				c.score += .20
+			}
+			if c.sameTopic {
+				c.score += .35
+			}
+		}
+		sort.SliceStable(candidates, func(i, j int) bool {
+			a, b := candidates[i], candidates[j]
+			if a.trigger != b.trigger {
+				return a.trigger
+			}
+			if a.hard != b.hard {
+				return a.hard
+			}
+			return a.score > b.score
+		})
+		candidates = candidates[:min(limit, len(candidates))]
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		a, b := candidates[i], candidates[j]
+		if a.seq != b.seq {
+			return a.seq > b.seq
+		}
+		return a.m.Role == "assistant" && b.m.Role != "assistant"
+	})
+	var window historyWindow
+	remaining := 9000
+	for _, c := range candidates {
+		m := c.m
 		if m.Speaker != "" {
-			m.Text = "[" + m.Speaker + "]: " + m.Text
+			m.Text = "[" + m.Speaker + " " + m.Timestamp.In(beijing).Format("15:04") + "]: " + m.Text
 		}
 		if len(m.Text) > remaining {
 			break
@@ -234,16 +329,27 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 		remaining -= len(m.Text)
 		m.Kind = "dialogue"
 		window.messages = append(window.messages, m)
-		window.firstSeq = seq
-		window.hasQuote = window.hasQuote || quoted
-		if trigger {
+		window.trajectories = append(window.trajectories, DiagnosticTrajectory{Role: m.Role, Speaker: m.Speaker, Body: trajectoryBody(m.OriginalText, 240), ReceivedAt: m.Timestamp, Track: "main", TopicID: c.topic, InTopology: c.hard})
+		window.firstSeq = c.seq
+		window.hasQuote = window.hasQuote || c.quoted
+		if c.trigger {
 			window.hasTrigger = true
-			window.triggerText = m.Text
+			window.triggerText = m.OriginalText
 			window.triggerSpeaker = m.Speaker
 		}
 	}
 	for i, j := 0, len(window.messages)-1; i < j; i, j = i+1, j-1 {
 		window.messages[i], window.messages[j] = window.messages[j], window.messages[i]
+		window.trajectories[i], window.trajectories[j] = window.trajectories[j], window.trajectories[i]
+	}
+
+	if t.Message.Kind == "dm" {
+		for i := 1; i < len(window.messages); i++ {
+			previous, current := window.messages[i-1].Timestamp, window.messages[i].Timestamp
+			if current.Sub(previous) >= 15*time.Minute || current.In(beijing).Format("2006-01-02") != previous.In(beijing).Format("2006-01-02") {
+				window.messages[i].Text = historyTimeAnchor(current, time.Now()) + "\n" + window.messages[i].Text
+			}
+		}
 	}
 	return window, rows.Err()
 }
@@ -321,7 +427,7 @@ func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p 
 		}
 		if text == "" && meta.MediaID == 0 {
 			if stickerQuery != "" && !t.Proactive && code == "" {
-				text = "啧 图没翻到"
+				text = "图没翻到"
 			} else {
 				return tx.Commit(ctx)
 			}

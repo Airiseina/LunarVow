@@ -168,7 +168,12 @@ func (r Remote) Rank(ctx context.Context, query string, docs []string, k int) (o
 	if k < 1 || k > len(docs) || len(docs) > 32 {
 		return nil, ErrProvider
 	}
-	var reply struct{ Results []struct{ Index *int } }
+	var reply struct {
+		Results []struct {
+			Index          *int
+			RelevanceScore *float64 `json:"relevance_score"`
+		}
+	}
 	err = r.post(ctx, map[string]any{"model": r.Model, "query": query, "documents": docs, "top_n": k}, &reply)
 	if err != nil {
 		return nil, err
@@ -183,6 +188,9 @@ func (r Remote) Rank(ctx context.Context, query string, docs []string, k int) (o
 			return nil, ErrProvider
 		}
 		seen[*v.Index] = true
+		if v.RelevanceScore != nil && *v.RelevanceScore < .20 {
+			continue
+		}
 		out = append(out, *v.Index)
 	}
 	return out, nil

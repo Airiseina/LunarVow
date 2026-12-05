@@ -328,20 +328,15 @@ func TestPhaseOnePrivateTopicReferences(t *testing.T) {
 		}
 		return body.String()
 	}
-	if body := prompt(x); !strings.Contains(body, "星露谷") || strings.Contains(body, "音乐节") {
+	if body := prompt(x); !strings.Contains(body, "星露谷") || !strings.Contains(body, "音乐节") {
 		t.Fatalf("mixed pending private topics: %s", body)
 	}
 	f.finish(x, "周四再联机")
 	f.confirm()
-	x = f.turn(false, true)
-	if body := prompt(x); !strings.Contains(body, "音乐节") || strings.Contains(body, "星露谷") {
-		t.Fatalf("wrong private topic: %s", body)
-	}
-	f.finish(x, "")
 	f.sql(`UPDATE events SET received_at=now()-interval '1 hour' WHERE source_id=$1`, f.s.SourceID)
 	f.receive(3, friend, "", "上次说的哪天？", false, qq.GroupRoster{}, true, "1")
 	x = f.turn(false, true)
-	if body := prompt(x); !strings.Contains(body, "星露谷") || strings.Contains(body, "音乐节") {
+	if body := prompt(x); !strings.Contains(body, "星露谷") || !strings.Contains(body, "音乐节") {
 		t.Fatalf("cold quote did not recover its own topic: %s", body)
 	}
 	f.finish(x, "")

@@ -90,11 +90,3 @@ func TestStickerPerMessageAndDailyLimits(t *testing.T) {
 		}
 	}
 }
-
-func TestExistingLocalBriefingReturnsDuplicate(t *testing.T) {
-	q := &dedupQuery{row: dedupRow{id: 42, state: "sending"}}
-	r, found, err := existingBriefing(t.Context(), q, "source", "daily-key")
-	if err != nil || !found || !r.Duplicate || r.RunID != 42 || r.State != "sending" || q.args[0] != "source" || q.args[1] != "daily-key" {
-		t.Fatal(r, found, err)
-	}
-}

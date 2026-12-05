@@ -19,7 +19,7 @@ func TestScorecardContract(t *testing.T) {
 			t.Fatal(parsed, err)
 		}
 	}
-	for _, mutate := range []func(*Scorecard){func(s *Scorecard) { s.Naturalness = 0 }, func(s *Scorecard) { s.Rhythm = 6 }, func(s *Scorecard) { s.Verdict = "suppress" }, func(s *Scorecard) { s.Scope = "public" }, func(s *Scorecard) { s.LessonKey = strings.Repeat("字", 33) }, func(s *Scorecard) { s.LessonBody = strings.Repeat("字", 121) }, func(s *Scorecard) { s.Verdict = "good" }} {
+	for _, mutate := range []func(*Scorecard){func(s *Scorecard) { s.Naturalness = 0 }, func(s *Scorecard) { s.Rhythm = 6 }, func(s *Scorecard) { s.Verdict = "suppress" }, func(s *Scorecard) { s.Scope = "public" }} {
 		s := good
 		mutate(&s)
 		raw, _ := json.Marshal(s)
@@ -39,12 +39,28 @@ func TestScorecardContract(t *testing.T) {
 		t.Fatal("invalid quick verdict")
 	}
 }
+
+func TestTolerantAssessmentStripsThinkingAndNormalizesGood(t *testing.T) {
+	raw := `<analysis>{"verdict":"bad"}</analysis><think>reasoning</think>` + "```json\n" + `{"naturalness":5,"social_timing":4,"grounding":5,"rhythm":4,"verdict":"good","scope":"global_style","lesson_key":"ignored","lesson_body":"ignored","explanation":"extra"}` + "\n```"
+	card, err := Parse(raw)
+	if err != nil || card.Scope != "none" || card.LessonKey != "" || card.LessonBody != "" {
+		t.Fatal(card, err)
+	}
+	s := Mock(Input{Signal: "negative"})
+	s.LessonKey = strings.Repeat("键", 60)
+	s.LessonBody = strings.Repeat("文", 150)
+	b, _ := json.Marshal(s)
+	card, err = Parse(string(b))
+	if err != nil || utf8.RuneCountInString(card.LessonKey) != 32 || utf8.RuneCountInString(card.LessonBody) != 120 {
+		t.Fatal(card, err)
+	}
+}
 func TestGlobalRulesKeepSpecificAdviceAndBoundCapacity(t *testing.T) {
 	var rules []Rule
 	for _, key := range []string{"反问收尾", "情绪复述", "连续感叹", "角色扮演", "机械分段", "过度赞美"} {
 		rules = append(rules, Rule{Key: key, Body: strings.Repeat("具体的风格改进", 8), Support: 3})
 	}
-	rules = append(rules, Rule{Key: "unsupported", Body: "没有三份证据", Support: 2})
+	rules = append(rules, Rule{Key: "unsupported", Body: "只有一份证据", Support: 1})
 	out := Top(rules)
 	if len(out) > 5 || len(out) == 0 {
 		t.Fatal(out)

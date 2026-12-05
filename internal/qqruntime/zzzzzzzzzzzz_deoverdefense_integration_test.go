@@ -139,14 +139,14 @@ func TestGroupTopicCooldownExpires(t *testing.T) {
 	if err := library.ImportSticker(f.ctx, "public", "", "庆祝", picture.Bytes(), false); err != nil {
 		t.Fatal(err)
 	}
-	f.finish(first, "恭喜你终于练满级了！")
+	f.finish(first, "恭喜你终于练满级了！[[sticker:庆祝]]")
 	if f.n(`SELECT count(*) FROM actions WHERE turn_id=$1 AND qq_media_id IS NOT NULL`, first.ID) != 1 {
 		t.Fatal("proactive group reply could not carry a sticker")
 	}
 	f.confirm()
 	f.receive(2, actor, group, "密码学比赛的新赛制也很有意思", false, roster, true, "1")
 	schedule()
-	f.turn(true, false)
+	f.finish(f.turn(true, true), "")
 	f.sql(`UPDATE actions SET created_at=now()-interval '31 minutes' WHERE turn_id=$1`, first.ID)
 	f.receive(3, actor, group, "官服账号还有一套新的比赛皮肤", false, roster, true, "1")
 	schedule()
@@ -297,7 +297,12 @@ func TestAutomaticStickerTagsAndPreview(t *testing.T) {
 	if response.Code != http.StatusOK || response.Header().Get("Content-Type") != "image/png" {
 		t.Fatal("preview endpoint unavailable")
 	}
-	if err = library.ImportSticker(f.ctx, "public", "", "管理员收藏", imageBytes.Bytes(), true, "管理员选择的照片"); err != nil {
+	if err = library.ImportSticker(f.ctx, "public", "", "管理员收藏", func() []byte {
+		img := image.NewRGBA(image.Rect(0, 0, 3, 3))
+		var b bytes.Buffer
+		_ = png.Encode(&b, img)
+		return b.Bytes()
+	}(), true, "管理员选择的照片"); err != nil {
 		t.Fatal(err)
 	}
 	manual, err := f.s.ClaimStickerVision(f.ctx)

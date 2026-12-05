@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -16,26 +17,25 @@ import (
 	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
 	"lunarvow/internal/trace"
-	"lunarvow/internal/worker/briefing"
 	"lunarvow/internal/worker/search"
 	"lunarvow/web"
 )
 
 type Options struct {
-	OneBot         http.Handler
-	QQSummary      func(context.Context) (qq.Summary, error)
-	Models         *ModelAdmin
-	Tasks          *store.Tasks
-	Library        *store.Library
-	Relations      *store.Relations
-	Plugins        *pluginhost.Service
-	RSI            *store.RSI
-	Personas       *store.Personas
-	Console        *store.Console
-	Trace          *trace.Ring
-	Search         *search.Fallback
-	Push           *ForwardAdmin
-	BriefingIngest func(context.Context, briefing.LocalEdition) (briefing.IngestResult, error)
+	OneBot          http.Handler
+	QQSummary       func(context.Context) (qq.Summary, error)
+	Models          *ModelAdmin
+	Tasks           *store.Tasks
+	Library         *store.Library
+	Relations       *store.Relations
+	ExternalPlugins *pluginhost.ExternalService
+	Plugins         *pluginhost.Service
+	RSI             *store.RSI
+	Personas        *store.Personas
+	Console         *store.Console
+	Trace           *trace.Ring
+	Search          *search.Fallback
+	Push            *ForwardAdmin
 }
 
 func NewHTTP(status app.StatusService, username, password string, log *slog.Logger, options ...Options) http.Handler {
@@ -64,8 +64,11 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 			return
 		}
 		timeout := 20 * time.Second
-		if c.Request.URL.Path == "/api/admin/push/forward" || c.Request.URL.Path == "/api/admin/briefing/ingest" {
-			timeout = 45 * time.Second
+		if c.Request.URL.Path == "/api/admin/push/forward" {
+			timeout = 55 * time.Second
+		}
+		if strings.HasPrefix(c.Request.URL.Path, "/api/admin/plugins/") && strings.HasSuffix(c.Request.URL.Path, "/push") {
+			timeout = 55 * time.Second
 		}
 		if c.Request.URL.Path == "/api/admin/library/upload" {
 			timeout = 28 * time.Second
@@ -77,9 +80,11 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 	})
 	api.GET("/status", func(c *gin.Context) { c.JSON(200, status.Inspect(c.Request.Context())) })
 	if len(options) > 0 {
+		if options[0].ExternalPlugins != nil {
+			registerScopedPluginAPI(router, options[0].ExternalPlugins)
+		}
 		registerConsoleAPI(api, options[0], username)
 		registerForwardPush(api, options[0].Push)
-		registerBriefingIngest(api, options[0].BriefingIngest)
 	} else {
 		registerForwardPush(api, nil)
 	}

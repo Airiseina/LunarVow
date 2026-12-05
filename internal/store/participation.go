@@ -55,8 +55,6 @@ func (s *QQStore) adminParticipation(ctx context.Context, tx pgx.Tx, m qq.Messag
 		return false, nil
 	}
 	switch words[1] {
-	case "briefing":
-		return true, s.adminBriefing(ctx, tx, m, event, thread, words)
 	case "help":
 		return true, s.participationReply(ctx, tx, m, event, thread, adminHelp)
 	case "stop":
@@ -80,7 +78,7 @@ func (s *QQStore) adminParticipation(ctx context.Context, tx pgx.Tx, m qq.Messag
 			target = words[3]
 		}
 		if len(words) < 3 || len(words) > 4 || !validTrigger(words[2]) || len(words) == 4 && target == "" {
-			return true, s.participationReply(ctx, tx, m, event, thread, "格式为 /管理 触发 记忆|群巡检|主动私聊|评判|表情巡视|简报 [主动私聊可选好友QQ]。")
+			return true, s.participationReply(ctx, tx, m, event, thread, "格式为 /管理 触发 记忆|群巡检|主动私聊|评判|表情巡视 [主动私聊可选好友QQ]。")
 		}
 		if _, err := queueAdminTrigger(ctx, tx, s.SourceID, words[2], m.Actor, event, target); err != nil {
 			return true, err

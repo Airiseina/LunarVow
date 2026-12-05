@@ -40,6 +40,9 @@ func AssembleChat(p prompt.Persona, style string, input []Message) []Message {
 			continue
 		}
 		if m.Kind == "context" {
+			if strings.Contains(m.Text, "<group_ambient") {
+				m.Text = "【群聊近期背景】\n" + m.Text
+			}
 			dynamic = append(dynamic, m.Text)
 			continue
 		}

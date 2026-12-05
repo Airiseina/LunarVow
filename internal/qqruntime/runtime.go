@@ -25,7 +25,6 @@ import (
 	"lunarvow/internal/storage"
 	"lunarvow/internal/store"
 	"lunarvow/internal/task"
-	"lunarvow/internal/worker/briefing"
 	"lunarvow/internal/worker/chat"
 	"lunarvow/internal/worker/search"
 	"lunarvow/internal/worker/sticker"
@@ -66,12 +65,6 @@ func (r Runtime) Run(ctx context.Context) {
 				ledger.Memory = r.Memory
 				ledger.Blobs = r.Blobs
 				ledger.RSI = r.RSI
-				ledger.BriefingCollector = &briefing.Collector{Lookup: r.Lookup}
-				consumer := briefing.BriefingConsumer{}
-				if r.Chat != nil {
-					consumer.Summarize = r.Chat.SummarizeBriefing
-				}
-				ledger.BriefingConsumer = consumer
 				if r.Chat != nil {
 					ledger.StickerPatrol = r.Chat.PatrolStickers
 				}
@@ -116,10 +109,9 @@ func (r Runtime) Run(ctx context.Context) {
 	go func() { defer close(senderDone); r.sendLoop(ctx, ledger) }()
 	nightDone := make(chan struct{})
 	go func() { defer close(nightDone); scheduler.RunMemory(ctx, ledger, r.Log) }()
-	chatDone := []chan struct{}{nightDone}
-	briefingDone := make(chan struct{})
-	chatDone = append(chatDone, briefingDone)
-	go func() { defer close(briefingDone); scheduler.RunBriefing(ctx, ledger, r.Log) }()
+	dayDone := make(chan struct{})
+	go func() { defer close(dayDone); scheduler.RunMemoryDay(ctx, ledger, r.Log) }()
+	chatDone := []chan struct{}{nightDone, dayDone}
 	patrolDone := make(chan struct{})
 	chatDone = append(chatDone, patrolDone)
 	go func() { defer close(patrolDone); scheduler.RunStickerPatrol(ctx, ledger, r.Log) }()
@@ -419,9 +411,6 @@ func (r Runtime) chatLoop(ctx context.Context, ledger *store.QQStore, allowProac
 }
 
 func (r Runtime) sendLoop(ctx context.Context, ledger *store.QQStore) {
-	briefingDone := make(chan struct{})
-	go func() { defer close(briefingDone); r.briefingSendLoop(ctx, ledger) }()
-	defer func() { <-briefingDone }()
 	worker := "qq:" + rand.Text()
 	for ctx.Err() == nil {
 		attempt, cancel := context.WithTimeout(ctx, 3*time.Second)

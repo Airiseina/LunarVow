@@ -1,0 +1,182 @@
+package transport
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"lunarvow/internal/pluginhost"
+	"lunarvow/internal/store"
+)
+
+func registerPluginPlatformAdmin(admin *gin.RouterGroup, s *pluginhost.ExternalService, builtins *pluginhost.Service) {
+	platform := func(c *gin.Context) pluginhost.PlatformRepository {
+		repo, err := s.Platform(c.Request.Context())
+		if err != nil {
+			pluginResult(c, nil, err)
+			return nil
+		}
+		return repo
+	}
+	admin.POST("/plugins", func(c *gin.Context) {
+		var in pluginhost.PluginConnect
+		if !apiInput(c, &in) {
+			return
+		}
+		var reserved []string
+		if builtins != nil {
+			reserved = builtins.RegisteredIDs()
+		}
+		token, sync, err := s.Connect(c.Request.Context(), in, reserved...)
+		pluginResult(c, gin.H{"plugin_token": token, "plugin_id": sync.PluginID, "sync": sync, "configuration": gin.H{"LUNARVOW_PLUGIN_ID": sync.PluginID, "LUNARVOW_PLUGIN_TOKEN": token}}, err)
+	})
+	admin.POST("/plugins/:id/token", func(c *gin.Context) {
+		repo := platform(c)
+		if repo == nil {
+			return
+		}
+		token, err := repo.RotatePluginToken(c.Request.Context(), c.Param("id"))
+		pluginResult(c, gin.H{"plugin_id": c.Param("id"), "plugin_token": token}, err)
+	})
+	admin.PUT("/plugins/:id/config", func(c *gin.Context) {
+		var values map[string]any
+		if !apiInput(c, &values) {
+			return
+		}
+		version, err := s.Configure(c.Request.Context(), c.Param("id"), values)
+		pluginResult(c, gin.H{"config_version": version}, err)
+	})
+	admin.POST("/plugins/:id/actions/:actionId", func(c *gin.Context) {
+		var payload json.RawMessage
+		if !apiInput(c, &payload) {
+			return
+		}
+		id, err := s.PluginAction(c.Request.Context(), c.Param("id"), c.Param("actionId"), payload)
+		pluginResult(c, gin.H{"command_id": id}, err)
+	})
+	admin.GET("/plugins/:id/commands", func(c *gin.Context) {
+		repo := platform(c)
+		if repo == nil {
+			return
+		}
+		v, err := repo.Commands(c.Request.Context(), c.Param("id"))
+		pluginResult(c, gin.H{"commands": v}, err)
+	})
+}
+
+func registerScopedPluginAPI(router *gin.Engine, s *pluginhost.ExternalService) {
+	api := router.Group("/api/plugins/v1", func(c *gin.Context) {
+		timeout := 20 * time.Second
+		if c.Request.URL.Path == "/api/plugins/v1/push" {
+			timeout = 55 * time.Second
+		}
+		ctx, stop := context.WithTimeout(c.Request.Context(), timeout)
+		defer stop()
+		c.Request = c.Request.WithContext(ctx)
+		bearer := strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
+		if bearer == c.GetHeader("Authorization") || bearer == "" {
+			c.AbortWithStatusJSON(401, gin.H{"error": "缺少插件 Token"})
+			return
+		}
+		repo, err := s.Platform(ctx)
+		if err != nil {
+			c.AbortWithStatusJSON(503, gin.H{"error": "插件平台不可用"})
+			return
+		}
+		id, err := repo.AuthenticatePlugin(ctx, bearer)
+		if err != nil {
+			c.AbortWithStatusJSON(401, gin.H{"error": "插件 Token 无效"})
+			return
+		}
+		if requested := c.Query("plugin_id"); requested != "" && requested != id {
+			c.AbortWithStatusJSON(403, gin.H{"error": "Token 仅限绑定的插件"})
+			return
+		}
+		c.Set("plugin_id", id)
+		c.Set("plugin_repo", repo)
+		c.Next()
+	})
+	id := func(c *gin.Context) string { return c.GetString("plugin_id") }
+	same := func(c *gin.Context, requested string) bool {
+		if requested != "" && requested != id(c) {
+			c.JSON(403, gin.H{"error": "Token 仅限绑定的插件"})
+			return false
+		}
+		return true
+	}
+	api.POST("/register", func(c *gin.Context) {
+		var in struct {
+			store.ExternalManifest
+			Manifest *store.ExternalManifest `json:"manifest"`
+		}
+		if !apiInput(c, &in) || !same(c, in.PluginID) {
+			return
+		}
+		m := in.ExternalManifest
+		if in.Manifest != nil {
+			m = *in.Manifest
+		}
+		if !same(c, m.PluginID) {
+			return
+		}
+		v, err := s.RegisterManifest(c.Request.Context(), id(c), m)
+		pluginResult(c, v, err)
+	})
+	api.POST("/heartbeat", func(c *gin.Context) {
+		var in struct {
+			PluginID string `json:"plugin_id"`
+			Status   string `json:"status"`
+			Summary  string `json:"summary"`
+		}
+		if !apiInput(c, &in) || !same(c, in.PluginID) {
+			return
+		}
+		v, err := s.Sync(c.Request.Context(), id(c), in.Status, in.Summary, true)
+		pluginResult(c, v, err)
+	})
+	api.POST("/commands/:cid/finish", func(c *gin.Context) {
+		var in struct {
+			PluginID string `json:"plugin_id"`
+			State    string `json:"state"`
+			Result   string `json:"result"`
+		}
+		if !apiInput(c, &in) || !same(c, in.PluginID) {
+			return
+		}
+		cid, err := strconv.ParseInt(c.Param("cid"), 10, 64)
+		if err != nil || cid <= 0 || (in.State != "completed" && in.State != "failed") {
+			c.JSON(400, gin.H{"error": "指令编号或状态无效"})
+			return
+		}
+		repo := c.MustGet("plugin_repo").(pluginhost.PlatformRepository)
+		pluginResult(c, gin.H{"saved": true}, repo.FinishPluginCommand(c.Request.Context(), id(c), cid, in.State, in.Result))
+	})
+	api.POST("/push", func(c *gin.Context) {
+		rc := http.NewResponseController(c.Writer)
+		_ = rc.SetReadDeadline(time.Now().Add(20 * time.Second))
+		_ = rc.SetWriteDeadline(time.Now().Add(60 * time.Second))
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<20)
+		var in struct {
+			pluginhost.PluginPush
+			PluginID string `json:"plugin_id"`
+		}
+		if c.ShouldBindJSON(&in) != nil {
+			c.JSON(400, gin.H{"error": "推送内容无效或超过 16 MiB"})
+			return
+		}
+		if !same(c, in.PluginID) {
+			return
+		}
+		v, err := s.Push(c.Request.Context(), id(c), in.PluginPush)
+		pluginResult(c, v, err)
+	})
+	api.GET("/runs", func(c *gin.Context) {
+		repo := c.MustGet("plugin_repo").(pluginhost.PlatformRepository)
+		v, err := repo.Runs(c.Request.Context(), id(c))
+		pluginResult(c, gin.H{"runs": v}, err)
+	})
+}

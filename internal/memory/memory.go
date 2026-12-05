@@ -49,6 +49,9 @@ func Parse(s string) (Intent, bool) {
 }
 
 type Fact struct {
+	Embedding                []float32 `json:"-"`
+	Score                    float64
+	FilterReason             string
 	ValidFrom                time.Time
 	Subject, SubjectName     string
 	ID, Revision             int64

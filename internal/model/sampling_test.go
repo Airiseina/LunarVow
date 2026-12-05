@@ -65,13 +65,13 @@ func TestSamplingOnlyAppliesToChatPurpose(t *testing.T) {
 	a := &samplingCapture{}
 	g := New(&roleLedger{}, a, Uniform(Target{"test", "chat", ""}), map[string]bool{"test": true})
 	g.ChatSampling = NewSampling(0.9, 0, 0)
-	for _, purpose := range []string{"chat", "memory", "vision", "briefing", "probe", "plugin", "route", "rsi"} {
+	for _, purpose := range []string{"chat", "memory", "vision", "probe", "plugin", "route", "rsi"} {
 		_, err := g.generate(t.Context(), Call{Role: "chat", Purpose: purpose, Target: Target{"test", purpose, ""}}, []Message{{Role: "user", Text: "输入"}}, 32, 1, time.Second, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	if a.options != 1 || a.plain != 7 || a.last.Temperature == nil || *a.last.Temperature != 0.9 {
+	if a.options != 1 || a.plain != 6 || a.last.Temperature == nil || *a.last.Temperature != 0.9 {
 		t.Fatal("sampling escaped chat purpose", a)
 	}
 	if s := NewSampling(0, 0, 0); s != (Sampling{}) {

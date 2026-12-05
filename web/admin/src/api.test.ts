@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { api, post, setCSRF, APIError } from './api'
+import { api, post, setCSRF, csrfToken, APIError } from './api'
 afterEach(() => { vi.unstubAllGlobals(); setCSRF('') })
 describe('管理接口认证与写入', () => {
   it('JSON 写入携带 Cookie 与 CSRF Header', async () => {
@@ -22,8 +22,54 @@ describe('管理接口认证与写入', () => {
     expect(headers.get('X-CSRF-Token')).toBe('upload-csrf')
   })
   it('保留服务器错误以供页面展示', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{"error":"CSRF 校验失败"}', { status: 403 })))
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response('{"error":"CSRF 校验失败"}', { status: 403 }))
+      .mockResolvedValueOnce(new Response('{"csrf_token":"refreshed"}', { status: 200 }))
+      .mockResolvedValueOnce(new Response('{"error":"CSRF 校验失败"}', { status: 403 }))
+    vi.stubGlobal('fetch', fetch)
     await expect(post('/api/admin/memories', {})).rejects.toMatchObject({ message: 'CSRF 校验失败', status: 403 })
+    expect(fetch).toHaveBeenCalledTimes(3)
     expect(new APIError('无效输入', 400)).toBeInstanceOf(Error)
+  })
+  it.each(['JSON', 'FormData'])('403 刷新 CSRF 后仅重放一次，保留 %s 请求体和自定义 Header', async kind => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response('{"error":"CSRF 校验失败"}', { status: 403 }))
+      .mockResolvedValueOnce(new Response('{"csrf_token":"fresh-csrf"}', { status: 200 }))
+      .mockResolvedValueOnce(new Response('{"saved":true}', { status: 200 }))
+    vi.stubGlobal('fetch', fetch); setCSRF('stale-csrf')
+    const form = new FormData(); form.append('file', new Blob(['contents']), 'facts.txt')
+    const body = kind === 'JSON' ? JSON.stringify({ operation: 'save' }) : form
+    await expect(api('/api/admin/library/upload', { method: 'POST', body, headers: { 'X-Request-ID': 'same-request' } })).resolves.toEqual({ saved: true })
+    expect(fetch).toHaveBeenCalledTimes(3)
+    expect(fetch.mock.calls[1]![0]).toBe('/api/auth/session')
+    expect(fetch.mock.calls[1]![1].credentials).toBe('same-origin')
+    const first = fetch.mock.calls[0]![1], retry = fetch.mock.calls[2]![1]
+    expect(new Headers(first.headers).get('X-CSRF-Token')).toBe('stale-csrf')
+    expect(new Headers(retry.headers).get('X-CSRF-Token')).toBe('fresh-csrf')
+    expect(new Headers(retry.headers).get('X-Request-ID')).toBe('same-request')
+    expect(new Headers(retry.headers).has('Content-Type')).toBe(kind === 'JSON')
+    expect(first.body).toBe(body); expect(retry.body).toBe(body)
+    expect(retry.credentials).toBe('same-origin'); expect(csrfToken).toBe('fresh-csrf')
+  })
+  it('刷新会话返回 401 时清空 CSRF 并跳转登录，不重放写请求', async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response('{"error":"CSRF 校验失败"}', { status: 403 }))
+      .mockResolvedValueOnce(new Response('{"authenticated":false}', { status: 401 }))
+    vi.stubGlobal('fetch', fetch); vi.stubGlobal('window', { location: { hash: '#/plugins' } }); setCSRF('expired')
+    await expect(post('/api/admin/plugins/example', { operation: 'enable' })).rejects.toMatchObject({ status: 401 })
+    expect(fetch).toHaveBeenCalledTimes(2); expect(csrfToken).toBe(''); expect(window.location.hash).toBe('#/login')
+  })
+  it.each(['/api/auth/login', '/api/admin/status'])('登录或 GET 请求的 403 不触发刷新：%s', async path => {
+    const fetch = vi.fn().mockResolvedValueOnce(new Response('{"error":"禁止访问"}', { status: 403 })); vi.stubGlobal('fetch', fetch)
+    await expect(api(path, path.endsWith('login') ? { method: 'POST', body: '{}' } : {})).rejects.toMatchObject({ status: 403 })
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+  it('会话返回空 token 时保留原错误，不重放写请求', async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response('{"error":"原写入错误"}', { status: 403 }))
+      .mockResolvedValueOnce(new Response('{"csrf_token":""}', { status: 200 }))
+    vi.stubGlobal('fetch', fetch)
+    await expect(post('/api/admin/memories', {})).rejects.toMatchObject({ status: 403, message: '原写入错误' })
+    expect(fetch).toHaveBeenCalledTimes(2)
   })
 })

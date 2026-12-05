@@ -85,6 +85,16 @@ func (p registeredTool) key() store.PluginKey {
 	return store.PluginKey{ID: p.manifest.ID, Version: p.manifest.Version}
 }
 
+// RegisteredIDs is the compiled registry, independent of enable state or DB availability.
+func (s *Service) RegisteredIDs() []string {
+	ids := make([]string, 0, len(s.tools))
+	for id := range s.tools {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
 func (s *Service) List(ctx context.Context) ([]PluginInfo, error) {
 	list := make([]PluginInfo, 0, len(s.tools))
 	for _, p := range s.tools {

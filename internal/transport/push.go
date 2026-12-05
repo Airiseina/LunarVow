@@ -21,11 +21,11 @@ func registerForwardPush(admin *gin.RouterGroup, a *ForwardAdmin) {
 		// route's HTTP deadlines, keeping the rest of the panel unchanged.
 		rc := http.NewResponseController(c.Writer)
 		_ = rc.SetReadDeadline(time.Now().Add(20 * time.Second))
-		_ = rc.SetWriteDeadline(time.Now().Add(47 * time.Second))
+		_ = rc.SetWriteDeadline(time.Now().Add(60 * time.Second))
 		var request qq.ForwardRequest
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8<<20)
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<20)
 		if c.ShouldBindJSON(&request) != nil {
-			c.JSON(400, gin.H{"error": "推送内容无效或超过 8 MiB"})
+			c.JSON(400, gin.H{"error": "推送内容无效或超过 16 MiB"})
 			return
 		}
 		if request.Kind == "" {

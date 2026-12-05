@@ -2,7 +2,8 @@ package store
 
 import (
 	"context"
-	"strings"
+	"errors"
+	"math"
 	"time"
 	"unicode/utf8"
 
@@ -20,78 +21,93 @@ type topicReference struct {
 // The ingress transaction holds the thread lock. Membership is assigned once,
 // so pending turns and background lookups keep the same topic across restarts.
 func (s *QQStore) assignTopic(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread string) error {
-	if (m.Kind != "group" && m.Kind != "dm") || m.Anonymous {
+	if m.Kind != "dm" && m.Kind != "group" {
 		return nil
 	}
 	if m.ReplyID != "" {
 		ref, err := s.resolveTopicReference(ctx, tx, event, thread, m.ReplyID)
-		if err != nil || ref.eventID == "" {
+		if err != nil {
 			return err
 		}
-		if ref.topicID == "" {
-			// A verified pre-A6 message can seed a topic on its first reference.
-			if err = addTopicMember(ctx, tx, thread, ref.eventID, ref.eventID, "start", topicReference{}); err != nil {
-				return err
+		if ref.eventID != "" {
+			if ref.topicID == "" {
+				if err = addTopicMember(ctx, tx, thread, ref.eventID, ref.eventID, "start", topicReference{}); err != nil {
+					return err
+				}
+				ref.topicID = ref.eventID
 			}
-			ref.topicID = ref.eventID
+			return addTopicMember(ctx, tx, thread, event, ref.topicID, "reference", ref)
 		}
-		return addTopicMember(ctx, tx, thread, event, ref.topicID, "reference", ref)
 	}
-
-	text := memory.Normalize(memory.Bound(m.Text, 960))
-	supplement := utf8.RuneCountInString(m.Text) <= 128 &&
-		(strings.HasPrefix(text, "补充一下") || strings.HasPrefix(text, "更正一下"))
-	terms := memory.TopicTerms(text)
-	if !supplement && !specificTopicTerms(terms, terms) {
-		return nil
+	if m.Kind == "group" {
+		for _, segment := range m.Segments {
+			if segment.Type == "at" && segment.Data["qq"] != s.Account {
+				var topic string
+				err := tx.QueryRow(ctx, `SELECT tm.topic_id::text FROM events e JOIN qq_topic_members tm ON tm.event_id=e.id JOIN events trigger ON trigger.id=$1
+   WHERE e.thread_id=$2 AND e.actor_id=$3 AND e.seq<trigger.seq AND e.received_at>=trigger.received_at-interval '3 minutes'
+   AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id) ORDER BY e.seq DESC LIMIT 1`, event, thread, segment.Data["qq"]).Scan(&topic)
+				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+					return err
+				}
+				if topic != "" {
+					return addTopicMember(ctx, tx, thread, event, topic, "mention", topicReference{})
+				}
+			}
+		}
 	}
-	rows, err := tx.Query(ctx, `SELECT m.topic_id::text,e.actor_id,left(q.text_body,240),
-      e.received_at BETWEEN trigger.received_at-interval '2 seconds' AND trigger.received_at+interval '2 seconds'
-          AND e.seq=trigger.seq-1
-    FROM events trigger JOIN events e ON e.thread_id=trigger.thread_id AND e.source_id=trigger.source_id
-    JOIN qq_topic_members m ON m.event_id=e.id JOIN qq_topics t ON t.id=m.topic_id AND t.thread_id=e.thread_id
-    JOIN qq_messages q ON q.event_id=e.id
-    WHERE trigger.id=$1 AND e.seq<trigger.seq AND e.received_at>=trigger.received_at-$2::bigint*interval '1 second'
-    AND t.last_activity_at>=trigger.received_at-$2::bigint*interval '1 second'
-    AND NOT EXISTS(SELECT 1 FROM memory_hidden_events h WHERE h.event_id=e.id)
-    ORDER BY e.seq DESC LIMIT 24`, event, int64(topicWarmWindow/time.Second))
+	rows, err := tx.Query(ctx, `SELECT tm.topic_id::text,max(e.received_at),max(e.received_at) FILTER(WHERE e.actor_id=$3),
+ string_agg(left(coalesce(c.text_body,q.text_body),240),' '),max(trigger.received_at)
+ FROM events trigger JOIN events e ON e.thread_id=trigger.thread_id AND e.seq<trigger.seq
+ JOIN qq_topic_members tm ON tm.event_id=e.id JOIN qq_messages q ON q.event_id=e.id LEFT JOIN conversation_messages_cold c ON c.event_id=e.id
+ WHERE trigger.id=$1 AND e.thread_id=$2 AND e.received_at>=trigger.received_at-interval '5 minutes'
+ AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id)
+ GROUP BY tm.topic_id ORDER BY max(e.received_at) DESC LIMIT 5`, event, thread, m.Actor)
 	if err != nil {
 		return err
 	}
-	var matched, previous string
-	ambiguous := false
+	best, score, basis := "", 0.0, "start"
 	for rows.Next() {
-		var topic, actor, body string
-		var adjacent bool
-		if err = rows.Scan(&topic, &actor, &body, &adjacent); err != nil {
+		var topic, body string
+		var last, now time.Time
+		var own *time.Time
+		if err = rows.Scan(&topic, &last, &own, &body, &now); err != nil {
 			rows.Close()
 			return err
 		}
-		if adjacent && actor == m.Actor {
-			previous = topic
+		overlap := topicOverlap(m.Text, body)
+		v := .45*overlap + .10*math.Exp(-max(0, now.Sub(last).Seconds())/180)
+		if own != nil {
+			v += .45 * math.Exp(-max(0, now.Sub(*own).Seconds())/120)
 		}
-		if specificTopicTerms(terms, memory.TopicTerms(body)) {
-			ambiguous = ambiguous || (matched != "" && matched != topic)
-			matched = topic
+		if v >= .40 && v > score {
+			best, score = topic, v
+			basis = "continuity"
+			if overlap > 0 {
+				basis = "term_match"
+			}
 		}
 	}
 	rows.Close()
 	if err = rows.Err(); err != nil {
 		return err
 	}
-	if supplement && previous != "" {
-		return addTopicMember(ctx, tx, thread, event, previous, "supplement", topicReference{})
+	if best == "" {
+		best = event
 	}
-	if ambiguous {
-		return nil
+	return addTopicMember(ctx, tx, thread, event, best, basis, topicReference{})
+}
+func topicOverlap(a, b string) float64 {
+	x, y := memory.TopicTerms(a), memory.TopicTerms(b)
+	if len(x) == 0 {
+		return 0
 	}
-	if matched != "" {
-		return addTopicMember(ctx, tx, thread, event, matched, "term_match", topicReference{})
+	shared := 0
+	for term := range x {
+		if y[term] {
+			shared++
+		}
 	}
-	if supplement {
-		return nil
-	}
-	return addTopicMember(ctx, tx, thread, event, event, "start", topicReference{})
+	return float64(shared) / float64(len(x))
 }
 
 func specificTopicTerms(a, b map[string]bool) bool {
@@ -119,7 +135,6 @@ func (s *QQStore) resolveTopicReference(ctx context.Context, tx pgx.Tx, event, t
       WHERE anchor.source_id=$1 AND anchor.thread_id=$2 AND anchor.platform_message_id=$4
       AND (a.turn_id IS NOT NULL OR (a.task_reply_kind='result' AND EXISTS(
         SELECT 1 FROM tickets k WHERE k.id=a.ticket_id AND k.workflow='chat.lookup.v1')))
-      AND (o.memory_epoch IS NULL OR o.memory_epoch=memory_epoch(a.source_id,a.thread_id,origin.actor_id))
       AND NOT EXISTS(SELECT 1 FROM turns tr JOIN events first ON first.id=tr.input_event_id
           JOIN events affected ON affected.thread_id=tr.thread_id AND affected.seq BETWEEN first.seq AND tr.input_watermark
           JOIN memory_hidden_events h ON h.event_id=affected.id WHERE tr.id=a.turn_id)

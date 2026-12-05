@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"slices"
 	"sync"
@@ -11,11 +12,11 @@ import (
 	"lunarvow/internal/store"
 )
 
-// Each kind has one bounded consumer. A slow briefing/summary cannot occupy the
+// Each kind has one bounded consumer. A slow summary cannot occupy the
 // worker for a DM or group trigger. The five-minute DB lease exceeds work+finish.
 func RunAdminTriggers(ctx context.Context, s *store.QQStore, p qq.Policy, friends func(context.Context) ([]string, error), log *slog.Logger) {
 	var workers sync.WaitGroup
-	for _, kind := range []string{"briefing", "sticker_patrol", "memory", "rsi", "group", "dm"} {
+	for _, kind := range []string{"sticker_patrol", "memory", "rsi", "group", "dm"} {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
@@ -81,17 +82,24 @@ func executeAdminTrigger(work context.Context, s *store.QQStore, t *store.AdminT
 	progress := false
 	dmResult := ""
 	switch t.Kind {
-	case "briefing":
-		dmResult, err = s.RunBriefing(work, now, true)
-		progress = err == nil
 	case "sticker_patrol":
 		dmResult, err = s.RunStickerPatrol(work, now, true)
 		progress = err == nil
 	case "memory":
-		progress, err = s.RunMemoryBatch(work, now, true)
+		dmResult, progress, err = runManualMemory(work, s, now)
 	case "rsi":
 		if s.RSI != nil {
-			progress, err = s.RSI.RunBatch(work, s.SourceID, now, true)
+			batches := 0
+			for batches < 3 && work.Err() == nil {
+				var next bool
+				next, err = s.RSI.RunBatch(work, s.SourceID, now, true)
+				if err != nil || !next {
+					break
+				}
+				batches++
+			}
+			progress = batches > 0
+			dmResult = fmt.Sprintf("本轮 RSI 已推进 %d 批（每批最多4条）。", batches)
 		}
 	case "group":
 		err = s.ScheduleParticipation(work, p, true)
@@ -127,11 +135,37 @@ func executeAdminTrigger(work context.Context, s *store.QQStore, t *store.AdminT
 		result = dmResult
 	}
 	if err != nil {
-		if t.Kind == "briefing" {
-			result = "热点简报：" + err.Error()
-		} else {
+		if t.Kind != "memory" {
 			result = "本轮未完成，请查看链路日志。"
 		}
 	}
 	return result, progress, err
+}
+
+func runManualMemory(work context.Context, s NightMemory, now time.Time) (string, bool, error) {
+	completed := 0
+	err := work.Err()
+	for round := 0; round < 24 && err == nil; round++ {
+		var progress bool
+		progress, err = s.RunMemoryBatch(work, now, true)
+		if progress {
+			completed++
+		}
+		if err == nil {
+			err = work.Err()
+		}
+		if err != nil || !progress {
+			break
+		}
+	}
+	if err != nil {
+		return fmt.Sprintf("本轮记忆整理已推进 %d 个阶段切片，后续处理失败或超时，请查看链路日志。", completed), completed > 0, err
+	}
+	if completed == 0 {
+		return "当前暂无待整理的记忆切片。", false, nil
+	}
+	if completed == 24 {
+		return "本轮记忆整理已推进 24 个阶段切片，已达到单次上限；如有剩余可再次触发。", true, nil
+	}
+	return fmt.Sprintf("本轮记忆整理完成，共推进 %d 个阶段切片（含 L1 摘要 / L2 树与图谱 / L3 画像）。", completed), true, nil
 }

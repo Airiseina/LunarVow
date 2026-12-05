@@ -31,10 +31,10 @@ func (g *Gateway) critique(ctx context.Context, event, turn string, in rsi.Input
 		return "", Failure{Code: "disabled"}
 	}
 	prompt := prompts.EvaluateReply
-	tokens, timeout := 350, 8*time.Second
+	tokens, timeout := g.criticBudget()
 	if online {
-		tokens = 80
-		timeout = 5 * time.Second
+		tokens = 256
+		timeout = 8 * time.Second
 		prompt = prompts.CritiqueProactive
 	}
 	persona, err := g.ActivePersona(ctx)
@@ -83,13 +83,25 @@ func (g *Gateway) GeneralizeStyle(ctx context.Context, in rsi.StyleInput, active
 	if err != nil {
 		return rsi.StyleDraft{}, err
 	}
-	call, stop := context.WithTimeout(ctx, 8*time.Second)
+	tokens, timeout := g.criticBudget()
+	call, stop := context.WithTimeout(ctx, timeout)
 	defer stop()
 	raw, _ := json.Marshal(in)
 	prompt := prompts.GeneralizeStyle
-	out, err := g.generate(call, Call{Revision: r.ID, Role: "critic", Purpose: "rsi", Target: r.Bindings["critic"]}, []Message{{Role: "system", Text: prompt}, {Role: "user", Text: string(raw)}}, 220, 1, 8*time.Second, active)
+	out, err := g.generate(call, Call{Revision: r.ID, Role: "critic", Purpose: "rsi", Target: r.Bindings["critic"]}, []Message{{Role: "system", Text: prompt}, {Role: "user", Text: string(raw)}}, tokens, 1, timeout, active)
 	if err != nil {
 		return rsi.StyleDraft{}, err
 	}
 	return rsi.ParseStyle(out.Text)
+}
+
+func (g *Gateway) criticBudget() (int, time.Duration) {
+	tokens, timeout := g.Budgets.CriticMaxTokens, g.Budgets.CriticTimeout
+	if tokens <= 0 {
+		tokens = 1024
+	}
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
+	return tokens, timeout
 }

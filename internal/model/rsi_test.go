@@ -139,6 +139,20 @@ func TestCriticAuditedAndInvalidJSONRecorded(t *testing.T) {
 
 type styleSourceFunc func(context.Context) (Style, error)
 
+func TestCriticBudgetDefaultsAndOverrides(t *testing.T) {
+	g := Gateway{}
+	tokens, timeout := g.criticBudget()
+	if tokens != 1024 || timeout != 20*time.Second {
+		t.Fatal(tokens, timeout)
+	}
+	g.Budgets.CriticMaxTokens = 2048
+	g.Budgets.CriticTimeout = 30 * time.Second
+	tokens, timeout = g.criticBudget()
+	if tokens != 2048 || timeout != 30*time.Second {
+		t.Fatal(tokens, timeout)
+	}
+}
+
 func (f styleSourceFunc) ActiveStyle(c context.Context) (Style, error) { return f(c) }
 func TestStyleAppliesAtChatStartWithoutCancellingInFlight(t *testing.T) {
 	l := &roleLedger{}

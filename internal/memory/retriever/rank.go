@@ -61,6 +61,10 @@ func Ordered(rows []Scored, k int) []int64 {
 	return ids
 }
 func Keywords(query string, docs []memory.Fact, k int) []int64 {
+	return Ordered(KeywordScores(query, docs), k)
+}
+
+func KeywordScores(query string, docs []memory.Fact) []Scored {
 	need := map[string]bool{}
 	for _, t := range tokens(query) {
 		need[t] = true
@@ -89,6 +93,9 @@ func Keywords(query string, docs []memory.Fact, k int) []int64 {
 	avg /= float64(len(docs))
 	var ranked []Scored
 	for i, d := range docs {
+		if len(counts[i]) == 0 {
+			continue
+		}
 		score := float64(d.Weight)
 		for t, f := range counts[i] {
 			idf := math.Log1p((float64(len(docs)-df[t]) + 0.5) / (float64(df[t]) + 0.5))
@@ -99,7 +106,7 @@ func Keywords(query string, docs []memory.Fact, k int) []int64 {
 			ranked = append(ranked, Scored{d.ID, score})
 		}
 	}
-	return Ordered(ranked, k)
+	return ranked
 }
 func Fuse(k int, lists ...[]int64) []int64 {
 	scores := map[int64]float64{}

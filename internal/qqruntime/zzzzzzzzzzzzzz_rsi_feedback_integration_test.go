@@ -24,7 +24,9 @@ func TestRSIObjectiveSignalsAndLeaseOutsideModelIO(t *testing.T) {
 	}
 	negative := baseline(1, "26511")
 	f.receive(2, "26511", "", "停止回复", false, qq.GroupRoster{}, true)
-	f.finish(f.turn(false, true), "")
+	reaction := f.turn(false, true)
+	f.sql(`INSERT INTO memory_feedback(event_id,kind) VALUES($1,'forget')`, reaction.Event)
+	f.finish(reaction, "")
 	positive := baseline(3, "26512")
 	var anchor string
 	if err := f.pool.QueryRow(f.ctx, `SELECT o.platform_message_id FROM outbox o JOIN actions a ON a.id=o.action_id JOIN turns tr ON tr.id=a.turn_id WHERE tr.input_event_id=$1`, positive).Scan(&anchor); err != nil {
@@ -36,8 +38,8 @@ func TestRSIObjectiveSignalsAndLeaseOutsideModelIO(t *testing.T) {
 	f.confirm()
 	neutral := baseline(5, "26513")
 	// Confirmed input is older; its explicit reaction arrives a minute later.
-	f.sql(`UPDATE rsi_deliveries SET confirmed_at=now()-interval '20 minutes' WHERE source_id=$1`, f.s.SourceID)
-	f.sql(`UPDATE events SET received_at=now()-interval '19 minutes' WHERE source_id=$1`, f.s.SourceID)
+	f.sql(`UPDATE rsi_deliveries SET confirmed_at=now()-interval '40 minutes' WHERE source_id=$1`, f.s.SourceID)
+	f.sql(`UPDATE events SET received_at=now()-interval '39 minutes' WHERE source_id=$1`, f.s.SourceID)
 	ready := rsiNight()
 	evaluate := s.Evaluate
 	calls := 0
@@ -67,7 +69,7 @@ func TestRSIObjectiveSignalsAndLeaseOutsideModelIO(t *testing.T) {
 			t.Fatal("incorrect objective signal", tc.signal)
 		}
 	}
-	if calls > 4 || f.n(`SELECT count(*) FROM rsi_evaluations r JOIN events e ON e.id=r.event_id WHERE e.source_id=$1 AND signal='neutral'`, f.s.SourceID) > 1 {
+	if calls > 4 || f.n(`SELECT count(*) FROM rsi_evaluations r JOIN events e ON e.id=r.event_id WHERE e.source_id=$1 AND signal='neutral'`, f.s.SourceID) > 4 {
 		t.Fatal("neutral quota or sample selection", calls)
 	}
 	before := calls

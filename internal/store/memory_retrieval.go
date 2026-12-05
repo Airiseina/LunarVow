@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sort"
 	"strconv"
@@ -109,14 +110,30 @@ func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, e
 	err := s.Pool.QueryRow(ctx, authorizedFacts+`SELECT EXISTS(SELECT FROM permitted),
 		to_regclass('user_memories_bm25') IS NOT NULL,EXISTS(SELECT FROM pg_attribute
 			WHERE attrelid='memory_embeddings'::regclass AND attname='dense' AND NOT attisdropped)`, args...).Scan(&permitted, &nativeBM, &dense)
-	if err != nil || !permitted {
-		if err == nil && diagnostic != nil {
-			for _, name := range []string{"前置准入过滤", "BM25", "向量", "RRF", "Reranker"} {
-				diagnostic.Stages = append(diagnostic.Stages, RecallStage{Name: name, Candidates: []memory.Fact{}})
-			}
-		}
+	if err != nil {
 		return nil, nil, err
 	}
+	if !permitted {
+		if diagnostic != nil {
+			diagnostic.emptyStages()
+		}
+		var vector []float32
+		if s.Memory.Raptor && s.Memory.Encoder != nil && !memory.Greeting(query) {
+			call, stop := context.WithTimeout(ctx, 3500*time.Millisecond)
+			vectors, e := s.Memory.Encoder.Embed(call, []string{query})
+			stop()
+			if e == nil && len(vectors) == 1 && retriever.ValidVector(vectors[0]) {
+				vector = vectors[0]
+			}
+		}
+		if len(queryVector) > 0 {
+			*queryVector[0] = vector
+		}
+		nav, e := s.memoryNavigation(ctx, args, query, vector, []int64{})
+		return []memory.Fact{}, nav, e
+	}
+	scoreByID := map[int64]float64{}
+	var allFacts []memory.Fact
 
 	capture := func(name string, start time.Time, ids []int64) error {
 		if diagnostic == nil {
@@ -144,6 +161,15 @@ func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, e
 				}
 			}
 		}
+		if name == "前置准入过滤" {
+			allFacts = append([]memory.Fact{}, facts...)
+		}
+		for i := range facts {
+			facts[i].Score = scoreByID[facts[i].ID]
+		}
+		if facts == nil {
+			facts = []memory.Fact{}
+		}
 		diagnostic.Stages = append(diagnostic.Stages, RecallStage{Name: name, DurationMS: float64(time.Since(start).Microseconds()) / 1000, Candidates: facts})
 		return nil
 	}
@@ -156,6 +182,9 @@ func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, e
 	lex, err := s.sparseRecall(ctx, args, query, nativeBM)
 	if err != nil {
 		return nil, nil, err
+	}
+	for _, v := range retriever.KeywordScores(query, allFacts) {
+		scoreByID[v.ID] = v.Score / (1 + v.Score)
 	}
 	if err = capture("BM25", started, nonNilIDs(lex)); err != nil {
 		return nil, nil, err
@@ -178,11 +207,20 @@ func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, e
 	if len(queryVector) > 0 {
 		*queryVector[0] = vector
 	}
+	if diagnostic != nil {
+		scoreByID = diagnostic.vectorScores
+	}
 	if err = capture("向量", started, nonNilIDs(semantic)); err != nil {
 		return nil, nil, err
 	}
 	started = time.Now()
 	ids := retriever.Fuse(24, lex, semantic)
+	scoreByID = map[int64]float64{}
+	for _, list := range [][]int64{lex, semantic} {
+		for i, id := range list {
+			scoreByID[id] += 1 / float64(61+i)
+		}
+	}
 	if err = capture("RRF", started, nonNilIDs(ids)); err != nil {
 		return nil, nil, err
 	}
@@ -209,12 +247,12 @@ func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, e
 			}
 		}
 	}
-	k := min(8, len(selected))
+	k := len(selected)
 	if k > 0 && s.Memory.Reranker != nil && s.MemoryCurrent(ctx, a.Thread, a.Actor, epoch) {
 		call, stop := context.WithTimeout(ctx, 1200*time.Millisecond)
 		idx, e := s.Memory.Reranker.Rank(call, query, inputs, k)
 		stop()
-		if e == nil && len(idx) == k {
+		if e == nil {
 			chosen := make([]memory.Fact, 0, k)
 			seen := make(map[int]bool, k)
 			for _, i := range idx {
@@ -223,14 +261,42 @@ func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, e
 					seen[i] = true
 				}
 			}
-			if len(chosen) == k {
+			if len(chosen) <= k {
 				selected = chosen
 			}
 		}
 	}
-	selected = selected[:k]
+	selected = selected[:min(k, len(selected))]
+	selected = s.diverseFacts(ctx, a, selected)
 	if diagnostic != nil {
 		diagnostic.Stages = append(diagnostic.Stages, RecallStage{Name: "Reranker", DurationMS: float64(time.Since(started).Microseconds()) / 1000, Candidates: append([]memory.Fact{}, selected...)})
+	}
+	if diagnostic != nil {
+		used := map[int64]bool{}
+		for _, f := range selected {
+			used[f.ID] = true
+		}
+		retrieved := map[int64]bool{}
+		for _, id := range ids {
+			retrieved[id] = true
+		}
+		for i := range diagnostic.Stages {
+			stage := &diagnostic.Stages[i]
+			for j := range stage.Candidates {
+				f := &stage.Candidates[j]
+				if stage.Name == "前置准入过滤" {
+					f.Score = scoreByID[f.ID]
+				}
+				if used[f.ID] {
+					continue
+				}
+				if !retrieved[f.ID] {
+					f.FilterReason = "未达关键词 / 向量相关性门槛"
+				} else {
+					f.FilterReason = "重排相关性 / 多样性 / 近期重复或本轮配额"
+				}
+			}
+		}
 	}
 	seeds := make([]int64, 0, k)
 	for _, f := range selected {
@@ -245,13 +311,19 @@ func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, e
 }
 
 func (s *QQStore) recallFacts(ctx context.Context, args []any, selection string) ([]memory.Fact, error) {
+	space := ""
+	if s.Memory.Encoder != nil {
+		space = s.Memory.Encoder.Space()
+	}
+	spaceParameter := fmt.Sprintf("$%d", len(args)+1)
+	args = append(append([]any{}, args...), space)
 	rows, err := s.Pool.Query(ctx, authorizedFacts+`SELECT id,revision,fact_key,full_body,CASE WHEN fact_key='称呼' AND subject=$3 THEN 5 ELSE 0 END,note_format,memory_type,visibility_level,valid_from,subject,
  coalesce(
   (SELECT n.full_body FROM permitted n WHERE n.subject=permitted.subject AND n.fact_key='称呼' ORDER BY n.valid_from DESC LIMIT 1),
   (SELECT nullif(btrim(q.sender_name),'') FROM events e JOIN qq_messages q ON q.event_id=e.id
    WHERE e.source_id=$1 AND e.thread_id=$2 AND e.actor_id=permitted.subject AND NOT q.anonymous
    AND nullif(btrim(q.sender_name),'') IS NOT NULL ORDER BY e.seq DESC LIMIT 1),
-  subject) FROM permitted `+selection, args...)
+  subject),(SELECT embedding FROM memory_embeddings v WHERE v.memory_id=permitted.id AND v.revision=permitted.revision AND v.space=`+spaceParameter+`) FROM permitted `+selection, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -259,7 +331,7 @@ func (s *QQStore) recallFacts(ctx context.Context, args []any, selection string)
 	var facts []memory.Fact
 	for rows.Next() {
 		var f memory.Fact
-		if err = rows.Scan(&f.ID, &f.Revision, &f.Key, &f.Body, &f.Weight, &f.Format, &f.Kind, &f.Visibility, &f.ValidFrom, &f.Subject, &f.SubjectName); err != nil {
+		if err = rows.Scan(&f.ID, &f.Revision, &f.Key, &f.Body, &f.Weight, &f.Format, &f.Kind, &f.Visibility, &f.ValidFrom, &f.Subject, &f.SubjectName, &f.Embedding); err != nil {
 			return nil, err
 		}
 		facts = append(facts, f)
@@ -390,7 +462,7 @@ func (s *QQStore) neighbors(ctx context.Context, args []any, v []float32, native
 		WHERE v.space=$9 AND cardinality(v.embedding)=$10 `
 	args = append(args, s.Memory.Encoder.Space(), len(v))
 	if native && !(len(diagnostic) > 0 && diagnostic[0] != nil) {
-		ids, err := s.rankedIDs(ctx, authorizedFacts+"SELECT p.id"+base+`ORDER BY v.dense <=> $11::vector,p.id LIMIT 24`, append(args, vectorLiteral(v))...)
+		ids, err := s.rankedIDs(ctx, authorizedFacts+"SELECT p.id"+base+`AND (1-(v.dense <=> $11::vector))>=0.35 ORDER BY v.dense <=> $11::vector,p.id LIMIT 24`, append(args, vectorLiteral(v))...)
 		if err == nil || ctx.Err() != nil {
 			return ids, err
 		}
@@ -401,17 +473,30 @@ func (s *QQStore) neighbors(ctx context.Context, args []any, v []float32, native
 	}
 	defer rows.Close()
 	var scored []retriever.Scored
+	if len(diagnostic) > 0 && diagnostic[0] != nil {
+		diagnostic[0].vectorScores = map[int64]float64{}
+	}
 	for rows.Next() {
 		var id int64
 		var b []float32
 		if err = rows.Scan(&id, &b); err != nil {
 			return nil, err
 		}
-		scored = append(scored, retriever.Scored{ID: id, Score: retriever.Cosine(v, b)})
+		if score := retriever.Cosine(v, b); score >= .35 {
+			if len(diagnostic) > 0 && diagnostic[0] != nil {
+				diagnostic[0].vectorScores[id] = score
+			}
+			scored = append(scored, retriever.Scored{ID: id, Score: score})
+		}
 	}
 	if len(diagnostic) > 0 && diagnostic[0] != nil {
 		for id, b := range diagnostic[0].pending {
-			scored = append(scored, retriever.Scored{ID: id, Score: retriever.Cosine(v, b)})
+			if score := retriever.Cosine(v, b); score >= .35 {
+				if len(diagnostic) > 0 && diagnostic[0] != nil {
+					diagnostic[0].vectorScores[id] = score
+				}
+				scored = append(scored, retriever.Scored{ID: id, Score: score})
+			}
 		}
 	}
 	return retriever.Ordered(scored, 24), rows.Err()
@@ -437,7 +522,7 @@ func (s *QQStore) readMemoryLines(ctx context.Context, dest *[]string, sql strin
 	return rows.Err()
 }
 
-const personaNavigation = authorizedFacts + `SELECT d.body FROM user_persona_nav d` + validProduct + `AND w.compressed=d.generation AND w.compressed>0 ORDER BY
+const personaNavigation = authorizedFacts + `SELECT d.body FROM user_persona_nav d` + validProduct + `AND w.compressed>0 ORDER BY
 	EXISTS(SELECT FROM permitted p WHERE p.scope_key=d.scope_key AND p.subject=$3 AND p.thread_id=$2) DESC,
 	EXISTS(SELECT FROM permitted p WHERE p.scope_key=d.scope_key AND p.subject=$3) DESC,d.scope_key LIMIT 2`
 
@@ -499,7 +584,7 @@ func (s *QQStore) memoryNavigation(ctx context.Context, args []any, query string
 			}
 		}
 	}
-	return lines, nil
+	return lines[:min(3, len(lines))], nil
 }
 func hasPhrase(s string, phrases ...string) bool {
 	for _, p := range phrases {

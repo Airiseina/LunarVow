@@ -69,15 +69,15 @@ type SeaweedFSBlobStore struct {
 	Client                       *http.Client
 }
 
-// Briefing images have their own namespace and never enter the sticker pool.
-func BriefingStore(blobs BlobStore) BlobStore {
+// PluginStore keeps external producer images separate from collected stickers.
+func PluginStore(blobs BlobStore) BlobStore {
 	switch value := blobs.(type) {
 	case SeaweedFSBlobStore:
-		value.Prefix = "/buckets/lunarvow/briefing"
+		value.Prefix = "/buckets/lunarvow/plugins"
 		return value
 	case *SeaweedFSBlobStore:
 		copy := *value
-		copy.Prefix = "/buckets/lunarvow/briefing"
+		copy.Prefix = "/buckets/lunarvow/plugins"
 		return copy
 	default:
 		return blobs

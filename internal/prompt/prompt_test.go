@@ -38,21 +38,14 @@ func TestRelationshipBoundaries(t *testing.T) {
 	}
 }
 func TestMigrationSeedMatchesBuiltinPersona(t *testing.T) {
-	raw, err := migrations.FS.ReadFile("00027_personas.sql")
+	raw, err := migrations.FS.ReadFile("00031_persona_sena_v3.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
 	sql := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	p := DefaultPersona()
-	upgrade, err := migrations.FS.ReadFile("00028_persona_sena_v2.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(strings.ReplaceAll(string(upgrade), "\r\n", "\n"), "$sena$"+p.Core+"$sena$") {
-		t.Fatal("v2 migration and core diverged")
-	}
-	for _, value := range []string{p.AffinityLow, p.AffinityMid, p.AffinityHigh, p.VisionTaste, p.RSIAnchor} {
-		if !strings.Contains(sql, "$persona$"+value+"$persona$") {
+	for _, value := range []string{p.Core, p.AffinityLow, p.AffinityMid, p.AffinityHigh, p.VisionTaste, p.RSIAnchor} {
+		if !strings.Contains(sql, "$sena$"+value+"$sena$") {
 			t.Fatal("migration and builtin diverged")
 		}
 	}

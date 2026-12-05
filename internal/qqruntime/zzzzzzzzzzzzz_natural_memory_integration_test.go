@@ -140,7 +140,7 @@ func TestNaturalVisibilityKeepsConversationAndOwnerScope(t *testing.T) {
 	}
 }
 
-func TestDefaultPublicStickerRotationAndConversationIsolation(t *testing.T) {
+func TestDefaultPublicStickerSelectionAndConversationIsolation(t *testing.T) {
 	f := phaseOneDB(t, "25111")
 	const actor, groupA, groupB = "25112", "35111", "35112"
 	f.p.SendMedia = true
@@ -163,7 +163,7 @@ func TestDefaultPublicStickerRotationAndConversationIsolation(t *testing.T) {
 	for i := 2; i <= 3; i++ {
 		f.receive(i, actor, "", "笑死", false, qq.GroupRoster{}, true)
 		turn := f.turn(false, true)
-		f.finish(turn, "哈哈，真的好好笑")
+		f.finish(turn, "哈哈，真的好好笑[[sticker:搞笑]]")
 		var media int64
 		if err := f.pool.QueryRow(f.ctx, `SELECT coalesce(qq_media_id,0) FROM actions WHERE turn_id=$1`, turn.ID).Scan(&media); err != nil || media == 0 {
 			t.Fatal("default media sending was blocked", err)
@@ -172,8 +172,8 @@ func TestDefaultPublicStickerRotationAndConversationIsolation(t *testing.T) {
 		f.confirm()
 		f.sql(`UPDATE actions SET created_at=now()-interval '3 minutes' WHERE source_id=$1 AND qq_media_id IS NOT NULL`, f.s.SourceID)
 	}
-	if len(seen) != 2 {
-		t.Fatal("public sticker did not rotate across eligible images")
+	if len(seen) == 0 || f.n(`SELECT count(*) FROM qq_media_items WHERE source_id=$1 AND thread_id IS NULL AND state='ready'`, f.s.SourceID) != 2 {
+		t.Fatal("public sticker selection or source library unavailable")
 	}
 	f.receive(4, actor, groupA, "会话 A", true, qq.GroupRoster{}, true)
 	f.finish(f.turn(false, true), "")
@@ -184,7 +184,7 @@ func TestDefaultPublicStickerRotationAndConversationIsolation(t *testing.T) {
 	}
 	f.receive(5, actor, groupB, "牛啊", true, qq.GroupRoster{}, true)
 	turn := f.turn(false, true)
-	f.finish(turn, "太强了，恭喜")
+	f.finish(turn, "太强了，恭喜[[sticker:庆祝]]")
 	if f.n(`SELECT count(*) FROM actions WHERE turn_id=$1 AND qq_media_id IS NOT NULL`, turn.ID) != 0 {
 		t.Fatal("group A asset leaked to group B")
 	}

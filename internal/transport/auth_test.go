@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
+
 	"lunarvow/internal/app"
 	"lunarvow/internal/trace"
 )
@@ -35,8 +37,8 @@ func TestCookieSessionCSRFAndBasicCompatibility(t *testing.T) {
 	if w := do("GET", "/", "", "", nil, false); w.Code != 200 {
 		t.Fatal("shell requires auth", w.Code)
 	}
-	if w := do("GET", "/api/admin/status", "", "", nil, false); w.Code != 401 {
-		t.Fatal("unprotected status")
+	if w := do("GET", "/api/admin/status", "", "", nil, false); w.Code != 401 || w.Header().Get("WWW-Authenticate") != "" {
+		t.Fatal("API must reject without a browser Basic challenge", w.Code, w.Header())
 	}
 	if w := do("POST", "/api/auth/login", `{"username":"admin","password":"wrong"}`, "", nil, false); w.Code != 401 {
 		t.Fatal("bad login")
@@ -67,11 +69,51 @@ func TestCookieSessionCSRFAndBasicCompatibility(t *testing.T) {
 	if w = do("GET", "/api/admin/status", "", "", nil, true); w.Code != 200 {
 		t.Fatal("Basic compatibility failed")
 	}
-	if w = do("POST", "/api/auth/logout", `{}`, session.Token, cookie, false); w.Code != 200 {
+	w = do("GET", "/api/auth/session", "", "", nil, true)
+	var basicSession struct {
+		Token string `json:"csrf_token"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &basicSession)
+	if basicSession.Token == "" || basicSession.Token == session.Token {
+		t.Fatal("missing independent Basic token")
+	}
+	if w = do("POST", "/api/auth/logout", `{}`, basicSession.Token, nil, true); w.Code != 200 {
+		t.Fatal("Basic write failed", w.Code)
+	}
+	w = do("GET", "/api/auth/session", "", "", cookie, true)
+	var combinedSession struct {
+		Token string `json:"csrf_token"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &combinedSession)
+	if combinedSession.Token != session.Token {
+		t.Fatal("Basic overrode Cookie session")
+	}
+	if w = do("POST", "/api/auth/logout", `{}`, basicSession.Token, cookie, true); w.Code != 403 {
+		t.Fatal("Cookie request accepted mismatched Basic token", w.Code)
+	}
+	if w = do("POST", "/api/auth/logout", `{}`, session.Token, cookie, true); w.Code != 200 {
 		t.Fatal("logout failed")
 	}
 	if w = do("GET", "/api/admin/status", "", "", cookie, false); w.Code != 401 {
 		t.Fatal("logged-out cookie reused")
+	}
+	if w = do("POST", "/api/auth/logout", `{}`, basicSession.Token, cookie, true); w.Code != 200 {
+		t.Fatal("invalid Cookie prevented Basic fallback", w.Code)
+	}
+}
+
+func TestExpiredCookieFallsBackToBasic(t *testing.T) {
+	a := newAdminAuth("admin", "test-password")
+	a.sessions["expired"] = adminSession{CSRF: "expired-token", Expires: time.Now().Add(-time.Minute)}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("GET", "/api/auth/session", nil)
+	c.Request.AddCookie(&http.Cookie{Name: "lunarvow_session", Value: "expired"})
+	c.Request.SetBasicAuth("admin", "test-password")
+	if token, ok := a.credentials(c); !ok || token != a.basicCSRF {
+		t.Fatal("expired Cookie blocked Basic fallback")
+	}
+	if _, exists := a.sessions["expired"]; exists {
+		t.Fatal("expired session was retained")
 	}
 }
 

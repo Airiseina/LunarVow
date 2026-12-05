@@ -182,26 +182,31 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 	}
 	human := makeMessage(admin, group, "找到啦", first.MessageID, false)
 	accept(human, true)
-	if ok, err := ledger.DeliveryParticipationActive(ctx, d, p); ok || err != nil {
-		t.Fatalf("reply by a member did not suppress pending participation: %v %v", ok, err)
+	if ok, err := ledger.DeliveryParticipationActive(ctx, d, p); !ok || err != nil {
+		t.Fatalf("a peer reply hard-blocked an eligible generation: %v %v", ok, err)
 	}
 	if err := ledger.Finish(ctx, d.ActionID, d.Fence, "not_sent", "participation_revoked", ""); err != nil {
 		t.Fatal(err)
 	}
 	age(human)
 	schedule()
-	backgroundComment := turn(true, true)
-	if count(`SELECT count(*) FROM events WHERE id=$1 AND dedup_key=$2`, backgroundComment.Event, comment.DedupKey) != 1 {
-		t.Fatal("the answered question suppressed a separate comment in its topic")
+	// Selection is score-based; a later peer reaction does not require another reply.
+	if pending, err := ledger.ClaimTurn(ctx, "a6-drain", true); err != nil {
+		t.Fatal(err)
+	} else if pending != nil {
+		finish(pending, "")
 	}
-	finish(backgroundComment, "")
 
 	answered := makeMessage(user, group, "图书馆开放到几点？", "", false)
 	accept(answered, true)
 	accept(makeMessage(admin, group, "图书馆开放到晚上八点", "", false), true)
 	age(answered)
 	schedule()
-	turn(true, false)
+	if pending, err := ledger.ClaimTurn(ctx, "a6-answered", true); err != nil {
+		t.Fatal(err)
+	} else if pending != nil {
+		finish(pending, "")
+	}
 
 	preempted := makeMessage(user, group, "去图书馆要不要预约", "", false)
 	accept(preempted, true)
@@ -235,8 +240,7 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 	turn(true, false)
 	accept(makeMessage(user, group, "小游戏规则说一下", "", true), true)
 	finish(turn(false, true), "")
-	accept(makeMessage(admin, group, "请安静", "", true), true)
-	finish(turn(false, true), "嗯，先听你们聊。")
+	accept(makeMessage(admin, "", "/bot group "+group+" 静默", "", false), true)
 	confirm(claim())
 	accept(makeMessage(user, group, "静默期普通消息", "", false), false)
 
@@ -329,7 +333,11 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 	accept(makeMessage(friendOnlyInGroup, "", "我很好", "", false), true)
 	firstChat := turn(false, true)
 	firstHistory, err := ledger.PrepareContext(ctx, firstChat)
-	if err != nil || len(firstHistory) < 2 || !strings.Contains(firstHistory[len(firstHistory)-2].Text, "今天的桌游局") {
+	hasOpener := false
+	for _, m := range firstHistory {
+		hasOpener = hasOpener || (m.Role == "assistant" && m.Kind == "dialogue" && strings.Contains(m.Text, "今天的桌游局"))
+	}
+	if err != nil || !hasOpener {
 		t.Fatal("confirmed opener missing from conversation context", err)
 	}
 	finish(firstChat, "")
@@ -344,6 +352,8 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 	}
 	finish(x, "")
 
+	// Reset the earlier administrator mute before testing collection.
+	exec(`UPDATE qq_group_activity SET muted_until=NULL WHERE thread_id=(SELECT id FROM threads WHERE logical_key=$1)`, groupKey)
 	// Collection is global; the conversation entry is only a send exception.
 	exec(`INSERT INTO qq_media_scopes(thread_id,collect,send) SELECT id,true,true FROM threads WHERE logical_key=$1`, groupKey)
 	face := qq.Segment{Type: "face", Data: map[string]string{"id": "88"}}
@@ -382,18 +392,20 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 	}, func(context.Context, string, func(context.Context) bool) (string, error) {
 		return `{"is_meme":true,"taste_score":8,"tags":["安慰"],"description":"通用表情"}`, nil
 	})
-	if err != nil || !captured || count(`SELECT count(*) FROM qq_media_items WHERE source_id=$1 AND asset_key LIKE 'qqimg:%' AND blob_sha IS NOT NULL AND tag='安慰' AND state='ready' AND platform_ref IS NULL`, ledger.SourceID) != 1 {
+	if err != nil || !captured || count(`SELECT count(*) FROM qq_media_items WHERE source_id=$1 AND origin_asset_key LIKE 'qqimg:%' AND blob_sha IS NOT NULL AND tag='安慰' AND state='ready' AND platform_ref IS NULL`, ledger.SourceID) != 1 {
 		t.Fatal("image was not captured automatically using the collection setting", err)
 	}
 	accept(makeMessage(admin, group, "收藏表情：安慰", mediaMessage.MessageID, true), true)
 	finish(turn(false, true), "")
-	imageID := count(`SELECT id FROM qq_media_items WHERE source_id=$1 AND asset_key LIKE 'qqimg:%' AND blob_sha IS NOT NULL`, ledger.SourceID)
+	imageID := count(`SELECT id FROM qq_media_items WHERE source_id=$1 AND origin_asset_key LIKE 'qqimg:%' AND blob_sha IS NOT NULL`, ledger.SourceID)
 	if err := library.UpdateSticker(ctx, int64(imageID), "安慰", false); err != nil {
 		t.Fatal(err)
 	}
-	if count(`SELECT count(*) FROM qq_media_items WHERE source_id=$1 AND asset_key LIKE 'qqimg:%' AND blob_sha IS NOT NULL AND tag='安慰'`, ledger.SourceID) != 1 {
+	if count(`SELECT count(*) FROM qq_media_items WHERE source_id=$1 AND origin_asset_key LIKE 'qqimg:%' AND blob_sha IS NOT NULL AND tag='安慰'`, ledger.SourceID) != 1 {
 		t.Fatal("quote did not tag an already collected image")
 	}
+	file.Reset()
+	_ = png.Encode(&file, image.NewRGBA(image.Rect(0, 0, 3, 3)))
 	if err := library.ImportSticker(ctx, "group", group, "庆祝", file.Bytes(), true); err != nil {
 		t.Fatal(err)
 	}
@@ -407,7 +419,7 @@ func TestA6ParticipationAndStickerDelivery(t *testing.T) {
 	if err := ledger.CompleteStickerVision(ctx, job, `{"is_meme":true,"taste_score":8,"taste_reason":"符合人设，画面生动","tags":["安慰"],"description":"通用表情"}`, nil); err != nil {
 		t.Fatal(err)
 	}
-	if count(`SELECT count(*) FROM qq_media_items WHERE id=$1 AND tag='安慰' AND state='ready' AND vision_suggestion='安慰'`, job.ID) != 1 {
+	if count(`SELECT count(*) FROM qq_media_items WHERE id=$1 AND '安慰'=ANY(tags) AND is_manual AND tag='庆祝' AND state='ready' AND vision_state='done'`, job.ID) != 1 {
 		t.Fatal("valid visual label did not make the captured image usable")
 	}
 	accept(makeMessage(user, secondGroup, "介绍一下活动", "", true), true)

@@ -41,7 +41,7 @@ func TestPersonaMigration26To27RoundTrip(t *testing.T) {
 	for _, step := range []struct {
 		up      bool
 		version int64
-	}{{true, 26}, {true, 27}, {true, 28}, {false, 27}, {true, 28}} {
+	}{{true, 26}, {true, 27}, {true, 28}, {false, 27}, {true, 28}, {true, 31}, {false, 30}, {true, 31}} {
 		if step.up {
 			_, err = provider.UpTo(f.ctx, step.version)
 		} else {
@@ -209,5 +209,10 @@ func dialogueText(m model.Message) string {
 			}
 		}
 	}
-	return strings.TrimPrefix(text, "["+m.Speaker+"]: ")
+	if strings.HasPrefix(text, "[") {
+		if _, body, ok := strings.Cut(text, "]: "); ok {
+			text = body
+		}
+	}
+	return text
 }

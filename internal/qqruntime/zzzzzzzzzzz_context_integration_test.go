@@ -239,7 +239,13 @@ func TestRepeatedStrangerViolationAndLiveGroupTopic(t *testing.T) {
 			speakers[m.Speaker] = true
 		}
 	}
-	if len(speakers) != 2 || speakers[""] {
+	ambient := ""
+	for _, m := range msgs {
+		if m.Kind == "context" && strings.Contains(m.Text, "group_ambient") {
+			ambient += m.Text
+		}
+	}
+	if len(speakers) != 1 || speakers[""] || !strings.Contains(ambient, "我也喜欢这一版画风") {
 		t.Fatal("group history needs two attributable speakers", msgs)
 	}
 	f.receive(7, "24914", group, "预告里还有新角色", false, qq.GroupRoster{}, true, "5")

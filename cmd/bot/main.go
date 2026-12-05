@@ -31,7 +31,6 @@ import (
 	"lunarvow/internal/task"
 	"lunarvow/internal/trace"
 	"lunarvow/internal/transport"
-	"lunarvow/internal/worker/briefing"
 	"lunarvow/internal/worker/search"
 )
 
@@ -150,6 +149,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	providerStore := &store.Providers{Pool: pool, Defaults: providers, Fallback: defaults}
 	gateway := model.New(modelStore, model.TRPC{Providers: providers, Client: client, Source: providerStore}, defaults, available)
 	gateway.Budgets = model.Budgets{
+		CriticMaxTokens: cfg.RSI.CriticMaxTokens, CriticTimeout: time.Duration(cfg.RSI.CriticTimeoutSeconds) * time.Second,
 		ChatMaxTokens: cfg.Model.ChatMaxTokens, MemoryExtractMaxTokens: cfg.Model.MemoryExtractMaxTokens,
 		MemoryTransformMaxTokens: cfg.Model.MemoryTransformMaxTokens, RouteMaxTokens: cfg.Model.RouteMaxTokens,
 		MemoryTransformTimeout: time.Duration(cfg.Model.MemoryTransformTimeoutSeconds) * time.Second,
@@ -157,6 +157,14 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	gateway.ChatSampling = model.NewSampling(cfg.Model.ChatTemperature, cfg.Model.ChatPresencePenalty, cfg.Model.ChatFrequencyPenalty)
 	gateway.Providers = providerStore
 	rsiService := &store.RSI{Pool: pool, Defaults: cfg.RSI, CheckModel: gateway.CheckCriticModel, Evaluate: gateway.EvaluateReply, Generalize: gateway.GeneralizeStyle}
+	rsiService.DescribeCritic = func(c context.Context) (string, error) {
+		v, e := gateway.Active(c)
+		if e != nil {
+			return "", e
+		}
+		b := v.Bindings["critic"]
+		return b.Provider + " / " + b.Model, nil
+	}
 	gateway.Styles = rsiService
 	personaStore := &store.Personas{Pool: pool}
 	gateway.Personas = personaStore
@@ -235,13 +243,13 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		Trace:     ring,
 		Console:   &store.Console{Pool: pool, Account: cfg.QQ.AccountID, AdminID: cfg.QQ.AdminID, RSI: rsiService, Memory: mem, Blobs: blobs},
 	}
-	options.BriefingIngest = func(c context.Context, input briefing.LocalEdition) (briefing.IngestResult, error) {
+	options.ExternalPlugins = &pluginhost.ExternalService{HTTPClient: client, AdminID: cfg.QQ.AdminID, Open: func(c context.Context) (pluginhost.ExternalRepository, error) {
 		ledger, err := options.Console.Ledger(c)
 		if err != nil {
-			return briefing.IngestResult{}, err
+			return nil, err
 		}
-		return ledger.IngestBriefing(c, input)
-	}
+		return store.ExternalPlugins{Pool: pool, SourceID: ledger.SourceID, AdminID: cfg.QQ.AdminID}, nil
+	}}
 	srv := &http.Server{
 		ReadHeaderTimeout: 3 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -263,7 +271,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 			qqClient = napcat.NewReverse(secrets.QQToken, cfg.QQ.AccountID, time.Duration(cfg.QQ.RequestTimeoutSeconds)*time.Second)
 			options.OneBot = qqClient
 		}
-		pusher := qqruntime.ForwardPush{Client: qqClient, Account: cfg.QQ.AccountID, AdminID: cfg.QQ.AdminID, Log: log,
+		pusher := qqruntime.ForwardPush{Client: qqClient, Account: cfg.QQ.AccountID, AdminID: cfg.QQ.AdminID, Log: log, Blobs: blobs,
 			CheckTarget: func(c context.Context, kind, target string, friends []string) (bool, error) {
 				ledger, err := options.Console.Ledger(c)
 				if err != nil {
@@ -272,6 +280,8 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 				return ledger.PushTargetAllowed(c, kind, target, policy, friends)
 			},
 		}
+		options.ExternalPlugins.Send = pusher.Forward
+		options.ExternalPlugins.Prepare = pusher.Prepare
 		options.Push = &transport.ForwardAdmin{AdminID: cfg.QQ.AdminID, Send: pusher.Forward}
 		status.QQ = qqClient.Probe
 		options.QQSummary = func(ctx context.Context) (qq.Summary, error) { return store.QQSummary(ctx, pool, cfg.QQ.AccountID) }
