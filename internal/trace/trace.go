@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -189,3 +190,10 @@ func (h *handler) Handle(ctx context.Context, rec slog.Record) error {
 	}
 	return base.Handle(ctx, out)
 }
+
+// Redact applies the same registered-secret masking used by trace logs.
+func Redact(text string) string {
+	return bearerLog.ReplaceAllString((&handler{}).text(text), "Bearer [凭据已隐藏]")
+}
+
+var bearerLog = regexp.MustCompile(`(?i)Bearer\s+[^\s"']+`)

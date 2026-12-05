@@ -1,6 +1,6 @@
 export let csrfToken = ''
 export function setCSRF(token: string) { csrfToken = token }
-export class APIError extends Error { constructor(message: string, public status: number) { super(message) } }
+export class APIError extends Error { constructor(message: string, public status: number, public field_errors: {path:string;message:string}[] = []) { super(message) } }
 function requireLogin() {
   setCSRF('')
   if (typeof window !== 'undefined') window.location.hash = '#/login'
@@ -29,7 +29,7 @@ export async function api<T = any>(path: string, options: RequestInit = {}): Pro
   const body = await response.json().catch(() => ({}))
   if (!response.ok) {
     if (response.status === 401 && path.startsWith('/api/admin/')) requireLogin()
-    throw new APIError(body.error || `请求失败（${response.status}）`, response.status)
+    throw new APIError(body.error || `请求失败（${response.status}）`, response.status, body.field_errors || [])
   }
   return body as T
 }

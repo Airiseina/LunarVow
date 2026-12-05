@@ -14,6 +14,8 @@ import (
 )
 
 type PluginField struct {
+	Order    *int                   `json:"order,omitempty"`
+	Group    string                 `json:"group,omitempty"`
 	Type     string                 `json:"type"`
 	Title    string                 `json:"title,omitempty"`
 	Hint     string                 `json:"hint,omitempty"`
@@ -47,7 +49,7 @@ func PluginTokenHash(token string) string {
 
 func (s ExternalPlugins) Plugin(ctx context.Context, id string) (ExternalPlugin, error) {
 	p := ExternalPlugin{}
-	err := s.Pool.QueryRow(ctx, `SELECT plugin_id,name,version,description,capabilities,enabled,mode,endpoint_url,repo_url,endpoint_token,config_schema,config_values,config_version,actions,fulfills FROM external_plugins WHERE plugin_id=$1`, id).Scan(&p.PluginID, &p.Name, &p.Version, &p.Description, &p.Capabilities, &p.Enabled, &p.Mode, &p.EndpointURL, &p.RepoURL, &p.EndpointToken, &p.ConfigSchema, &p.ConfigValues, &p.ConfigVersion, &p.Actions, &p.Fulfills)
+	err := s.Pool.QueryRow(ctx, `SELECT plugin_id,name,version,description,capabilities,enabled,mode,endpoint_url,repo_url,endpoint_token,config_schema,config_values,config_version,actions,fulfills,granted_capabilities,recent_logs FROM external_plugins WHERE plugin_id=$1`, id).Scan(&p.PluginID, &p.Name, &p.Version, &p.Description, &p.Capabilities, &p.Enabled, &p.Mode, &p.EndpointURL, &p.RepoURL, &p.EndpointToken, &p.ConfigSchema, &p.ConfigValues, &p.ConfigVersion, &p.Actions, &p.Fulfills, &p.GrantedCapabilities, &p.RecentLogs)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrPluginMissing
 	}
@@ -61,8 +63,12 @@ func (s ExternalPlugins) AuthenticatePlugin(ctx context.Context, token string) (
 	err := s.Pool.QueryRow(ctx, `SELECT plugin_id FROM external_plugins WHERE token_hash=$1 AND token_hash<>''`, PluginTokenHash(token)).Scan(&id)
 	return id, err
 }
-func (s ExternalPlugins) CreatePlugin(ctx context.Context, m ExternalManifest, endpointToken string) (string, error) {
+func (s ExternalPlugins) CreatePlugin(ctx context.Context, m ExternalManifest, endpointToken string, granted []string) (string, error) {
 	token := rand.Text() + rand.Text()
+	if granted == nil {
+		granted = []string{}
+	}
+	grants, _ := json.Marshal(granted)
 	caps, _ := json.Marshal(m.Capabilities)
 	if string(caps) == "null" {
 		caps = []byte(`[]`)
@@ -75,8 +81,8 @@ func (s ExternalPlugins) CreatePlugin(ctx context.Context, m ExternalManifest, e
 	if string(actions) == "null" {
 		actions = []byte(`[]`)
 	}
-	_, err := s.Pool.Exec(ctx, `INSERT INTO external_plugins(plugin_id,name,version,description,capabilities,mode,endpoint_url,repo_url,token_hash,endpoint_token,config_schema,actions,fulfills)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`, m.PluginID, m.Name, m.Version, m.Description, caps, m.Mode, m.EndpointURL, m.RepoURL, PluginTokenHash(token), endpointToken, schema, actions, pluginFulfills(m))
+	_, err := s.Pool.Exec(ctx, `INSERT INTO external_plugins(plugin_id,name,version,description,capabilities,mode,endpoint_url,repo_url,token_hash,endpoint_token,config_schema,actions,fulfills,granted_capabilities)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`, m.PluginID, m.Name, m.Version, m.Description, caps, m.Mode, m.EndpointURL, m.RepoURL, PluginTokenHash(token), endpointToken, schema, actions, pluginFulfills(m), grants)
 	var conflict *pgconn.PgError
 	if errors.As(err, &conflict) && conflict.Code == "23505" {
 		return "", ErrPluginConflict
@@ -122,8 +128,8 @@ func (s ExternalPlugins) SavePluginConfig(ctx context.Context, id string, values
 	}
 	return version, err
 }
-func (s ExternalPlugins) HeartbeatPlugin(ctx context.Context, id, status, summary string) error {
-	tag, err := s.Pool.Exec(ctx, `UPDATE external_plugins SET last_heartbeat_at=now(),last_status=CASE WHEN $2='' THEN last_status ELSE $2 END,last_summary=CASE WHEN $3='' THEN last_summary ELSE $3 END WHERE plugin_id=$1`, id, status, summary)
+func (s ExternalPlugins) HeartbeatPlugin(ctx context.Context, id, status, summary string, logs *[]string) error {
+	tag, err := s.Pool.Exec(ctx, `UPDATE external_plugins SET last_heartbeat_at=now(),last_status=CASE WHEN $2='' THEN last_status ELSE $2 END,last_summary=CASE WHEN $3='' THEN last_summary ELSE $3 END ,recent_logs=COALESCE($4::jsonb,recent_logs) WHERE plugin_id=$1`, id, status, summary, logs)
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrPluginMissing
 	}
@@ -143,7 +149,7 @@ func (s ExternalPlugins) ClaimPluginCommands(ctx context.Context, id string) ([]
 	return pgx.CollectRows(rows, pgx.RowToStructByName[PluginCommand])
 }
 func (s ExternalPlugins) FinishPluginCommand(ctx context.Context, id string, cid int64, state, result string) error {
-	tag, err := s.Pool.Exec(ctx, `UPDATE external_plugin_commands SET state=$4,result=$5,finished_at=now() WHERE source_id=$1 AND plugin_id=$2 AND id=$3 AND state IN ('queued','running')`, s.SourceID, id, cid, state, result)
+	tag, err := s.Pool.Exec(ctx, `UPDATE external_plugin_commands SET state=$4,result=$5,finished_at=now() WHERE source_id=$1 AND plugin_id=$2 AND id=$3 AND (state IN ('queued','running') OR state=$4)`, s.SourceID, id, cid, state, result)
 	if err == nil && tag.RowsAffected() == 0 {
 		return InputError("指令不存在或已经结束")
 	}
@@ -155,4 +161,27 @@ func (s ExternalPlugins) Commands(ctx context.Context, id string) ([]PluginComma
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowToStructByName[PluginCommand])
+}
+
+func (s ExternalPlugins) GrantPluginCapabilities(ctx context.Context, id string, granted []string, actor string) error {
+	if granted == nil {
+		granted = []string{}
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	raw, _ := json.Marshal(granted)
+	tag, err := tx.Exec(ctx, `UPDATE external_plugins SET granted_capabilities=$2,updated_at=now() WHERE plugin_id=$1`, id, raw)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrPluginMissing
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO audit_log(actor_id,operation,object_kind,object_key,reason) VALUES($1,'grant_capabilities','plugin',$2,$3)`, actor, id, string(raw)); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }

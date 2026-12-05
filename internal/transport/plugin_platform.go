@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,9 +12,10 @@ import (
 	"github.com/gin-gonic/gin"
 	"lunarvow/internal/pluginhost"
 	"lunarvow/internal/store"
+	"lunarvow/internal/trace"
 )
 
-func registerPluginPlatformAdmin(admin *gin.RouterGroup, s *pluginhost.ExternalService, builtins *pluginhost.Service) {
+func registerPluginPlatformAdmin(admin *gin.RouterGroup, s *pluginhost.ExternalService, builtins *pluginhost.Service, username string) {
 	platform := func(c *gin.Context) pluginhost.PlatformRepository {
 		repo, err := s.Platform(c.Request.Context())
 		if err != nil {
@@ -22,6 +24,14 @@ func registerPluginPlatformAdmin(admin *gin.RouterGroup, s *pluginhost.ExternalS
 		}
 		return repo
 	}
+	admin.GET("/plugins/:id", func(c *gin.Context) {
+		repo := platform(c)
+		if repo == nil {
+			return
+		}
+		p, err := repo.Plugin(c.Request.Context(), c.Param("id"))
+		pluginResult(c, p, err)
+	})
 	admin.POST("/plugins", func(c *gin.Context) {
 		var in pluginhost.PluginConnect
 		if !apiInput(c, &in) {
@@ -33,6 +43,30 @@ func registerPluginPlatformAdmin(admin *gin.RouterGroup, s *pluginhost.ExternalS
 		}
 		token, sync, err := s.Connect(c.Request.Context(), in, reserved...)
 		pluginResult(c, gin.H{"plugin_token": token, "plugin_id": sync.PluginID, "sync": sync, "configuration": gin.H{"LUNARVOW_PLUGIN_ID": sync.PluginID, "LUNARVOW_PLUGIN_TOKEN": token}}, err)
+	})
+	admin.PUT("/plugins/:id/capabilities", func(c *gin.Context) {
+		var in struct {
+			Granted []string `json:"granted"`
+		}
+		if !apiInput(c, &in) {
+			return
+		}
+		if in.Granted == nil {
+			in.Granted = []string{}
+		}
+		if err := pluginhost.ValidateCapabilities(in.Granted); err != nil {
+			pluginResult(c, nil, err)
+			return
+		}
+		repo := platform(c)
+		if repo == nil {
+			return
+		}
+		err := repo.GrantPluginCapabilities(c.Request.Context(), c.Param("id"), in.Granted, username)
+		if err == nil {
+			err = s.SyncControl(c.Request.Context(), c.Param("id"))
+		}
+		pluginResult(c, gin.H{"granted_capabilities": in.Granted}, err)
 	})
 	admin.POST("/plugins/:id/token", func(c *gin.Context) {
 		repo := platform(c)
@@ -48,6 +82,11 @@ func registerPluginPlatformAdmin(admin *gin.RouterGroup, s *pluginhost.ExternalS
 			return
 		}
 		version, err := s.Configure(c.Request.Context(), c.Param("id"), values)
+		var fields pluginhost.ConfigErrors
+		if errors.As(err, &fields) {
+			c.JSON(400, gin.H{"error": "配置校验失败", "field_errors": fields})
+			return
+		}
 		pluginResult(c, gin.H{"config_version": version}, err)
 	})
 	admin.POST("/plugins/:id/actions/:actionId", func(c *gin.Context) {
@@ -96,10 +135,19 @@ func registerScopedPluginAPI(router *gin.Engine, s *pluginhost.ExternalService) 
 			c.AbortWithStatusJSON(403, gin.H{"error": "Token 仅限绑定的插件"})
 			return
 		}
+		trace.RegisterSecret(bearer)
+		p, err := repo.Plugin(ctx, id)
+		if err != nil {
+			pluginResult(c, nil, err)
+			c.Abort()
+			return
+		}
+		c.Set("granted_capabilities", p.GrantedCapabilities)
 		c.Set("plugin_id", id)
 		c.Set("plugin_repo", repo)
 		c.Next()
 	})
+	registerLifeFeedAPI(api, s)
 	id := func(c *gin.Context) string { return c.GetString("plugin_id") }
 	same := func(c *gin.Context, requested string) bool {
 		if requested != "" && requested != id(c) {
@@ -128,14 +176,15 @@ func registerScopedPluginAPI(router *gin.Engine, s *pluginhost.ExternalService) 
 	})
 	api.POST("/heartbeat", func(c *gin.Context) {
 		var in struct {
-			PluginID string `json:"plugin_id"`
-			Status   string `json:"status"`
-			Summary  string `json:"summary"`
+			PluginID   string    `json:"plugin_id"`
+			Status     string    `json:"status"`
+			Summary    string    `json:"summary"`
+			RecentLogs *[]string `json:"recent_logs"`
 		}
 		if !apiInput(c, &in) || !same(c, in.PluginID) {
 			return
 		}
-		v, err := s.Sync(c.Request.Context(), id(c), in.Status, in.Summary, true)
+		v, err := s.Sync(c.Request.Context(), id(c), in.Status, in.Summary, true, in.RecentLogs)
 		pluginResult(c, v, err)
 	})
 	api.POST("/commands/:cid/finish", func(c *gin.Context) {
@@ -156,6 +205,9 @@ func registerScopedPluginAPI(router *gin.Engine, s *pluginhost.ExternalService) 
 		pluginResult(c, gin.H{"saved": true}, repo.FinishPluginCommand(c.Request.Context(), id(c), cid, in.State, in.Result))
 	})
 	api.POST("/push", func(c *gin.Context) {
+		if !requireCap(c, "push_forward") {
+			return
+		}
 		rc := http.NewResponseController(c.Writer)
 		_ = rc.SetReadDeadline(time.Now().Add(20 * time.Second))
 		_ = rc.SetWriteDeadline(time.Now().Add(60 * time.Second))
@@ -179,4 +231,17 @@ func registerScopedPluginAPI(router *gin.Engine, s *pluginhost.ExternalService) 
 		v, err := repo.Runs(c.Request.Context(), id(c))
 		pluginResult(c, gin.H{"runs": v}, err)
 	})
+}
+
+func requireCap(c *gin.Context, cap string) bool {
+	caps, _ := c.Get("granted_capabilities")
+	if values, ok := caps.([]string); ok {
+		for _, v := range values {
+			if v == cap {
+				return true
+			}
+		}
+	}
+	c.AbortWithStatusJSON(403, gin.H{"error": "插件未获授权：" + cap})
+	return false
 }

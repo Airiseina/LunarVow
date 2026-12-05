@@ -57,7 +57,7 @@ func TestExternalPluginMigrationAndLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	_, err = pool.Exec(ctx, `CREATE TABLE sources(id uuid PRIMARY KEY);
+	_, err = pool.Exec(ctx, `CREATE TABLE sources(id uuid PRIMARY KEY); CREATE TABLE user_memories(id bigint PRIMARY KEY);
  CREATE TABLE audit_log(actor_id text,operation text,object_kind text,object_key text,reason text);
  CREATE TABLE legacy_business_state(singleton boolean PRIMARY KEY,value text NOT NULL DEFAULT 'unchanged');
  INSERT INTO legacy_business_state VALUES(true,'unchanged');
@@ -73,11 +73,25 @@ func TestExternalPluginMigrationAndLifecycle(t *testing.T) {
 	defer sqlDB.Close()
 	v2, _ := migrations.FS.ReadFile("00034_external_plugin_platform_v2.sql")
 	polish, _ := migrations.FS.ReadFile("00035_polish_and_fulfills.sql")
-	provider, err := goose.NewProvider(goose.DialectPostgres, sqlDB, fstest.MapFS{"00030_external_plugins.sql": &fstest.MapFile{Data: raw}, "00034_external_plugin_platform_v2.sql": &fstest.MapFile{Data: v2}, "00035_polish_and_fulfills.sql": &fstest.MapFile{Data: polish}})
+	life, _ := migrations.FS.ReadFile("00036_plugin_v21_life_feed.sql")
+	provider, err := goose.NewProvider(goose.DialectPostgres, sqlDB, fstest.MapFS{"00030_external_plugins.sql": &fstest.MapFile{Data: raw}, "00034_external_plugin_platform_v2.sql": &fstest.MapFile{Data: v2}, "00035_polish_and_fulfills.sql": &fstest.MapFile{Data: polish}, "00036_plugin_v21_life_feed.sql": &fstest.MapFile{Data: life}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err = provider.UpTo(ctx, 35); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `INSERT INTO external_plugins(plugin_id,name,version,capabilities) VALUES('legacy-v35','legacy','1','["life_feed"]')`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = provider.Up(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var grants []string
+	if err = pool.QueryRow(ctx, `SELECT granted_capabilities FROM external_plugins WHERE plugin_id='legacy-v35'`).Scan(&grants); err != nil || len(grants) != 1 || grants[0] != "push_forward" {
+		t.Fatal(grants, err)
+	}
+	if _, err = pool.Exec(ctx, `DELETE FROM external_plugins WHERE plugin_id='legacy-v35'`); err != nil {
 		t.Fatal(err)
 	}
 	s := store.ExternalPlugins{Pool: pool, SourceID: "00000000-0000-0000-0000-000000000001", AdminID: "10001"}

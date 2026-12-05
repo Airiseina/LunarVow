@@ -13,7 +13,7 @@ describe('插件管理', () => {
     vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(new Response(JSON.stringify({ builtin: [{ ID: 'example' }], external: [{ plugin_id: 'bili-cli', online: true, recent_runs: [] }] })))))
     const p = view(); await p.load()
     expect(p.builtin.value[0].ID).toBe('example'); expect(p.external.value[0].plugin_id).toBe('bili-cli')
-    expect(pages).toHaveLength(14)
+    expect(pages).toHaveLength(15)
     expect(pages.find(([id]) => id === 'plugins')?.[1]).toBe('插件管理')
     expect((router as any).routes.map((r: any) => r.path)).toEqual(['/', '/login', ...pages.map(([id]) => `/${id}`)])
   })

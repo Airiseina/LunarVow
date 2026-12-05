@@ -1,0 +1,13 @@
+{
+  "plugin_id": "fixture",
+  "enabled": true,
+  "config_version": 2,
+  "config_values": {
+    "note": "新值"
+  },
+  "granted_capabilities": [
+    "push_forward",
+    "life_feed"
+  ],
+  "pending_commands": []
+}

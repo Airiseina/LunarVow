@@ -14,7 +14,7 @@ import (
 
 func pluginResult(c *gin.Context, value any, err error) {
 	switch {
-	case errors.Is(err, store.ErrPluginDisabled), errors.Is(err, store.ErrPluginOnline), errors.Is(err, store.ErrPluginConflict), errors.Is(err, store.ErrPluginBuiltin):
+	case errors.Is(err, pluginhost.ErrLifeFeedDisabled), errors.Is(err, store.ErrPluginDisabled), errors.Is(err, store.ErrPluginOnline), errors.Is(err, store.ErrPluginConflict), errors.Is(err, store.ErrPluginBuiltin):
 		c.JSON(409, gin.H{"error": err.Error()})
 	case errors.Is(err, store.ErrPluginMissing):
 		c.JSON(404, gin.H{"error": err.Error()})
@@ -23,9 +23,10 @@ func pluginResult(c *gin.Context, value any, err error) {
 	}
 }
 func registerPluginAPI(admin *gin.RouterGroup, o Options, username string) {
+	registerLifeFeedAdmin(admin, o)
 	s := o.ExternalPlugins
 	if s != nil {
-		registerPluginPlatformAdmin(admin, s, o.Plugins)
+		registerPluginPlatformAdmin(admin, s, o.Plugins, username)
 	}
 	open := func(c *gin.Context) pluginhost.ExternalRepository {
 		if s == nil || s.Open == nil {

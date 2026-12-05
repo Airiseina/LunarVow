@@ -4,6 +4,7 @@ package qqruntime
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -122,6 +123,30 @@ func (r Runtime) Run(ctx context.Context) {
 		scheduler.RunAdminTriggers(ctx, ledger, r.Policy, r.Client.FriendIDs, r.Log)
 	}()
 	if r.Chat != nil {
+		feedDone := make(chan struct{})
+		chatDone = append(chatDone, feedDone)
+		go func() {
+			defer close(feedDone)
+			summarize := func(call context.Context, input string, images []string) (string, error) {
+				if r.Blobs != nil && r.Blobs.Backend() == "seaweedfs" {
+					blobs := storage.PluginStore(r.Blobs)
+					images = append([]string(nil), images...)
+					for i, image := range images {
+						key, hosted := storage.PluginImageKey(blobs, image)
+						if !hosted {
+							continue
+						}
+						raw, err := blobs.Get(call, key)
+						if err != nil {
+							return "", err
+						}
+						images[i] = "data:" + http.DetectContentType(raw) + ";base64," + base64.StdEncoding.EncodeToString(raw)
+					}
+				}
+				return r.Chat.SummarizeLifeFeed(call, input, images)
+			}
+			scheduler.RunLifeFeed(ctx, store.ExternalPlugins{Pool: r.Pool, SourceID: ledger.SourceID, AdminID: r.AdminID}, summarize, r.Log)
+		}()
 		participation := scheduler.Participation{Ledger: ledger, Policy: r.Policy, Client: r.Client, Log: r.Log}
 		if r.Policy.ProactiveDM {
 			done := make(chan struct{})

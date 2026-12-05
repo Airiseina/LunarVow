@@ -84,6 +84,24 @@ func PluginStore(blobs BlobStore) BlobStore {
 	}
 }
 
+// PluginImageKey reverses a hosted plugin URL, including configured path/query prefixes.
+func PluginImageKey(blobs BlobStore, imageURL string) (string, bool) {
+	base, err := url.Parse(blobs.NapCatURL(""))
+	if err != nil {
+		return "", false
+	}
+	image, err := url.Parse(imageURL)
+	if err != nil || image.Scheme != base.Scheme || image.Host != base.Host || image.RawQuery != base.RawQuery {
+		return "", false
+	}
+	prefix := strings.TrimRight(base.Path, "/") + "/"
+	if !strings.HasPrefix(image.Path, prefix) {
+		return "", false
+	}
+	key := "/" + strings.TrimPrefix(image.Path, prefix)
+	return key, strings.HasPrefix(key, "/buckets/lunarvow/plugins/")
+}
+
 func (s SeaweedFSBlobStore) Backend() string { return "seaweedfs" }
 func blobURL(base, key string) string {
 	u, err := url.Parse(base)

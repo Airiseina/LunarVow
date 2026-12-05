@@ -2,7 +2,10 @@ package pluginhost
 
 import (
 	"lunarvow/internal/store"
+	"lunarvow/internal/trace"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestPluginSchemaDefaultsPreserveExplicitChoices(t *testing.T) {
@@ -57,5 +60,60 @@ func TestPluginSchemaImplicitDefaultsAndScalarLists(t *testing.T) {
 	values["values"] = []any{"true"}
 	if ValidatePluginConfig(schema, values) == nil {
 		t.Fatal("invalid scalar list")
+	}
+}
+
+func TestPluginConfigAllPathsAndExplicitNull(t *testing.T) {
+	order := 1
+	schema := map[string]store.PluginField{"count": {Type: "int", Default: 3.0}, "sources": {Type: "list", ItemType: "object", Items: map[string]store.PluginField{"url": {Type: "string"}}}, "summary": {Type: "object", Items: map[string]store.PluginField{"language": {Type: "text", Order: &order, Group: "基础"}}}, "fallback": {Type: "list", ItemType: "unknown"}}
+	values := MergePluginDefaults(schema, map[string]any{"count": nil, "sources": []any{map[string]any{"url": false}}, "summary": map[string]any{"language": 2.0}, "fallback": []any{"ok"}})
+	got := ValidatePluginConfigAll(schema, values)
+	want := []string{"count", "sources[0].url", "summary.language"}
+	if len(got) != len(want) {
+		t.Fatal(got)
+	}
+	for i, e := range got {
+		if e.Path != want[i] {
+			t.Fatal(got)
+		}
+	}
+	if values["count"] != nil {
+		t.Fatal("explicit null was replaced")
+	}
+	for _, key := range []string{"summary", "sources"} {
+		v := MergePluginDefaults(schema, map[string]any{key: nil})
+		if v[key] != nil {
+			t.Fatal("null replaced", key)
+		}
+	}
+}
+func TestPluginLogsMaskBeforeRuneTruncation(t *testing.T) {
+	trace.RegisterSecret("fixture-secret")
+	lines := make([]string, 20)
+	for i := range lines {
+		lines[i] = strings.Repeat("星", 310) + " fixture-secret"
+	}
+	lines[19] = "Bearer fixture-bearer fixture-secret"
+	got := cleanPluginLogs([]*[]string{&lines})
+	if len(*got) != 15 || len([]rune((*got)[0])) != 300 || strings.Contains((*got)[14], "fixture-") {
+		t.Fatal(got)
+	}
+	if cleanPluginLogs(nil) != nil || cleanPluginLogs([]*[]string{nil}) != nil {
+		t.Fatal("nil overwrote logs")
+	}
+	empty := []string{}
+	if v := cleanPluginLogs([]*[]string{&empty}); v == nil || len(*v) != 0 {
+		t.Fatal(v)
+	}
+}
+
+func TestLifeFeedTextTruncationAndControlCharacters(t *testing.T) {
+	text := CleanFeedText(strings.Repeat("星", 6000)+"\x00", 16384)
+	if len(text) > 16384 || !utf8.ValidString(text) || strings.ContainsRune(text, 0) {
+		t.Fatal("bad truncation")
+	}
+	v := cleanFeedMeta(map[string]any{"key": []any{"正文\x00\n保留"}}).(map[string]any)
+	if got := v["key"].([]any)[0]; got != "正文\n保留" {
+		t.Fatal(got)
 	}
 }

@@ -54,19 +54,21 @@ type ExternalRun struct {
 }
 type ExternalPlugin struct {
 	ExternalManifest
-	ConfigValues  map[string]any     `json:"config_values"`
-	ConfigVersion int64              `json:"config_version"`
-	Commands      []PluginCommand    `json:"recent_commands"`
-	EndpointToken string             `json:"-"`
-	Enabled       bool               `json:"enabled"`
-	Online        bool               `json:"online"`
-	Heartbeat     *time.Time         `json:"last_heartbeat_at"`
-	LastRun       *time.Time         `json:"last_run_at"`
-	LastStatus    string             `json:"last_status"`
-	LastSummary   string             `json:"last_summary"`
-	AdminID       string             `json:"admin_id"`
-	Recipients    []qq.PushRecipient `json:"recipients"`
-	RecentRuns    []ExternalRun      `json:"recent_runs"`
+	GrantedCapabilities []string           `json:"granted_capabilities"`
+	RecentLogs          []string           `json:"recent_logs"`
+	ConfigValues        map[string]any     `json:"config_values"`
+	ConfigVersion       int64              `json:"config_version"`
+	Commands            []PluginCommand    `json:"recent_commands"`
+	EndpointToken       string             `json:"-"`
+	Enabled             bool               `json:"enabled"`
+	Online              bool               `json:"online"`
+	Heartbeat           *time.Time         `json:"last_heartbeat_at"`
+	LastRun             *time.Time         `json:"last_run_at"`
+	LastStatus          string             `json:"last_status"`
+	LastSummary         string             `json:"last_summary"`
+	AdminID             string             `json:"admin_id"`
+	Recipients          []qq.PushRecipient `json:"recipients"`
+	RecentRuns          []ExternalRun      `json:"recent_runs"`
 }
 type ExternalPlugins struct {
 	Pool              *pgxpool.Pool
@@ -89,14 +91,14 @@ func (s ExternalPlugins) Register(ctx context.Context, m ExternalManifest) (bool
 }
 func (s ExternalPlugins) List(ctx context.Context) ([]ExternalPlugin, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT plugin_id,name,version,description,capabilities,enabled,
- coalesce(last_heartbeat_at>=now()-interval '10 minutes',false),last_heartbeat_at,last_run_at,last_status,last_summary,mode,endpoint_url,repo_url,config_schema,config_values,config_version,actions,fulfills FROM external_plugins ORDER BY plugin_id`)
+ coalesce(last_heartbeat_at>=now()-interval '10 minutes',false),last_heartbeat_at,last_run_at,last_status,last_summary,mode,endpoint_url,repo_url,config_schema,config_values,config_version,actions,fulfills,granted_capabilities,recent_logs FROM external_plugins ORDER BY plugin_id`)
 	if err != nil {
 		return nil, err
 	}
 	result := []ExternalPlugin{}
 	for rows.Next() {
 		var p ExternalPlugin
-		if err = rows.Scan(&p.PluginID, &p.Name, &p.Version, &p.Description, &p.Capabilities, &p.Enabled, &p.Online, &p.Heartbeat, &p.LastRun, &p.LastStatus, &p.LastSummary, &p.Mode, &p.EndpointURL, &p.RepoURL, &p.ConfigSchema, &p.ConfigValues, &p.ConfigVersion, &p.Actions, &p.Fulfills); err != nil {
+		if err = rows.Scan(&p.PluginID, &p.Name, &p.Version, &p.Description, &p.Capabilities, &p.Enabled, &p.Online, &p.Heartbeat, &p.LastRun, &p.LastStatus, &p.LastSummary, &p.Mode, &p.EndpointURL, &p.RepoURL, &p.ConfigSchema, &p.ConfigValues, &p.ConfigVersion, &p.Actions, &p.Fulfills, &p.GrantedCapabilities, &p.RecentLogs); err != nil {
 			rows.Close()
 			return nil, err
 		}

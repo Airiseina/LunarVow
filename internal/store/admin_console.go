@@ -141,7 +141,9 @@ func (c Console) EditMemory(ctx context.Context, in MemoryEdit, actor string) (i
 		}
 		if in.Visibility == "BOT_PUBLIC" {
 			in.Thread = ""
-			in.Subject = "bot"
+			if in.ID == 0 || in.Subject != "bot_self" {
+				in.Subject = "bot"
+			}
 		} else {
 			var matches bool
 			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM threads WHERE id=NULLIF($1,'')::uuid AND (kind='group' AND $3='GROUP_ONLY' OR kind='dm' AND owner_id=$2 AND $3='PRIVATE'))`, in.Thread, in.Subject, in.Visibility).Scan(&matches); err != nil {

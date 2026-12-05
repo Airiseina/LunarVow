@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"sort"
 	"time"
 
 	"lunarvow/internal/store"
@@ -52,16 +53,18 @@ func MergePluginDefaults(schema map[string]store.PluginField, values map[string]
 			raw, _ := json.Marshal(v)
 			_ = json.Unmarshal(raw, &v)
 		}
-		if field.Type == "object" {
-			object, _ := v.(map[string]any)
-			v = MergePluginDefaults(field.Items, object)
+		if field.Type == "object" && v != nil {
+			if object, yes := v.(map[string]any); yes {
+				v = MergePluginDefaults(field.Items, object)
+			}
 		}
 		if field.Type == "list" && field.ItemType == "object" {
 			if list, yes := v.([]any); yes {
 				copy := append([]any(nil), list...)
 				for i, item := range copy {
-					object, _ := item.(map[string]any)
-					copy[i] = MergePluginDefaults(field.Items, object)
+					if object, yes := item.(map[string]any); yes {
+						copy[i] = MergePluginDefaults(field.Items, object)
+					}
 				}
 				v = copy
 			}
@@ -70,91 +73,101 @@ func MergePluginDefaults(schema map[string]store.PluginField, values map[string]
 	}
 	return result
 }
+
+type FieldError struct {
+	Path    string `json:"path"`
+	Message string `json:"message"`
+}
+type ConfigErrors []FieldError
+
+func (e ConfigErrors) Error() string { return "配置校验失败" }
 func ValidatePluginConfig(schema map[string]store.PluginField, values map[string]any) error {
-	for key, field := range schema {
-		value, ok := values[key]
-		if !ok {
-			return store.InputError("缺少配置项：" + key)
-		}
-		invalid := func() error { return store.InputError(fmt.Sprintf("配置项 %s 的类型或范围无效", key)) }
-		switch field.Type {
-		case "string", "secret":
-			if _, ok := value.(string); !ok {
-				return invalid()
-			}
-		case "time":
-			v, ok := value.(string)
-			if !ok {
-				return invalid()
-			}
-			parsed, err := time.Parse("15:04", v)
-			if err != nil || parsed.Format("15:04") != v {
-				return invalid()
-			}
-		case "int", "float":
-			n, ok := value.(float64)
-			if !ok || math.IsNaN(n) || math.IsInf(n, 0) || field.Type == "int" && math.Trunc(n) != n {
-				return invalid()
-			}
-			if field.Min != nil && n < *field.Min || field.Max != nil && n > *field.Max {
-				return invalid()
-			}
-		case "bool":
-			if _, ok := value.(bool); !ok {
-				return invalid()
-			}
-		case "select":
-			if field.Special == "select_provider" {
-				if _, ok := value.(string); !ok {
-					return invalid()
-				}
-				continue
-			}
-			matched := false
-			for _, option := range field.Options {
-				if object, ok := option.(map[string]any); ok {
-					option = object["value"]
-				}
-				matched = matched || reflect.DeepEqual(value, option)
-			}
-			if !matched {
-				return invalid()
-			}
-		case "list":
-			items, ok := value.([]any)
-			if !ok {
-				return invalid()
-			}
-			for _, item := range items {
-				if field.ItemType == "object" {
-					object, ok := item.(map[string]any)
-					if !ok {
-						return invalid()
-					}
-					if err := ValidatePluginConfig(field.Items, object); err != nil {
-						return err
-					}
-				} else {
-					itemType := field.ItemType
-					if itemType == "" {
-						itemType = "string"
-					}
-					if err := ValidatePluginConfig(map[string]store.PluginField{key: {Type: itemType}}, map[string]any{key: item}); err != nil {
-						return err
-					}
-				}
-			}
-		case "object":
-			object, ok := value.(map[string]any)
-			if !ok {
-				return invalid()
-			}
-			if err := ValidatePluginConfig(field.Items, object); err != nil {
-				return err
-			}
-		default:
-			return store.InputError("不支持的配置类型：" + field.Type)
-		}
+	if e := ValidatePluginConfigAll(schema, values); len(e) > 0 {
+		return store.InputError(fmt.Sprintf("配置项 %s：%s", e[0].Path, e[0].Message))
 	}
 	return nil
+}
+func ValidatePluginConfigAll(schema map[string]store.PluginField, values map[string]any) []FieldError {
+	var out []FieldError
+	var validate func(store.PluginField, any, string)
+	var object func(map[string]store.PluginField, map[string]any, string)
+	object = func(fields map[string]store.PluginField, vals map[string]any, prefix string) {
+		keys := make([]string, 0, len(fields))
+		for k := range fields {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			path := k
+			if prefix != "" {
+				path = prefix + "." + k
+			}
+			validate(fields[k], vals[k], path)
+		}
+	}
+	validate = func(f store.PluginField, v any, path string) {
+		bad := func() { out = append(out, FieldError{path, "类型或范围无效"}) }
+		switch f.Type {
+		case "string", "secret", "text":
+			if _, ok := v.(string); !ok {
+				bad()
+			}
+		case "time":
+			x, ok := v.(string)
+			t, e := time.Parse("15:04", x)
+			if !ok || e != nil || t.Format("15:04") != x {
+				bad()
+			}
+		case "int", "float":
+			n, ok := v.(float64)
+			if !ok || math.IsNaN(n) || math.IsInf(n, 0) || f.Type == "int" && math.Trunc(n) != n || f.Min != nil && n < *f.Min || f.Max != nil && n > *f.Max {
+				bad()
+			}
+		case "bool":
+			if _, ok := v.(bool); !ok {
+				bad()
+			}
+		case "select":
+			if f.Special == "select_provider" {
+				if _, ok := v.(string); !ok {
+					bad()
+				}
+				return
+			}
+			for _, x := range f.Options {
+				if m, ok := x.(map[string]any); ok {
+					x = m["value"]
+				}
+				if reflect.DeepEqual(v, x) {
+					return
+				}
+			}
+			bad()
+		case "object":
+			if m, ok := v.(map[string]any); ok {
+				object(f.Items, m, path)
+			} else {
+				bad()
+			}
+		case "list":
+			items, ok := v.([]any)
+			if !ok {
+				bad()
+				return
+			}
+			typ := f.ItemType
+			switch typ {
+			case "object", "string", "text", "secret", "time", "int", "float", "bool":
+			default:
+				typ = "string"
+			}
+			for i, x := range items {
+				validate(store.PluginField{Type: typ, Items: f.Items}, x, fmt.Sprintf("%s[%d]", path, i))
+			}
+		default:
+			out = append(out, FieldError{path, "不支持的配置类型：" + f.Type})
+		}
+	}
+	object(schema, values, "")
+	return out
 }

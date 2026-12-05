@@ -20,11 +20,12 @@ type PlatformRepository interface {
 	ExternalRepository
 	Plugin(context.Context, string) (store.ExternalPlugin, error)
 	AuthenticatePlugin(context.Context, string) (string, error)
-	CreatePlugin(context.Context, store.ExternalManifest, string) (string, error)
+	CreatePlugin(context.Context, store.ExternalManifest, string, []string) (string, error)
 	RotatePluginToken(context.Context, string) (string, error)
 	UpdateManifest(context.Context, store.ExternalManifest, map[string]any, int64) error
 	SavePluginConfig(context.Context, string, map[string]any) (int64, error)
-	HeartbeatPlugin(context.Context, string, string, string) error
+	HeartbeatPlugin(context.Context, string, string, string, *[]string) error
+	GrantPluginCapabilities(context.Context, string, []string, string) error
 	QueuePluginCommand(context.Context, string, string, json.RawMessage) (int64, error)
 	ClaimPluginCommands(context.Context, string) ([]store.PluginCommand, error)
 	FinishPluginCommand(context.Context, string, int64, string, string) error
@@ -44,26 +45,31 @@ func (s *ExternalService) Platform(ctx context.Context) (PlatformRepository, err
 }
 
 type PluginSync struct {
-	PluginID        string                `json:"plugin_id"`
-	Enabled         bool                  `json:"enabled"`
-	ConfigVersion   int64                 `json:"config_version"`
-	ConfigValues    map[string]any        `json:"config_values"`
-	PendingCommands []store.PluginCommand `json:"pending_commands"`
+	GrantedCapabilities []string              `json:"granted_capabilities"`
+	PluginID            string                `json:"plugin_id"`
+	Enabled             bool                  `json:"enabled"`
+	ConfigVersion       int64                 `json:"config_version"`
+	ConfigValues        map[string]any        `json:"config_values"`
+	PendingCommands     []store.PluginCommand `json:"pending_commands"`
 }
 
-func (s *ExternalService) Sync(ctx context.Context, id, status, summary string, claim bool) (PluginSync, error) {
+func (s *ExternalService) Sync(ctx context.Context, id, status, summary string, claim bool, recentLogs ...*[]string) (PluginSync, error) {
 	repo, err := s.Platform(ctx)
 	if err != nil {
-		return PluginSync{}, err
-	}
-	if err = repo.HeartbeatPlugin(ctx, id, status, summary); err != nil {
 		return PluginSync{}, err
 	}
 	p, err := repo.Plugin(ctx, id)
 	if err != nil {
 		return PluginSync{}, err
 	}
-	out := PluginSync{PluginID: id, Enabled: p.Enabled, ConfigVersion: p.ConfigVersion, ConfigValues: p.ConfigValues, PendingCommands: []store.PluginCommand{}}
+	if len([]rune(p.EndpointToken)) >= 4 {
+		trace.RegisterSecret(p.EndpointToken)
+	}
+	registerConfigSecrets(p.ConfigSchema, p.ConfigValues)
+	if err = repo.HeartbeatPlugin(ctx, id, status, summary, cleanPluginLogs(recentLogs)); err != nil {
+		return PluginSync{}, err
+	}
+	out := PluginSync{GrantedCapabilities: p.GrantedCapabilities, PluginID: id, Enabled: p.Enabled, ConfigVersion: p.ConfigVersion, ConfigValues: p.ConfigValues, PendingCommands: []store.PluginCommand{}}
 	if claim && p.Enabled {
 		out.PendingCommands, err = repo.ClaimPluginCommands(ctx, id)
 	}
@@ -100,7 +106,8 @@ func (s *ExternalService) RegisterManifest(ctx context.Context, id string, m sto
 
 type PluginConnect struct {
 	store.ExternalManifest
-	BearerToken string `json:"bearer_token"`
+	GrantedCapabilities *[]string `json:"granted_capabilities"`
+	BearerToken         string    `json:"bearer_token"`
 }
 
 func (s *ExternalService) Connect(ctx context.Context, in PluginConnect, reservedIDs ...string) (string, PluginSync, error) {
@@ -142,18 +149,27 @@ func (s *ExternalService) Connect(ctx context.Context, in PluginConnect, reserve
 	if err != nil {
 		return "", PluginSync{}, err
 	}
-	token, err := repo.CreatePlugin(ctx, in.ExternalManifest, in.BearerToken)
+	granted := []string{"push_forward"}
+	if in.GrantedCapabilities != nil {
+		granted = *in.GrantedCapabilities
+	}
+	if err = ValidateCapabilities(granted); err != nil {
+		return "", PluginSync{}, err
+	}
+	token, err := repo.CreatePlugin(ctx, in.ExternalManifest, in.BearerToken, granted)
 	if err != nil {
 		return "", PluginSync{}, err
 	}
 	trace.RegisterSecret(token)
-	trace.RegisterSecret(in.BearerToken)
+	if len([]rune(in.BearerToken)) >= 4 {
+		trace.RegisterSecret(in.BearerToken)
+	}
 	if in.Mode == "http" {
 		sync, err := s.RegisterManifest(ctx, in.PluginID, in.ExternalManifest)
 		return token, sync, err
 	}
 	p, err := repo.Plugin(ctx, in.PluginID)
-	return token, PluginSync{PluginID: in.PluginID, Enabled: p.Enabled, ConfigVersion: p.ConfigVersion, ConfigValues: p.ConfigValues}, err
+	return token, PluginSync{GrantedCapabilities: p.GrantedCapabilities, PluginID: in.PluginID, Enabled: p.Enabled, ConfigVersion: p.ConfigVersion, ConfigValues: p.ConfigValues}, err
 }
 func (s *ExternalService) Configure(ctx context.Context, id string, values map[string]any) (int64, error) {
 	repo, err := s.Platform(ctx)
@@ -165,15 +181,15 @@ func (s *ExternalService) Configure(ctx context.Context, id string, values map[s
 		return 0, err
 	}
 	values = MergePluginDefaults(p.ConfigSchema, values)
-	if err = ValidatePluginConfig(p.ConfigSchema, values); err != nil {
-		return 0, err
+	if fields := ValidatePluginConfigAll(p.ConfigSchema, values); len(fields) > 0 {
+		return 0, ConfigErrors(fields)
 	}
 	version, err := repo.SavePluginConfig(ctx, id, values)
 	if err != nil {
 		return 0, err
 	}
 	if p.Mode == "http" {
-		err = s.httpPlugin(ctx, p.EndpointURL, p.EndpointToken, http.MethodPut, "config", map[string]any{"enabled": p.Enabled, "config_version": version, "config_values": values}, nil)
+		err = s.httpPlugin(ctx, p.EndpointURL, p.EndpointToken, http.MethodPut, "config", PluginSync{PluginID: id, Enabled: p.Enabled, ConfigVersion: version, ConfigValues: values, GrantedCapabilities: p.GrantedCapabilities}, nil)
 	}
 	return version, err
 }
@@ -191,7 +207,7 @@ func (s *ExternalService) SyncControl(ctx context.Context, id string) error {
 	if p.Mode != "http" {
 		return nil
 	}
-	return s.httpPlugin(ctx, p.EndpointURL, p.EndpointToken, http.MethodPut, "config", PluginSync{PluginID: id, Enabled: p.Enabled, ConfigVersion: p.ConfigVersion, ConfigValues: p.ConfigValues}, nil)
+	return s.httpPlugin(ctx, p.EndpointURL, p.EndpointToken, http.MethodPut, "config", PluginSync{GrantedCapabilities: p.GrantedCapabilities, PluginID: id, Enabled: p.Enabled, ConfigVersion: p.ConfigVersion, ConfigValues: p.ConfigValues}, nil)
 }
 func (s *ExternalService) PluginAction(ctx context.Context, id, action string, payload json.RawMessage) (int64, error) {
 	repo, err := s.Platform(ctx)
@@ -292,4 +308,58 @@ func (s *ExternalService) httpPlugin(ctx context.Context, base, token, method, p
 		}
 	}
 	return nil
+}
+
+func ValidateCapabilities(caps []string) error {
+	for _, v := range caps {
+		switch v {
+		case "push_forward", "life_feed", "profile_write", "chat_tool":
+		default:
+			return store.InputError("未知能力：" + v)
+		}
+	}
+	return nil
+}
+func cleanPluginLogs(input []*[]string) *[]string {
+	if len(input) == 0 || input[0] == nil {
+		return nil
+	}
+	lines := *input[0]
+	if len(lines) > 15 {
+		lines = lines[len(lines)-15:]
+	}
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		r := []rune(trace.Redact(line))
+		if len(r) > 300 {
+			r = r[:300]
+		}
+		out = append(out, string(r))
+	}
+	return &out
+}
+
+func registerConfigSecrets(schema map[string]store.PluginField, values map[string]any) {
+	for key, f := range schema {
+		v := values[key]
+		if f.Type == "secret" {
+			if text, ok := v.(string); ok && len([]rune(text)) >= 4 {
+				trace.RegisterSecret(text)
+			}
+		}
+		if m, ok := v.(map[string]any); ok {
+			registerConfigSecrets(f.Items, m)
+		}
+		if items, ok := v.([]any); ok {
+			for _, item := range items {
+				if m, ok := item.(map[string]any); ok {
+					registerConfigSecrets(f.Items, m)
+				} else if f.ItemType == "secret" {
+					if text, ok := item.(string); ok && len([]rune(text)) >= 4 {
+						trace.RegisterSecret(text)
+					}
+				}
+			}
+		}
+	}
 }

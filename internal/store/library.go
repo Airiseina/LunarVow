@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -86,12 +87,12 @@ func (l Library) PublicFact(ctx context.Context, key, body string, external bool
 		return err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE user_memories SET active=false,body='',valid_to=now() WHERE source_id=$1
-		AND visibility='BOT_PUBLIC' AND fact_key=$2 AND active`, source, key); err != nil {
+		AND visibility='BOT_PUBLIC' AND subject='bot' AND fact_key=$2 AND active`, source, key); err != nil {
 		return err
 	}
 	if body != "" {
 		var n int
-		if err = tx.QueryRow(ctx, `SELECT count(*) FROM user_memories WHERE source_id=$1 AND visibility='BOT_PUBLIC' AND active`, source).Scan(&n); err != nil {
+		if err = tx.QueryRow(ctx, `SELECT count(*) FROM user_memories WHERE source_id=$1 AND visibility='BOT_PUBLIC' AND subject='bot' AND active`, source).Scan(&n); err != nil {
 			return err
 		}
 		if n >= 80 {
@@ -184,4 +185,47 @@ func (l Library) Delete(ctx context.Context, id int64) (bool, error) {
 		return false, err
 	}
 	return true, tx.Commit(ctx)
+}
+
+// PromoteLifeFeed reuses the normal Markdown slicing pipeline. Remote preparation
+// completes before the feed lock and the short artifact/receipt transaction.
+func (l Library) PromoteLifeFeed(ctx context.Context, source string, id int64) (int64, error) {
+	f, err := (ExternalPlugins{Pool: l.Pool, SourceID: source}).LifeFeed(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	if f.Summary == "" {
+		return 0, InputError("请先完成见闻总结")
+	}
+	name := fmt.Sprintf("life-feed-%d.md", id)
+	body := fmt.Sprintf("# %s\n\n%s\n\n%s\n\n来源：%s\n", f.Title, f.Summary, f.Impression, f.URL)
+	chunks := l.prepareArtifact(ctx, name, body, true, false)
+	tx, err := l.Pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	var promoted *time.Time
+	var summary string
+	err = tx.QueryRow(ctx, `SELECT f.promoted_library_at,f.summary FROM bot_life_feeds f JOIN sources s ON s.id=f.source_id WHERE f.source_id=$1 AND f.id=$2 AND s.account_id=$3 AND s.kind='qq_onebot11' FOR UPDATE OF f`, source, id, l.Account).Scan(&promoted, &summary)
+	if err != nil {
+		return 0, err
+	}
+	if promoted != nil {
+		return 0, InputError("该见闻已晋升知识库")
+	}
+	if summary != f.Summary {
+		return 0, InputError("见闻刚被重新总结，请刷新后重试")
+	}
+	artifact, err := saveArtifact(ctx, tx, AccessScope{Source: source}, name, body, "", true, true)
+	if err != nil {
+		return 0, err
+	}
+	if err = saveArtifactChunks(ctx, tx, artifact, chunks); err != nil {
+		return 0, err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE bot_life_feeds SET promoted_library_at=now() WHERE id=$1`, id); err != nil {
+		return 0, err
+	}
+	return artifact, tx.Commit(ctx)
 }

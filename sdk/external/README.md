@@ -1,0 +1,13 @@
+# LunarVow 外部插件 SDK
+
+独立模块 `lunarvow/sdk/external`，Go 1.26，零第三方依赖。独立仓库可用 `require lunarvow/sdk/external v0.0.0` 和 `replace lunarvow/sdk/external => /path/to/LunarVow/sdk/external` 引入；正式发布独立仓库时再调整模块域名前缀。
+
+设置 `LUNARVOW_BASE_URL`、`LUNARVOW_PLUGIN_ID`、`LUNARVOW_PLUGIN_TOKEN` 后运行 `go run ./examples/pullbasic`。面板授予 `life_feed`，点击 refresh，原始素材即交给云端总结；插件无需模型 Key。
+
+`Runner.Run` 启动注册、30 秒心跳、热配置、日志与命令回执。`OnConfigChange(Sync)` 同时可读 enabled 和授权；停用时继续心跳。StateFile 默认 `./.lunarvow-plugin-state.json`，请挂载持久目录，每个插件使用独立文件。执行结果先原子保存再回报，重启收到相同 ID 会重用结果；副作用完成到状态写入之间的崩溃不能保证恰好一次，业务请求应使用命令 ID 作为幂等键。
+
+HTTP 模式使用 `Runner.Handler()`，可通过 `http.StripPrefix("/plugin", runner.Handler())` 挂载。BearerToken 是管理员配置的出站服务 Token，与 Client 使用的插件 Token 分开。配置变更回调和命令串行调用，回调内不应递归调用 Runner。
+
+RingLogHandler 包装 slog 下游，仅保留 INFO+ 最近15行/每行300字符；Token和嵌套 secret 字段自动登记，少于4字符的值忽略。HasCapability 读取最近同步的管理员实授能力。RequestProfileAction 仅预留客户端类型，服务器接口迁移38才实现；chat_tool 无实现。
+
+验证：`go test -race -count=1 ./...`、`go vet ./...`。testdata/protocol JSON 同时供服务端测试对拍。

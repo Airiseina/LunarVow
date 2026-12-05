@@ -64,13 +64,13 @@ func (f *platformFake) Plugin(_ context.Context, id string) (store.ExternalPlugi
 	}
 	return p, nil
 }
-func (f *platformFake) CreatePlugin(_ context.Context, m store.ExternalManifest, outbound string) (string, error) {
+func (f *platformFake) CreatePlugin(_ context.Context, m store.ExternalManifest, outbound string, granted []string) (string, error) {
 	if _, exists := f.plugins[m.PluginID]; exists {
 		return "", store.ErrPluginConflict
 	}
 	token := "fixture-token-" + m.PluginID
 	f.tokens[store.PluginTokenHash(token)] = m.PluginID
-	f.plugins[m.PluginID] = store.ExternalPlugin{ExternalManifest: m, Enabled: true, ConfigVersion: 1, ConfigValues: map[string]any{}, EndpointToken: outbound}
+	f.plugins[m.PluginID] = store.ExternalPlugin{ExternalManifest: m, Enabled: true, ConfigVersion: 1, ConfigValues: map[string]any{}, EndpointToken: outbound, GrantedCapabilities: granted}
 	return token, nil
 }
 func (f *platformFake) AuthenticatePlugin(_ context.Context, token string) (string, error) {
@@ -107,7 +107,9 @@ func (f *platformFake) SavePluginConfig(_ context.Context, id string, values map
 	f.plugins[id] = p
 	return p.ConfigVersion, nil
 }
-func (f *platformFake) HeartbeatPlugin(context.Context, string, string, string) error { return nil }
+func (f *platformFake) HeartbeatPlugin(context.Context, string, string, string, *[]string) error {
+	return nil
+}
 func (f *platformFake) QueuePluginCommand(_ context.Context, id, action string, payload json.RawMessage) (int64, error) {
 	cid := int64(len(f.commands[id]) + 1)
 	f.commands[id] = append(f.commands[id], store.PluginCommand{ID: cid, ActionID: action, Payload: payload, State: "queued"})
@@ -179,6 +181,14 @@ func TestPluginPlatformPullScopedTokenConfigAndCommands(t *testing.T) {
 	}
 	w = request("PUT", "/api/admin/plugins/demo-a/config", `{"clock":"09:00","enabled":false}`, "", session.Token)
 	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	w = request("PUT", "/api/admin/plugins/demo-a/config", `{"clock":null,"enabled":false}`, "", session.Token)
+	if w.Code != 400 || !strings.Contains(w.Body.String(), `"path":"clock"`) || !strings.Contains(w.Body.String(), `"field_errors"`) {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	w = request("GET", "/api/admin/plugins/demo-a", "", "", session.Token)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"granted_capabilities"`) || strings.Contains(w.Body.String(), "endpoint_token") {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	w = request("POST", "/api/admin/plugins/demo-a/actions/refresh", `{}`, "", session.Token)

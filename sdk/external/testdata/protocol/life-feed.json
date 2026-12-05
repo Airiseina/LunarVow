@@ -1,0 +1,14 @@
+{
+  "idempotency_key": "fixture:1",
+  "kind": "video",
+  "title": "公开视频",
+  "url": "https://example.com/video",
+  "text": "简介",
+  "meta": {
+    "duration": 123
+  },
+  "images": [
+    "https://example.com/image.gif"
+  ],
+  "trigger_event": false
+}
