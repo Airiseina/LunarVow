@@ -50,6 +50,7 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 		c.JSON(200, gin.H{"results": o.Search.Probe(c.Request.Context())})
 	})
 	actor := "admin:" + username
+	registerSchedules(admin, o.Relations)
 	if o.Personas != nil {
 		registerPersonas(admin, o.Personas, actor)
 	}
@@ -260,7 +261,7 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 			}
 			id, err := s.QueueAdminTrigger(c.Request.Context(), in.Kind, actor, in.Target)
 			if err != nil {
-				c.JSON(400, gin.H{"error": "请选择 memory、group、dm、rsi 或 sticker_patrol"})
+				c.JSON(400, gin.H{"error": "请选择 memory、group、group_open、dm、rsi 或 sticker_patrol"})
 				return
 			}
 			c.JSON(202, gin.H{"id": id, "state": "queued"})

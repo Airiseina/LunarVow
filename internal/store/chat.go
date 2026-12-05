@@ -18,20 +18,21 @@ import (
 )
 
 type Turn struct {
-	ID, Thread, Event        string
-	Message                  qq.Message
-	Watermark                int64
-	Fence                    int64
-	Deadline                 *time.Time
-	MemoryEpoch              int64
-	Lookup                   task.SearchEvidence
-	lookupID, lookupRevision int64
-	Proactive                bool
-	ParticipationScore       int
-	ParticipationDetail      string
-	SendMedia                bool
-	received                 time.Time
-	topic                    topicReference
+	ID, Thread, Event                        string
+	Message                                  qq.Message
+	Watermark                                int64
+	Fence                                    int64
+	Deadline                                 *time.Time
+	MemoryEpoch                              int64
+	Lookup                                   task.SearchEvidence
+	lookupID, lookupRevision                 int64
+	EventKind, ScheduleKind, ScheduleSummary string
+	Proactive                                bool
+	ParticipationScore                       int
+	ParticipationDetail                      string
+	SendMedia                                bool
+	received                                 time.Time
+	topic                                    topicReference
 }
 
 // Accept already holds the thread lock; command authorization is independent of the model.
@@ -62,14 +63,14 @@ func (s *QQStore) ClaimTurn(ctx context.Context, worker string, allowProactive .
 	var evidence []byte
 	err = tx.QueryRow(ctx, `SELECT t.id::text,t.logical_key,t.kind,COALESCE(t.group_id,''),p.id::text,p.actor_id,p.seq,p.received_at,
         COALESCE(p.topic_id::text,''),COALESCE(p.quoted_event_id::text,''),COALESCE(p.quoted_action_id::text,''),
-        (p.qq_observed OR p.kind='qq_dm_open'), coalesce(k.id,0),coalesce(k.input_revision,0),w.external_result::jsonb,
-        CASE WHEN p.kind='qq_dm_open' THEN p.proactive_until WHEN k.id IS NOT NULL THEN k.deadline_at WHEN t.kind='group' THEN COALESCE(p.qq_selected_at,p.received_at)+
-          CASE WHEN p.qq_observed THEN interval '120 seconds' ELSE interval '180 seconds' END END,p.qq_participation_score,p.qq_participation_detail
+        (p.qq_observed OR p.kind IN ('qq_dm_open','qq_group_open','qq_schedule_fire')), coalesce(k.id,0),coalesce(k.input_revision,0),w.external_result::jsonb,
+        CASE WHEN p.kind IN ('qq_dm_open','qq_group_open','qq_schedule_fire') THEN p.proactive_until WHEN k.id IS NOT NULL THEN k.deadline_at WHEN t.kind='group' THEN COALESCE(p.qq_selected_at,p.received_at)+
+          CASE WHEN p.qq_observed THEN interval '120 seconds' ELSE interval '180 seconds' END END,p.qq_participation_score,p.qq_participation_detail,p.kind
         FROM threads t JOIN LATERAL(
           SELECT e.id,e.actor_id,e.seq,e.received_at,m.topic_id,m.quoted_event_id,m.quoted_action_id,e.qq_observed,e.qq_selected_at,e.kind,e.proactive_until,e.qq_participation_score,e.qq_participation_detail
           FROM events e LEFT JOIN qq_topic_members m ON m.event_id=e.id
-          WHERE e.source_id=$1 AND e.thread_id=t.id AND e.chat_pending AND ($2 OR (NOT e.qq_observed AND e.kind<>'qq_dm_open'))
-          ORDER BY (e.qq_observed OR e.kind='qq_dm_open'),e.seq LIMIT 1
+          WHERE e.source_id=$1 AND e.thread_id=t.id AND e.chat_pending AND ($2 OR (NOT e.qq_observed AND e.kind NOT IN ('qq_dm_open','qq_group_open','qq_schedule_fire')))
+          ORDER BY (e.qq_observed OR e.kind IN ('qq_dm_open','qq_group_open','qq_schedule_fire')),e.seq LIMIT 1
         ) p ON true
         LEFT JOIN event_assignments assignment ON assignment.event_id=p.id AND assignment.intent_part=0 AND assignment.handler='chat'
         LEFT JOIN tickets k ON k.id=assignment.ticket_id AND k.workflow='chat.lookup.v1'
@@ -78,9 +79,9 @@ func (s *QQStore) ClaimTurn(ctx context.Context, worker string, allowProactive .
         AND NOT EXISTS(SELECT 1 FROM events prior WHERE prior.thread_id=t.id AND (prior.seq<p.seq OR p.qq_observed)
           AND `+unresolvedLookup+`)
         AND EXISTS(SELECT 1 FROM sources WHERE id=$1 AND enabled)
-        ORDER BY (p.qq_observed OR p.kind='qq_dm_open'),p.received_at,t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED`, s.SourceID, background).
+        ORDER BY (p.qq_observed OR p.kind IN ('qq_dm_open','qq_group_open','qq_schedule_fire')),p.received_at,t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED`, s.SourceID, background).
 		Scan(&t.Thread, &t.Message.ThreadKey, &t.Message.Kind, &t.Message.Group, &t.Event, &firstActor, &t.Watermark,
-			&t.received, &t.topic.topicID, &t.topic.eventID, &t.topic.actionID, &t.Proactive, &t.lookupID, &t.lookupRevision, &evidence, &t.Deadline, &t.ParticipationScore, &t.ParticipationDetail)
+			&t.received, &t.topic.topicID, &t.topic.eventID, &t.topic.actionID, &t.Proactive, &t.lookupID, &t.lookupRevision, &evidence, &t.Deadline, &t.ParticipationScore, &t.ParticipationDetail, &t.EventKind)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, tx.Commit(ctx)
 	}
@@ -93,6 +94,11 @@ func (s *QQStore) ClaimTurn(ctx context.Context, worker string, allowProactive .
 		}
 	}
 	t.Message.Actor = firstActor
+	if t.EventKind == "qq_schedule_fire" {
+		if err = tx.QueryRow(ctx, "SELECT kind,context_summary FROM bot_schedules WHERE fired_event_id=$1", t.Event).Scan(&t.ScheduleKind, &t.ScheduleSummary); err != nil {
+			return nil, err
+		}
+	}
 	// Private chat keeps its existing coalescing. A group turn can receive only
 	// consecutive, explicit supplements to its own topic from the same sender.
 	if !t.Proactive && t.lookupID == 0 {
@@ -125,7 +131,7 @@ func (s *QQStore) ClaimTurn(ctx context.Context, worker string, allowProactive .
 		return nil, err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE events SET chat_pending=false WHERE source_id=$1 AND thread_id=$2 AND chat_pending
-        AND seq BETWEEN (SELECT seq FROM events WHERE id=$4) AND $3 AND (qq_observed OR kind='qq_dm_open')=$5`, s.SourceID, t.Thread, t.Watermark, t.Event, t.Proactive); err != nil {
+        AND seq BETWEEN (SELECT seq FROM events WHERE id=$4) AND $3 AND (qq_observed OR kind IN ('qq_dm_open','qq_group_open','qq_schedule_fire'))=$5`, s.SourceID, t.Thread, t.Watermark, t.Event, t.Proactive); err != nil {
 		return nil, err
 	}
 	return t, tx.Commit(ctx)
@@ -211,7 +217,7 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
         UNION ALL
         SELECT e.seq,1,'assistant',left(o.payload#>>'{message,0,data,text}',1200),e.id,a.id,NULL::uuid,e.received_at
         FROM events e JOIN actions a ON a.event_id=e.id JOIN outbox o ON o.action_id=a.id
-        WHERE NOT $4 AND e.source_id=$1 AND e.thread_id=$2 AND e.seq<$3 AND e.kind='qq_dm_open'
+        WHERE NOT $4 AND e.source_id=$1 AND e.thread_id=$2 AND e.seq<$3 AND e.kind IN ('qq_dm_open','qq_group_open','qq_schedule_fire')
           AND a.qq_proactive='dm' AND a.turn_id IS NULL AND o.status='confirmed'
           AND NOT EXISTS(SELECT 1 FROM events newer WHERE newer.thread_id=e.thread_id AND newer.kind='qq_message'
             AND newer.seq>e.seq AND newer.seq<(SELECT seq FROM events WHERE id=$5))
@@ -395,12 +401,34 @@ func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p 
 	if err != nil {
 		return err
 	}
+	enqueued := false
+	skipReason := ""
+	commit := func() error {
+		if t.ScheduleKind != "" && !enqueued {
+			state, reason := "skipped", "model_silence"
+			if status == "expired" {
+				state, reason = "expired", "turn_expired"
+			} else if code != "" {
+				state, reason = "failed", code
+			} else if skipReason != "" {
+				reason = skipReason
+			}
+			if _, err := tx.Exec(ctx, "UPDATE bot_schedules SET state=$2,skip_reason=$3,updated_at=now() WHERE fired_event_id=$1 AND state='firing'", t.Event, state, reason); err != nil {
+				return err
+			}
+		}
+		return tx.Commit(ctx)
+	}
+	if !p.CanSend(t.Message.Kind, t.Message.Group) {
+		skipReason = "policy_revoked"
+	}
 	if status != "expired" && (text != "" || (code == "" && stickerQuery != "")) && p.CanSend(t.Message.Kind, t.Message.Group) {
 		if allowed, err := s.replyAllowed(ctx, tx, t.Message.Kind, t.Message.Actor, t.Message.Group, p.AdminID, p.CheckText(text)); err != nil || !allowed {
 			if err != nil {
 				return err
 			}
-			return tx.Commit(ctx)
+			skipReason = "policy_revoked"
+			return commit()
 		}
 		meta := taskReply{MemoryEpoch: t.MemoryEpoch}
 		if t.lookupID != 0 {
@@ -413,7 +441,8 @@ func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p 
 				if err != nil {
 					return err
 				}
-				return tx.Commit(ctx)
+				skipReason = "policy_revoked"
+				return commit()
 			}
 		}
 		if p.SendMedia && status == "completed" && t.Message.Actor != "anonymous" {
@@ -429,12 +458,13 @@ func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p 
 			if stickerQuery != "" && !t.Proactive && code == "" {
 				text = "图没翻到"
 			} else {
-				return tx.Commit(ctx)
+				return commit()
 			}
 		}
 		if err = s.enqueue(ctx, tx, t.Message, t.Event, t.Thread, t.ID, text, t.Deadline, meta); err != nil {
 			return err
 		}
+		enqueued = true
 	}
-	return tx.Commit(ctx)
+	return commit()
 }

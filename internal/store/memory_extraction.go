@@ -153,6 +153,9 @@ func (s *QQStore) CompleteExtraction(ctx context.Context, x *Extraction, accept 
 		if err != nil {
 			return err
 		}
+		if err = s.saveExtractedSchedules(ctx, tx, x); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }

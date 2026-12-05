@@ -34,13 +34,15 @@ type FriendScore struct {
 }
 
 type GroupScore struct {
-	ActiveUntil *time.Time `json:"active_until"`
-	NextCheckAt *time.Time `json:"next_check_at"`
-	MutedUntil  string     `json:"muted_until"`
-	ID          string
-	Score       int
-	Band        string
-	Muted       bool
+	ProactiveOptout bool       `json:"proactive_optout"`
+	NextOpenAfter   *time.Time `json:"next_open_after"`
+	ActiveUntil     *time.Time `json:"active_until"`
+	NextCheckAt     *time.Time `json:"next_check_at"`
+	MutedUntil      string     `json:"muted_until"`
+	ID              string
+	Score           int
+	Band            string
+	Muted           bool
 }
 
 const isNewGroup = `t.created_at>now()-interval '7 days'`
@@ -81,7 +83,7 @@ func (r Relations) Friends(ctx context.Context, selected string) ([]FriendScore,
 
 func (r Relations) Groups(ctx context.Context, selected string) ([]GroupScore, error) {
 	rows, err := r.Pool.Query(ctx, `SELECT t.group_id,COALESCE(g.score,5),
-      COALESCE(g.muted_until>now(),false),`+isNewGroup+`,g.active_until,g.next_check_at,coalesce(g.muted_until::text,'')
+      COALESCE(g.muted_until>now(),false),`+isNewGroup+`,g.active_until,g.next_check_at,coalesce(g.muted_until::text,''),coalesce(g.proactive_optout,false),g.next_open_after
       FROM threads t LEFT JOIN qq_group_activity g ON g.thread_id=t.id
       WHERE t.kind='group' AND t.logical_key='qq:'||$1||':group:'||t.group_id
       ORDER BY (t.group_id=$2) DESC,COALESCE(g.scored_at,t.created_at) DESC,t.id LIMIT 50`, r.Account, selected)
@@ -91,7 +93,7 @@ func (r Relations) Groups(ctx context.Context, selected string) ([]GroupScore, e
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (GroupScore, error) {
 		var group GroupScore
 		var newGroup bool
-		err := row.Scan(&group.ID, &group.Score, &group.Muted, &newGroup, &group.ActiveUntil, &group.NextCheckAt, &group.MutedUntil)
+		err := row.Scan(&group.ID, &group.Score, &group.Muted, &newGroup, &group.ActiveUntil, &group.NextCheckAt, &group.MutedUntil, &group.ProactiveOptout, &group.NextOpenAfter)
 		group.Band = groupBand(group.Score, newGroup)
 		return group, err
 	})

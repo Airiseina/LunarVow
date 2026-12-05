@@ -10,7 +10,7 @@ import (
 )
 
 func validTrigger(kind string) bool {
-	return kind == "memory" || kind == "group" || kind == "dm" || kind == "rsi" || kind == "sticker_patrol"
+	return kind == "memory" || kind == "group" || kind == "dm" || kind == "rsi" || kind == "sticker_patrol" || kind == "group_open"
 }
 
 func adminTriggerName(kind string) string {
@@ -19,6 +19,8 @@ func adminTriggerName(kind string) string {
 		return "记忆整理"
 	case "group":
 		return "群聊巡检"
+	case "group_open":
+		return "群主动开场"
 	case "dm":
 		return "主动私聊"
 	case "rsi":
@@ -37,8 +39,8 @@ func queueAdminTrigger(ctx context.Context, tx pgx.Tx, source, kind, actor, even
 	if len(target) > 0 {
 		selected = target[0]
 	}
-	if selected != "" && (kind != "dm" || !qq.ID(selected).Positive()) {
-		return 0, InputError("请选择有效的好友 QQ")
+	if selected != "" && ((kind != "dm" && kind != "group_open") || !qq.ID(selected).Positive()) {
+		return 0, InputError("请选择有效的好友 QQ 或群号")
 	}
 	var id int64
 	err := tx.QueryRow(ctx, `INSERT INTO admin_triggers(source_id,kind,actor,event_id,target_actor) VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5)

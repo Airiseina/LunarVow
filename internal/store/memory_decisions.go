@@ -99,7 +99,19 @@ func memoryInput(ctx context.Context, q memoryReader, a AccessScope, event, text
 			return in, e
 		}
 	}
-	return in, nil
+	scheduleRows, e := q.Query(ctx, `SELECT id,context_summary,fire_at FROM bot_schedules WHERE source_id=$1 AND thread_id=$2 AND creator_actor_id=$3 AND state='pending' ORDER BY fire_at LIMIT 100`, a.Source, a.Thread, a.Actor)
+	if e != nil {
+		return in, e
+	}
+	defer scheduleRows.Close()
+	for scheduleRows.Next() {
+		var b memory.PendingSchedule
+		if e = scheduleRows.Scan(&b.ID, &b.Summary, &b.FireAt); e != nil {
+			return in, e
+		}
+		in.PendingSchedules = append(in.PendingSchedules, b)
+	}
+	return in, scheduleRows.Err()
 }
 
 func recordMemoryCommand(ctx context.Context, tx pgx.Tx, event, key string) error {
@@ -233,8 +245,16 @@ func applyMemoryDecision(ctx context.Context, tx pgx.Tx, a AccessScope, event st
 	slog.InfoContext(ctx, "记忆语义决策", append(trace.MemoryFields(d.Key, d.Value, "", "", d.Visibility), "action", d.Action, "id", d.MemoryID, "event", event)...)
 	switch d.Action {
 	case "set_visibility":
+		if d.Visibility == "private_only" {
+			if err := cancelMemorySchedules(ctx, tx, a, d.Key, d.MemoryID, true); err != nil {
+				return err
+			}
+		}
 		return setMemoryVisibility(ctx, tx, a, d.MemoryID, d.Key, d.Visibility)
 	case "forget":
+		if err := cancelMemorySchedules(ctx, tx, a, d.Key, d.MemoryID, false); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `UPDATE proactive_followups f SET state='cancelled' WHERE f.source_id=$1 AND f.actor_id=$2 AND f.state IN ('pending','triggered') AND (f.topic=$3 OR f.source_event_id IN (SELECT me.event_id FROM memory_evidence me JOIN user_memories m ON m.id=me.memory_id WHERE m.source_id=$1 AND m.subject=$2 AND m.fact_key=$3 AND m.active))`, a.Source, a.Actor, d.Key); err != nil {
 			return err
 		}

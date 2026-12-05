@@ -152,3 +152,20 @@ func TestUncertainStickerRetainsLateReceiptAccounting(t *testing.T) {
 		}
 	}
 }
+
+func TestReminderAtSurvivesBubbleSplitting(t *testing.T) {
+	dm := deliveryParts(&store.QQDelivery{ScheduleKind: "reminder", Text: "起床啦\n七点了"}, map[string]any{"message": []any{map[string]any{"type": "text", "data": map[string]string{"text": "起床啦\n七点了"}}}}, nil)
+	if len(dm) != 1 {
+		t.Fatal("DM reminder split")
+	}
+	d := &store.QQDelivery{Text: "起床啦\n七点了"}
+	params := map[string]any{"message": []any{map[string]any{"type": "at", "data": map[string]string{"qq": "12345"}}, map[string]any{"type": "text", "data": map[string]string{"text": d.Text}}}}
+	parts := deliveryParts(d, params, nil)
+	if len(parts) != 1 {
+		t.Fatal("reminder must keep one structured message", parts)
+	}
+	raw, _ := json.Marshal(parts[0].message)
+	if !strings.Contains(string(raw), "12345") || !strings.Contains(string(raw), `"type":"at"`) {
+		t.Fatal(string(raw))
+	}
+}

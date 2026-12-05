@@ -290,6 +290,13 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 
 func (s *QQStore) enqueue(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread, turn, text string, deadline *time.Time, replies ...taskReply) error {
 	operation, params := qq.TextReply(m, text)
+	var creator string
+	if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT b.creator_actor_id FROM bot_schedules b WHERE b.fired_event_id=$1 AND b.kind='reminder' AND b.target_kind='group'),'')`, event).Scan(&creator); err != nil {
+		return err
+	}
+	if creator != "" {
+		params["message"] = []qq.Segment{{Type: "at", Data: map[string]string{"qq": creator}}, {Type: "text", Data: map[string]string{"text": " " + text}}}
+	}
 	raw, err := json.Marshal(params)
 	if err != nil {
 		return err
@@ -358,6 +365,7 @@ type QQDelivery struct {
 	TaskKind                                   string
 	MemoryEpoch                                int64
 	EventID, Proactive                         string
+	ScheduleKind                               string
 	MediaID, MediaVersion                      int64
 }
 
@@ -375,7 +383,7 @@ func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDel
 	    COALESCE(a.qq_media_id,0),COALESCE(a.qq_media_revision,0),
 	    COALESCE((SELECT string_agg(seg->'data'->>'text','' ORDER BY idx)
 	      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(o.payload->'message')='array' THEN o.payload->'message' ELSE '[]'::jsonb END)
-	      WITH ORDINALITY AS part(seg,idx) WHERE seg->>'type'='text'),'')
+	      WITH ORDINALITY AS part(seg,idx) WHERE seg->>'type'='text'),''),coalesce((SELECT kind FROM bot_schedules WHERE fired_event_id=a.event_id),'')
  FROM outbox o JOIN actions a ON a.id=o.action_id JOIN threads t ON t.id=a.thread_id JOIN sources s ON s.id=a.source_id
  WHERE a.source_id=$1 AND o.status='pending' AND a.status='authorized' AND o.next_attempt_at<=now() AND s.enabled
 	AND (a.task_reply_kind IS DISTINCT FROM 'result' OR NOT EXISTS(
@@ -383,7 +391,7 @@ func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDel
 	   WHERE prior.ticket_id=a.ticket_id AND prior.input_revision=a.input_revision AND prior.task_reply_kind='result'
 	     AND prior.task_part<a.task_part AND q.status IN ('pending','sending')))
 	ORDER BY (a.qq_proactive<>'') ASC,o.created_at,a.task_part,o.action_id LIMIT 1 FOR UPDATE OF o SKIP LOCKED`, s.SourceID).
-		Scan(&d.ActionID, &d.ThreadID, &d.Kind, &d.Group, &d.Owner, &d.Operation, &d.Payload, &d.Fence, &hash, &d.ExpiresAt, &expired, &d.TaskID, &d.TaskRevision, &d.TaskKind, &d.MemoryEpoch, &d.EventID, &d.Proactive, &d.MediaID, &d.MediaVersion, &d.Text)
+		Scan(&d.ActionID, &d.ThreadID, &d.Kind, &d.Group, &d.Owner, &d.Operation, &d.Payload, &d.Fence, &hash, &d.ExpiresAt, &expired, &d.TaskID, &d.TaskRevision, &d.TaskKind, &d.MemoryEpoch, &d.EventID, &d.Proactive, &d.MediaID, &d.MediaVersion, &d.Text, &d.ScheduleKind)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -555,6 +563,9 @@ func (s *QQStore) Finish(ctx context.Context, action string, fence int64, state,
 			return err
 		}
 		if _, err = tx.Exec(ctx, `SELECT id FROM threads WHERE id=$1 FOR UPDATE`, thread); err != nil {
+			return err
+		}
+		if err = s.recordScheduleDelivery(ctx, tx, action); err != nil {
 			return err
 		}
 		if err = s.recordProactiveDelivery(ctx, tx, action); err != nil {

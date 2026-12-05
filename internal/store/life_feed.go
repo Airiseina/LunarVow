@@ -249,6 +249,9 @@ func (s ExternalPlugins) FinishLifeFeed(ctx context.Context, f LifeFeed, r LifeF
 	if err != nil {
 		return err
 	}
+	if err = s.scheduleFeedEvents(ctx, tx, f, r); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 func (s ExternalPlugins) CleanupLifeFeeds(ctx context.Context) error {

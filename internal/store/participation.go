@@ -74,11 +74,11 @@ func (s *QQStore) adminParticipation(ctx context.Context, tx pgx.Tx, m qq.Messag
 		return true, s.participationReply(ctx, tx, m, event, thread, "服务正常。管理面板可查看模型、记忆与任务状态。")
 	case "trigger":
 		target := ""
-		if len(words) == 4 && words[2] == "dm" && qq.ID(words[3]).Positive() {
+		if len(words) == 4 && (words[2] == "dm" || words[2] == "group_open") && qq.ID(words[3]).Positive() {
 			target = words[3]
 		}
 		if len(words) < 3 || len(words) > 4 || !validTrigger(words[2]) || len(words) == 4 && target == "" {
-			return true, s.participationReply(ctx, tx, m, event, thread, "格式为 /管理 触发 记忆|群巡检|主动私聊|评判|表情巡视 [主动私聊可选好友QQ]。")
+			return true, s.participationReply(ctx, tx, m, event, thread, "格式为 /管理 触发 记忆|群巡检|群开场|主动私聊|评判|表情巡视 [主动私聊可选好友QQ，群开场可选群号]。")
 		}
 		if _, err := queueAdminTrigger(ctx, tx, s.SourceID, words[2], m.Actor, event, target); err != nil {
 			return true, err
@@ -92,6 +92,12 @@ func (s *QQStore) adminParticipation(ctx context.Context, tx pgx.Tx, m qq.Messag
 					return true, err
 				}
 				return true, s.participationReply(ctx, tx, m, event, thread, fmt.Sprintf("当前群好感分 %d。", score))
+			}
+			if words[3] == "禁主动" || words[3] == "开主动" {
+				if _, err := tx.Exec(ctx, `UPDATE qq_group_activity g SET proactive_optout=$2 FROM threads t WHERE t.id=g.thread_id AND t.logical_key=$1`, "qq:"+s.Account+":group:"+words[2], words[3] == "禁主动"); err != nil {
+					return true, err
+				}
+				return true, s.participationReply(ctx, tx, m, event, thread, "已更新该群主动开场开关。")
 			}
 			if words[3] == "静默" || words[3] == "解除静默" {
 				_, err := tx.Exec(ctx, `UPDATE qq_group_activity g SET muted_until=CASE WHEN $2 THEN 'infinity'::timestamptz ELSE NULL END,active_until=NULL,next_check_at=now() FROM threads t WHERE t.id=g.thread_id AND t.logical_key=$1`, "qq:"+s.Account+":group:"+words[2], words[3] == "静默")
@@ -121,7 +127,7 @@ func (s *QQStore) adminParticipation(ctx context.Context, tx pgx.Tx, m qq.Messag
 			return true, s.participationReply(ctx, tx, m, event, thread, reply)
 		}
 		if len(words) != 3 || !qq.ID(words[2]).Positive() {
-			return true, s.participationReply(ctx, tx, m, event, thread, "格式为 /管理 群 群号 [分数|恢复|静默|解除静默]。")
+			return true, s.participationReply(ctx, tx, m, event, thread, "格式为 /管理 群 群号 [分数|恢复|静默|解除静默|禁主动|开主动]。")
 		}
 		var score, retained, sampled, suppressed int
 		var band string
@@ -280,6 +286,18 @@ func (s *QQStore) DeliveryParticipationActive(ctx context.Context, d *QQDelivery
 }
 
 func (s *QQStore) proactiveActive(ctx context.Context, q taskQuery, d *QQDelivery, p qq.Policy) (bool, error) {
+	var kind string
+	if err := q.QueryRow(ctx, "SELECT kind FROM events WHERE id=$1", d.EventID).Scan(&kind); err != nil {
+		return false, err
+	}
+	if kind == "qq_schedule_fire" {
+		return s.scheduledActive(ctx, q, d, p)
+	}
+	if kind == "qq_group_open" {
+		var ok bool
+		err := q.QueryRow(ctx, `SELECT EXISTS(SELECT FROM events e JOIN qq_group_activity g ON g.thread_id=e.thread_id WHERE e.id=$1 AND e.source_id=$2 AND e.proactive_until>clock_timestamp() AND g.score>=60 AND NOT g.proactive_optout AND coalesce(g.muted_until<=now(),true) AND (SELECT enabled FROM proactive_group_config))`, d.EventID, s.SourceID).Scan(&ok)
+		return ok && p.CanSend("group", d.Group) && (p.TrialGroup == "" || p.TrialGroup == d.Group), err
+	}
 	var ok bool
 	switch d.Proactive {
 	case "group":

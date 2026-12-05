@@ -98,7 +98,7 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 		input = w.withImages(run, ledger, t, input, active)
 		text, err = w.Gateway.Chat(run, t.ID, input, active)
 		code = model.Code(err)
-		if err == nil && text != "" && t.Proactive && w.RSI.ProactiveGate(run) {
+		if err == nil && text != "" && t.Proactive && t.ScheduleKind != "reminder" && w.RSI.ProactiveGate(run) {
 			// Preserve enough of the turn's deadline to send the existing draft
 			// when the optional reviewer times out.
 			if deadline, ok := run.Deadline(); !ok || time.Until(deadline) > 8*time.Second {
@@ -108,10 +108,10 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 			}
 		}
 	}
-	if t.Proactive && strings.Contains(text, "保持沉默") {
+	if t.Proactive && strings.TrimSpace(text) == "保持沉默" {
 		w.Log.InfoContext(ctx, "机器人自主决定本轮保持沉默", "thread", t.Thread, "score", t.ParticipationScore)
 	}
-	if t.Proactive && (code != "" || text == qq.FixedReply || strings.Contains(text, "保持沉默")) {
+	if t.Proactive && (code != "" || text == qq.FixedReply || strings.TrimSpace(text) == "保持沉默") {
 		text = ""
 	}
 	if !t.Proactive && code != "" && code != "cancelled" && code != "disabled" && code != "policy_revoked" && run.Err() == nil {
@@ -122,6 +122,10 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 		if code == "" {
 			code = model.Code(run.Err())
 		}
+	}
+	if t.ScheduleKind == "reminder" && permitted && (text == "" || strings.TrimSpace(text) == "保持沉默") && code != "policy_revoked" && code != "cancelled" {
+		text = "提醒一下：" + t.ScheduleSummary
+		code = ""
 	}
 	stop()
 	<-watchDone

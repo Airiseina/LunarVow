@@ -16,7 +16,7 @@ import (
 // worker for a DM or group trigger. The five-minute DB lease exceeds work+finish.
 func RunAdminTriggers(ctx context.Context, s *store.QQStore, p qq.Policy, friends func(context.Context) ([]string, error), log *slog.Logger) {
 	var workers sync.WaitGroup
-	for _, kind := range []string{"sticker_patrol", "memory", "rsi", "group", "dm"} {
+	for _, kind := range []string{"sticker_patrol", "memory", "rsi", "group", "dm", "group_open"} {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
@@ -104,6 +104,11 @@ func executeAdminTrigger(work context.Context, s *store.QQStore, t *store.AdminT
 	case "group":
 		err = s.ScheduleParticipation(work, p, true)
 		progress = err == nil
+	case "group_open":
+		var group, reason string
+		group, reason, err = s.ScheduleGroupOpen(work, p, now, true, t.Target)
+		progress = group != "" && err == nil
+		dmResult = reason
 	case "dm":
 		var ids []string
 		if friends != nil {

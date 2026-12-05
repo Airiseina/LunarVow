@@ -18,6 +18,9 @@ func (s *QQStore) MemoryCurrent(ctx context.Context, thread, subject string, epo
 
 // PrepareContext separates authorized background, real dialogue and turn evidence.
 func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message, error) {
+	if t.EventKind == "qq_group_open" || t.EventKind == "qq_schedule_fire" {
+		return s.scheduledContext(ctx, t)
+	}
 	if s.Memory.Resolve != nil {
 		services, err := s.Memory.Resolve(ctx)
 		if err != nil {

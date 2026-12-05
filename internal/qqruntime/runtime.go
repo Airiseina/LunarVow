@@ -29,6 +29,7 @@ import (
 	"lunarvow/internal/worker/chat"
 	"lunarvow/internal/worker/search"
 	"lunarvow/internal/worker/sticker"
+	"lunarvow/internal/worker/surf"
 )
 
 type Runtime struct {
@@ -148,6 +149,13 @@ func (r Runtime) Run(ctx context.Context) {
 			scheduler.RunLifeFeed(ctx, store.ExternalPlugins{Pool: r.Pool, SourceID: ledger.SourceID, AdminID: r.AdminID}, summarize, r.Log)
 		}()
 		participation := scheduler.Participation{Ledger: ledger, Policy: r.Policy, Client: r.Client, Log: r.Log}
+		for _, run := range []func(context.Context){participation.Schedules, participation.GroupOpen, participation.CalendarScan, func(c context.Context) {
+			scheduler.RunSurf(c, ledger, surf.Worker{Lookup: r.Lookup, Queries: r.Chat.SurfQueries}, r.Log)
+		}} {
+			done := make(chan struct{})
+			chatDone = append(chatDone, done)
+			go func() { defer close(done); run(ctx) }()
+		}
 		if r.Policy.ProactiveDM {
 			done := make(chan struct{})
 			chatDone = append(chatDone, done)

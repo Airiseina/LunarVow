@@ -26,6 +26,7 @@ type ChatContext struct {
 	Group, Proactive, ActorFriend    bool
 	Score, ActorScore                int
 	Navigation, Summary, StickerHint string
+	ProactivePrompt                  string
 }
 
 // AssembleChat keeps all reusable instructions and background before history,
@@ -64,7 +65,9 @@ func AssembleChat(p prompt.Persona, style string, input []Message) []Message {
 		prefix.WriteString("\n" + session.StickerHint)
 	}
 	if session.Proactive {
-		if session.Group {
+		if session.ProactivePrompt != "" {
+			prefix.WriteString("\n" + session.ProactivePrompt)
+		} else if session.Group {
 			prefix.WriteString("\n" + prompt.ProactiveGroup)
 		} else {
 			prefix.WriteString("\n" + prompt.ProactiveDM)
@@ -89,7 +92,7 @@ func AssembleChat(p prompt.Persona, style string, input []Message) []Message {
 	// Usually the last entry is the triggering user; group patrol may include
 	// later real speakers, all of whom remain genuine dialogue.
 	last := len(dialogue) - 1
-	if (session.Proactive && !session.Group) || last < 0 || dialogue[last].Role != "user" {
+	if (session.Proactive && (!session.Group || session.ProactivePrompt != "")) || last < 0 || dialogue[last].Role != "user" {
 		result = append(result, dialogue...)
 		if tail != "" {
 			result = append(result, Message{Role: "user", Kind: "context", Text: tail})

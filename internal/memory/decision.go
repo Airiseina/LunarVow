@@ -25,22 +25,26 @@ type Followup struct {
 	GroupSpillover bool    `json:"group_spillover,omitempty"`
 }
 type Input struct {
-	Attachments   []string    `json:"current_attachments,omitempty"`
-	Kind          string      `json:"conversation_kind,omitempty"`
-	Now           string      `json:"current_time,omitempty"`
-	GroupActivity []Statement `json:"group_activity,omitempty"`
-	Text          string      `json:"message"`
-	History       []Statement `json:"recent_messages,omitempty"`
-	Facts         []KnownFact `json:"memories,omitempty"`
+	PendingSchedules []PendingSchedule `json:"pending_schedules,omitempty"`
+	Attachments      []string          `json:"current_attachments,omitempty"`
+	Kind             string            `json:"conversation_kind,omitempty"`
+	Now              string            `json:"current_time,omitempty"`
+	GroupActivity    []Statement       `json:"group_activity,omitempty"`
+	Text             string            `json:"message"`
+	History          []Statement       `json:"recent_messages,omitempty"`
+	Facts            []KnownFact       `json:"memories,omitempty"`
 }
 type Decision struct {
-	Followup   *Followup `json:"followup,omitempty"`
-	Action     string    `json:"action"`
-	MemoryID   int64     `json:"memory_id,omitempty"`
-	Key        string    `json:"key,omitempty"`
-	Value      string    `json:"value,omitempty"`
-	Visibility string    `json:"visibility,omitempty"`
-	Private    bool      `json:"private_request,omitempty"`
+	Schedules         []Schedule    `json:"schedules,omitempty"`
+	Anniversaries     []Anniversary `json:"anniversaries,omitempty"`
+	CancelScheduleIDs []int64       `json:"cancel_schedule_ids,omitempty"`
+	Followup          *Followup     `json:"followup,omitempty"`
+	Action            string        `json:"action"`
+	MemoryID          int64         `json:"memory_id,omitempty"`
+	Key               string        `json:"key,omitempty"`
+	Value             string        `json:"value,omitempty"`
+	Visibility        string        `json:"visibility,omitempty"`
+	Private           bool          `json:"private_request,omitempty"`
 }
 
 func ParseDecision(raw string, in Input) (Decision, error) {
@@ -54,6 +58,9 @@ func ParseDecision(raw string, in Input) (Decision, error) {
 		return d, err
 	}
 	// Accept the former extraction schema while operators change model presets.
+	if d.Action == "" && (len(d.Schedules) > 0 || len(d.Anniversaries) > 0 || len(d.CancelScheduleIDs) > 0) {
+		d.Action = "none"
+	}
 	if d.Action == "" {
 		n, keep, err := Classified(raw, in.Text, "")
 		if err != nil {
@@ -80,7 +87,7 @@ func ParseDecision(raw string, in Input) (Decision, error) {
 	d.Value = strings.TrimSpace(d.Value)
 	switch d.Action {
 	case "none":
-		return Decision{Action: "none", Followup: d.Followup}, nil
+		return d, nil
 	case "upsert":
 		if d.Key == "" || len([]rune(d.Key)) > 50 || d.Value == "" || len(d.Value) > 1200 {
 			return d, errors.New("invalid memory value")

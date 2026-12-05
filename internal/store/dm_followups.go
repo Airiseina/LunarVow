@@ -68,7 +68,7 @@ func (s *QQStore) recordProactiveDelivery(ctx context.Context, tx pgx.Tx, action
 	var actor string
 	var score int
 	err := tx.QueryRow(ctx, `SELECT r.actor_id,r.score FROM actions a JOIN events e ON e.id=a.event_id JOIN qq_relations r ON r.source_id=e.source_id AND r.actor_id=e.actor_id
- WHERE a.id=$1 AND a.source_id=$2 AND a.qq_proactive='dm' AND e.kind='qq_dm_open'
+ WHERE a.id=$1 AND a.source_id=$2 AND a.qq_proactive='dm' AND (e.kind='qq_dm_open' OR EXISTS(SELECT FROM bot_schedules b WHERE b.id=e.schedule_id AND b.kind='external_event' AND b.target_kind='dm'))
  AND NOT EXISTS(SELECT FROM events newer WHERE newer.thread_id=e.thread_id AND newer.seq>e.seq AND newer.kind='qq_message') FOR UPDATE OF r`, action, s.SourceID).Scan(&actor, &score)
 	if err == pgx.ErrNoRows {
 		return nil

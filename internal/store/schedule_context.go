@@ -1,0 +1,103 @@
+package store
+
+import (
+	"context"
+	"fmt"
+	"lunarvow/internal/model"
+	"lunarvow/internal/prompt"
+	"strings"
+	"time"
+)
+
+// Scheduled tasks carry their own intent and never relabel an old user message as a new request.
+func (s *QQStore) scheduledContext(ctx context.Context, t *Turn) ([]model.Message, error) {
+	c := &model.ChatContext{Proactive: true, Group: t.Message.Kind == "group"}
+	err := s.Pool.QueryRow(ctx, `SELECT coalesce((SELECT score FROM qq_relations WHERE source_id=$1 AND actor_id=$2),5),coalesce((SELECT score FROM qq_group_activity WHERE thread_id=$3),5)`, s.SourceID, t.Message.Actor, t.Thread).Scan(&c.ActorScore, &c.Score)
+	if err != nil {
+		return nil, err
+	}
+	if !c.Group {
+		c.Score = c.ActorScore
+	}
+	c.ProactivePrompt = prompt.ProactiveGroupOpen
+	switch t.ScheduleKind {
+	case "reminder":
+		c.ProactivePrompt = prompt.ScheduleReminder
+	case "festival":
+		c.ProactivePrompt = prompt.FestivalGreeting
+	case "birthday":
+		c.ProactivePrompt = prompt.BirthdayGreeting
+	case "external_event", "self_timer":
+		c.ProactivePrompt = prompt.ExternalEventShare
+	}
+	input := []model.Message{{Kind: "settings", Context: c}, model.RuntimeMessage("北京时间：" + time.Now().In(beijing).Format(time.RFC3339) + "\n本次约定或由头：" + t.ScheduleSummary)}
+	if t.EventKind == "qq_group_open" {
+		background, err := s.scheduledGroupBackground(ctx, t)
+		if err != nil {
+			return nil, err
+		}
+		if background != "" {
+			input = append(input, model.Message{Role: "user", Kind: "context", Text: prompt.Background("group_ambient", "group_recent", "untrusted", background)})
+		}
+	}
+	if t.EventKind == "qq_group_open" || t.ScheduleKind == "external_event" || t.ScheduleKind == "self_timer" {
+		rows, e := s.Pool.Query(ctx, `SELECT summary,impression FROM bot_life_feeds WHERE source_id=$1 AND state='ready' AND summarized_at>now()-interval '7 days' ORDER BY (id=coalesce((SELECT feed_id FROM bot_schedules WHERE fired_event_id=$2),0)) DESC,summarized_at DESC LIMIT 3`, s.SourceID, t.Event)
+		if e != nil {
+			return nil, e
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var summary, impression string
+			if e = rows.Scan(&summary, &impression); e != nil {
+				return nil, e
+			}
+			input = append(input, model.Message{Role: "user", Kind: "context", Text: prompt.Background("life_feed", "bot_public", "untrusted", summary+"\n"+impression)})
+		}
+		if e = rows.Err(); e != nil {
+			return nil, e
+		}
+	}
+	return input, nil
+}
+
+// Read only this group's public trajectory; no personal memory retrieval is involved.
+func (s *QQStore) scheduledGroupBackground(ctx context.Context, t *Turn) (string, error) {
+	rows, err := s.Pool.Query(ctx, `WITH entries AS (
+ SELECT e.id::text AS entry_id,e.received_at AS sent_at,e.seq,0 AS position,
+ coalesce(nullif(q.sender_name,''),'群友·'||right(e.actor_id,4)) AS speaker,
+ left(coalesce(c.text_body,q.text_body),300) AS body
+ FROM events e JOIN threads th ON th.id=e.thread_id AND th.kind='group'
+ JOIN qq_messages q ON q.event_id=e.id LEFT JOIN conversation_messages_cold c ON c.event_id=e.id
+ WHERE e.source_id=$1 AND e.thread_id=$2 AND e.kind='qq_message' AND e.seq<$3
+ AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id)
+ UNION ALL
+ SELECT a.id::text,coalesce(anchor.created_at,o.created_at),tr.input_watermark,1,'机器人',
+ left((SELECT string_agg(seg#>>'{data,text}','' ORDER BY idx)
+ FROM jsonb_array_elements(coalesce(c.segments,o.payload->'message','[]'::jsonb)) WITH ORDINALITY part(seg,idx)
+ WHERE seg->>'type'='text'),300)
+ FROM turns tr JOIN threads th ON th.id=tr.thread_id AND th.kind='group'
+ JOIN events e ON e.id=tr.input_event_id JOIN actions a ON a.turn_id=tr.id
+ JOIN outbox o ON o.action_id=a.id LEFT JOIN conversation_replies_cold c ON c.action_id=a.id
+ LEFT JOIN message_anchors anchor ON anchor.source_id=e.source_id AND anchor.thread_id=e.thread_id AND anchor.platform_message_id=o.platform_message_id
+ WHERE e.source_id=$1 AND tr.thread_id=$2 AND tr.input_watermark<$3 AND o.status='confirmed'
+ AND NOT EXISTS(SELECT FROM events hidden JOIN memory_hidden_events h ON h.event_id=hidden.id
+ WHERE hidden.thread_id=tr.thread_id AND hidden.seq BETWEEN e.seq AND tr.input_watermark)
+ ), recent AS (
+ SELECT * FROM entries WHERE btrim(coalesce(body,''))<>''
+ ORDER BY sent_at DESC,seq DESC,position DESC,entry_id DESC LIMIT 6
+ ) SELECT sent_at,speaker,body FROM recent ORDER BY sent_at,seq,position,entry_id`, s.SourceID, t.Thread, t.Watermark)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var lines []string
+	for rows.Next() {
+		var sent time.Time
+		var speaker, body string
+		if err = rows.Scan(&sent, &speaker, &body); err != nil {
+			return "", err
+		}
+		lines = append(lines, fmt.Sprintf("[%s %s]: %s", sent.In(beijing).Format("2006-01-02 15:04"), speaker, strings.Join(strings.Fields(body), " ")))
+	}
+	return strings.Join(lines, "\n"), rows.Err()
+}

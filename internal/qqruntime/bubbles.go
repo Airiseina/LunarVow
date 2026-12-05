@@ -20,7 +20,15 @@ type bubblePart struct {
 type sendCommand func(context.Context, string, map[string]any, string) (napcat.Response, bool, error)
 
 func deliveryParts(d *store.QQDelivery, params map[string]any, media any) []bubblePart {
-	if d.TaskKind != "" {
+	hasAt := false
+	if segments, ok := params["message"].([]any); ok {
+		for _, segment := range segments {
+			if v, ok := segment.(map[string]any); ok && v["type"] == "at" {
+				hasAt = true
+			}
+		}
+	}
+	if d.TaskKind != "" || hasAt || d.ScheduleKind == "reminder" {
 		message := params["message"]
 		if segments, ok := message.([]any); ok && media != nil {
 			message = append(append([]any(nil), segments...), media)
