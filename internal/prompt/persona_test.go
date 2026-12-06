@@ -18,7 +18,7 @@ func TestSenaV3ExactApprovedTextAndMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	actual := map[string]string{"Core": DefaultCore, "AffinityLow": DefaultAffinityLow, "AffinityMid": DefaultAffinityMid, "AffinityHigh": DefaultAffinityHigh, "VisionTaste": DefaultVisionTaste, "RSIAnchor": DefaultRSIAnchor}
-	sql, err := migrations.FS.ReadFile("00031_persona_sena_v3.sql")
+	sql, err := migrations.FS.ReadFile("00001_init.sql")
 	if err != nil {
 		t.Fatal(err)
 	}

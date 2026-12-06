@@ -14,9 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/jackc/pgx/v5/stdlib"
-	"github.com/pressly/goose/v3"
 	"lunarvow/internal/config"
 	"lunarvow/internal/diagnostics"
 	"lunarvow/internal/model"
@@ -26,82 +23,7 @@ import (
 	"lunarvow/internal/qqruntime"
 	"lunarvow/internal/store"
 	"lunarvow/internal/task"
-	"lunarvow/migrations"
 )
-
-func verifyLegacyLookupUpgrade(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
-	t.Helper()
-	db := stdlib.OpenDB(*pool.Config().ConnConfig)
-	defer db.Close()
-	p, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = p.DownTo(ctx, 4); err != nil {
-		t.Fatal(err)
-	}
-	_, err = pool.Exec(ctx, `WITH s AS (
-		INSERT INTO sources(kind,account_id) VALUES('qq_onebot11','19991') RETURNING id
-	), h AS (
-		INSERT INTO threads(logical_key,kind,owner_id) VALUES('qq:19991:dm:19992','dm','19992') RETURNING id
-	), e AS (
-		INSERT INTO events(source_id,dedup_key,thread_id,seq,kind,actor_id,occurred_at)
-		SELECT s.id,'legacy-a4',h.id,1,'qq_message','19992',now() FROM s,h RETURNING id,source_id,thread_id
-	), t AS (
-		INSERT INTO tickets(source_id,thread_id,origin_event_id,requester,workflow,goal,state,deadline_at)
-		SELECT source_id,thread_id,id,'19992','demo.v1','old demo','waiting_user',now()+interval '10 minutes' FROM e RETURNING id
-	), w AS (
-		INSERT INTO worker_states(ticket_id) SELECT id FROM t
-	), j AS (
-		INSERT INTO jobs(kind,owner_kind,owner_id,status,dedup_key) SELECT 'a4_route','event',id,'queued','legacy-a4' FROM e
-	), a AS (
-		INSERT INTO actions(source_id,event_id,thread_id,actor_account,operation,destination,payload_hash,idempotency_key,
-			policy_revision,status,ticket_id,task_reply_kind,task_part)
-		SELECT source_id,e.id,thread_id,'19991','send_private_msg','qq:19991:dm:19992','test','legacy-a4',0,'authorized',t.id,'prompt',0
-		FROM e,t RETURNING id
-	)
-	INSERT INTO outbox(action_id,payload_ref,status) SELECT id,'legacy-a4','pending' FROM a`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = p.UpTo(ctx, 9); err != nil {
-		t.Fatal(err)
-	}
-	_, err = pool.Exec(ctx, `WITH origin AS (
-        SELECT id,source_id,thread_id,actor_id FROM events WHERE dedup_key='legacy-a4'
-      ), relation AS (
-        INSERT INTO qq_relations(source_id,actor_id,score) SELECT source_id,actor_id,60 FROM origin RETURNING source_id
-      ), followup AS (
-        INSERT INTO qq_followups(event_id,source_id,actor_id,body,expires_at,state)
-        SELECT e.id,e.source_id,e.actor_id,'legacy reminder',now()+interval '1 day','queued'
-        FROM origin e JOIN relation r ON r.source_id=e.source_id
-      ), reminder AS (
-        INSERT INTO actions(source_id,event_id,thread_id,actor_account,operation,destination,payload_hash,idempotency_key,policy_revision,status,qq_proactive)
-        SELECT source_id,id,thread_id,'19991','send_private_msg','qq:19991:dm:19992','test','qq:followup:'||id,0,'authorized','dm'
-        FROM origin RETURNING id
-      ) INSERT INTO outbox(action_id,payload_ref,status) SELECT id,'legacy-reminder','pending' FROM reminder`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = p.Up(ctx); err != nil {
-		t.Fatal(err)
-	}
-	var ok bool
-	err = pool.QueryRow(ctx, `SELECT t.state='cancelled' AND j.status='cancelled' AND a.status='rejected'
-		AND o.status='cancelled' AND o.outcome_code='legacy_demo_retired'
-		FROM tickets t JOIN jobs j ON j.owner_id=t.origin_event_id JOIN actions a ON a.ticket_id=t.id
-		JOIN outbox o ON o.action_id=a.id WHERE j.dedup_key='legacy-a4'`).Scan(&ok)
-	if err != nil || !ok {
-		t.Fatal("version 4 work or delivery did not retire", err)
-	}
-	err = pool.QueryRow(ctx, `SELECT f.state='cancelled' AND a.status='rejected' AND o.status='cancelled'
-      AND o.outcome_code='legacy_followup_retired' AND r.score=60
-      FROM qq_followups f JOIN actions a ON a.idempotency_key='qq:followup:'||f.event_id
-      JOIN outbox o ON o.action_id=a.id JOIN qq_relations r ON r.source_id=f.source_id AND r.actor_id=f.actor_id`).Scan(&ok)
-	if err != nil || !ok {
-		t.Fatal("legacy followup was not retired independently of score activation", err)
-	}
-}
 
 type lookupModel struct{}
 
@@ -167,7 +89,6 @@ func TestA4ConversationalLookupAndManagementBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	verifyLegacyLookupUpgrade(t, ctx, pool)
 	catalog := store.Models{Pool: pool}
 	if err = catalog.Activate(ctx, 0, "test"); err != nil {
 		t.Fatal(err)

@@ -1,6 +1,7 @@
 /.env
 /.secrets/
 /.cache/
+/.idea/
 /bin/
 /reports/
 /config.local.json
@@ -12,8 +13,5 @@
 /web/dist/app.html
 /.agents/
 /local_memeval/
-/docs/*
-!/docs/plugin-protocol.md
 /AGENTS.md
-/README.md
 /CHANGELOG.md

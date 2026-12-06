@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"testing"
-	"testing/fstest"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -43,27 +42,23 @@ func TestProfileMigrationUpDown(t *testing.T) {
 		_, _ = base.Exec(clean, "DROP SCHEMA "+schema+" CASCADE")
 	}()
 	local := cfg.Copy()
-	local.ConnConfig.RuntimeParams["search_path"] = schema
+	local.ConnConfig.RuntimeParams["search_path"] = schema + ",public"
 	pool, e := pgxpool.NewWithConfig(ctx, local)
 	if e != nil {
 		t.Fatal(e)
 	}
 	defer pool.Close()
-	if _, e = pool.Exec(ctx, `CREATE TABLE sources(id uuid PRIMARY KEY);CREATE TABLE external_plugins(plugin_id text PRIMARY KEY);INSERT INTO sources VALUES('00000000-0000-0000-0000-000000000001')`); e != nil {
-		t.Fatal(e)
-	}
-	raw, e := migrations.FS.ReadFile("00038_profile_and_qzone.sql")
-	if e != nil {
-		t.Fatal(e)
-	}
 	db := stdlib.OpenDB(*local.ConnConfig)
 	defer db.Close()
-	p, e := goose.NewProvider(goose.DialectPostgres, db, fstest.MapFS{"00038_profile_and_qzone.sql": &fstest.MapFile{Data: raw}})
+	p, e := goose.NewProvider(goose.DialectPostgres, db, migrations.FS, goose.WithTableName(schema+".goose_db_version"))
 	if e != nil {
 		t.Fatal(e)
 	}
 	for range 2 {
 		if _, e = p.Up(ctx); e != nil {
+			t.Fatal(e)
+		}
+		if _, e = pool.Exec(ctx, `INSERT INTO sources(id,kind,account_id) VALUES('00000000-0000-0000-0000-000000000001','qq_onebot11','10001')`); e != nil {
 			t.Fatal(e)
 		}
 		var disabled bool

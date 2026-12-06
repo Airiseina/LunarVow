@@ -10,7 +10,6 @@ import (
 	"os"
 	"sync"
 	"testing"
-	"testing/fstest"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -51,47 +50,35 @@ func TestExternalPluginMigrationAndLifecycle(t *testing.T) {
 		_, _ = base.Exec(cleanup, "DROP SCHEMA "+schema+" CASCADE")
 	}()
 	local := cfg.Copy()
-	local.ConnConfig.RuntimeParams["search_path"] = schema
+	local.ConnConfig.RuntimeParams["search_path"] = schema + ",public"
 	pool, err := pgxpool.NewWithConfig(ctx, local)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	_, err = pool.Exec(ctx, `CREATE TABLE sources(id uuid PRIMARY KEY); CREATE TABLE user_memories(id bigint PRIMARY KEY);
- CREATE TABLE audit_log(actor_id text,operation text,object_kind text,object_key text,reason text);
- CREATE TABLE legacy_business_state(singleton boolean PRIMARY KEY,value text NOT NULL DEFAULT 'unchanged');
- INSERT INTO legacy_business_state VALUES(true,'unchanged');
- INSERT INTO sources VALUES('00000000-0000-0000-0000-000000000001'),('00000000-0000-0000-0000-000000000002')`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := migrations.FS.ReadFile("00030_external_plugins.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
 	sqlDB := stdlib.OpenDB(*local.ConnConfig)
 	defer sqlDB.Close()
-	v2, _ := migrations.FS.ReadFile("00034_external_plugin_platform_v2.sql")
-	polish, _ := migrations.FS.ReadFile("00035_polish_and_fulfills.sql")
-	life, _ := migrations.FS.ReadFile("00036_plugin_v21_life_feed.sql")
-	provider, err := goose.NewProvider(goose.DialectPostgres, sqlDB, fstest.MapFS{"00030_external_plugins.sql": &fstest.MapFile{Data: raw}, "00034_external_plugin_platform_v2.sql": &fstest.MapFile{Data: v2}, "00035_polish_and_fulfills.sql": &fstest.MapFile{Data: polish}, "00036_plugin_v21_life_feed.sql": &fstest.MapFile{Data: life}})
+	provider, err := goose.NewProvider(goose.DialectPostgres, sqlDB, migrations.FS, goose.WithTableName(schema+".goose_db_version"))
 	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = provider.UpTo(ctx, 35); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = pool.Exec(ctx, `INSERT INTO external_plugins(plugin_id,name,version,capabilities) VALUES('legacy-v35','legacy','1','["life_feed"]')`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = provider.Up(ctx); err != nil {
 		t.Fatal(err)
 	}
+	_, err = pool.Exec(ctx, `CREATE TABLE legacy_business_state(singleton boolean PRIMARY KEY,value text NOT NULL DEFAULT 'unchanged');
+ INSERT INTO legacy_business_state VALUES(true,'unchanged');
+ INSERT INTO sources(id,kind,account_id) VALUES('00000000-0000-0000-0000-000000000001','qq_onebot11','10001'),('00000000-0000-0000-0000-000000000002','qq_onebot11','10002')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `INSERT INTO external_plugins(plugin_id,name,version,capabilities) VALUES('default-grant-check','legacy','1','["life_feed"]')`); err != nil {
+		t.Fatal(err)
+	}
 	var grants []string
-	if err = pool.QueryRow(ctx, `SELECT granted_capabilities FROM external_plugins WHERE plugin_id='legacy-v35'`).Scan(&grants); err != nil || len(grants) != 1 || grants[0] != "push_forward" {
+	if err = pool.QueryRow(ctx, `SELECT granted_capabilities FROM external_plugins WHERE plugin_id='default-grant-check'`).Scan(&grants); err != nil || len(grants) != 1 || grants[0] != "push_forward" {
 		t.Fatal(grants, err)
 	}
-	if _, err = pool.Exec(ctx, `DELETE FROM external_plugins WHERE plugin_id='legacy-v35'`); err != nil {
+	if _, err = pool.Exec(ctx, `DELETE FROM external_plugins WHERE plugin_id='default-grant-check'`); err != nil {
 		t.Fatal(err)
 	}
 	s := store.ExternalPlugins{Pool: pool, SourceID: "00000000-0000-0000-0000-000000000001", AdminID: "10001"}

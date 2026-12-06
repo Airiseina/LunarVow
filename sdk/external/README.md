@@ -8,7 +8,7 @@
 
 HTTP 模式使用 `Runner.Handler()`，可通过 `http.StripPrefix("/plugin", runner.Handler())` 挂载。BearerToken 是管理员配置的出站服务 Token，与 Client 使用的插件 Token 分开。配置变更回调和命令串行调用，回调内不应递归调用 Runner。
 
-RingLogHandler 包装 slog 下游，仅保留 INFO+ 最近15行/每行300字符；Token和嵌套 secret 字段自动登记，少于4字符的值忽略。HasCapability 读取最近同步的管理员实授能力。RequestProfileAction 已接通迁移38服务端，需管理员实授profile_write；chat_tool 无实现。
+RingLogHandler 包装 slog 下游，仅保留 INFO+ 最近15行/每行300字符；Token和嵌套 secret 字段自动登记，少于4字符的值忽略。HasCapability 读取最近同步的管理员实授能力。RequestProfileAction 已接通云端服务端，需管理员实授profile_write；chat_tool 暂为预留能力常量。
 
 `RequestProfileAction(ctx, ProfileAction{Action:"set_self_longnick", Params:map[string]any{"longNick":"今天听点爵士"}, DedupKey:"signature-20261206"})` 返回202的action_id JSON。插件只提交请求，云端统一执行频控/熔断与头像视觉审核；赞评必须是≥60分QQ好友且延迟5–40分钟。参数与边界见[原生Action契约](../../docs/napcat-actions.md)。
 

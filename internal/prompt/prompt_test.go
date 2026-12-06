@@ -38,7 +38,7 @@ func TestRelationshipBoundaries(t *testing.T) {
 	}
 }
 func TestMigrationSeedMatchesBuiltinPersona(t *testing.T) {
-	raw, err := migrations.FS.ReadFile("00031_persona_sena_v3.sql")
+	raw, err := migrations.FS.ReadFile("00001_init.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
