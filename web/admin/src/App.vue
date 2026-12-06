@@ -6,7 +6,7 @@ import { useSession } from './session'
 import { pages } from './router'
 const route = useRoute(), router = useRouter(), session = useSession()
 const ready = ref(false), collapsed = ref(false), dark = ref(localStorage.getItem('theme') === 'dark')
-const icons = [LayoutDashboard, Settings2, Sparkles, Activity, MessageCircle, Users, Brain, BookOpen, Smile, Workflow, Database, Puzzle, Sparkles, CalendarClock, ShieldCheck, FileText]
+const icons = [LayoutDashboard, Settings2, Sparkles, Activity, MessageCircle, Users, Brain, BookOpen, Smile, Workflow, Database, Puzzle, Sparkles, CalendarClock, Smile, ShieldCheck, FileText]
 function theme() { document.documentElement.dataset.theme = dark.value ? 'dark' : 'light'; document.documentElement.setAttribute('theme-mode', dark.value ? 'dark' : 'light'); localStorage.setItem('theme', dark.value ? 'dark' : 'light') }
 watch(dark, theme); theme()
 watch(() => route.path, () => { if (ready.value && !session.authenticated && route.path !== '/login') router.replace('/login') })

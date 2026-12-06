@@ -51,6 +51,7 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 	})
 	actor := "admin:" + username
 	registerSchedules(admin, o.Relations)
+	registerProfileAdmin(admin, o.Relations)
 	if o.Personas != nil {
 		registerPersonas(admin, o.Personas, actor)
 	}

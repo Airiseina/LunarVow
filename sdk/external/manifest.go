@@ -162,8 +162,9 @@ type FeedResult struct {
 	Duplicate bool  `json:"duplicate"`
 }
 
-// ProfileAction is reserved for migration 38. No profile runtime is installed by this SDK.
+// ProfileAction submits native NapCat parameters to the cloud execution queue.
 type ProfileAction struct {
-	Action string         `json:"action"`
-	Params map[string]any `json:"params"`
+	DedupKey string         `json:"dedup_key,omitempty"`
+	Action   string         `json:"action"`
+	Params   map[string]any `json:"params"`
 }

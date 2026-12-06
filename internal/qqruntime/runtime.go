@@ -27,6 +27,7 @@ import (
 	"lunarvow/internal/store"
 	"lunarvow/internal/task"
 	"lunarvow/internal/worker/chat"
+	"lunarvow/internal/worker/profile"
 	"lunarvow/internal/worker/search"
 	"lunarvow/internal/worker/sticker"
 	"lunarvow/internal/worker/surf"
@@ -124,6 +125,36 @@ func (r Runtime) Run(ctx context.Context) {
 		scheduler.RunAdminTriggers(ctx, ledger, r.Policy, r.Client.FriendIDs, r.Log)
 	}()
 	if r.Chat != nil {
+		profileWorker := profile.Worker{Repo: ledger, Client: r.Client, Decide: r.Chat.ProfileDecision,
+			ReviewAvatar: func(call context.Context, image string) (profile.Review, error) {
+				if r.Blobs != nil && r.Blobs.Backend() == "seaweedfs" {
+					blobs := storage.PluginStore(r.Blobs)
+					if key, hosted := storage.PluginImageKey(blobs, image); hosted {
+						raw, err := blobs.Get(call, key)
+						if err != nil {
+							return profile.Review{}, err
+						}
+						image = "data:" + http.DetectContentType(raw) + ";base64," + base64.StdEncoding.EncodeToString(raw)
+					}
+				}
+				return r.Chat.ReviewProfileAvatar(call, image)
+			},
+			Notify: func(c context.Context, text string) error {
+				push := ForwardPush{Client: r.Client, Account: r.Policy.Account, AdminID: r.AdminID, Log: r.Log,
+					CheckTarget: func(check context.Context, kind, target string, friends []string) (bool, error) {
+						return ledger.PushTargetAllowed(check, kind, target, r.Policy, friends)
+					}}
+				result := push.Forward(c, qq.ForwardRequest{Kind: "dm", TargetID: r.AdminID, FallbackText: text})
+				if result.State != "confirmed" {
+					return errors.New("profile alert unconfirmed")
+				}
+				return nil
+			}}
+		for _, module := range []string{"profile", "qzone"} {
+			done := make(chan struct{})
+			chatDone = append(chatDone, done)
+			go func() { defer close(done); scheduler.RunProfile(ctx, profileWorker, module, r.Log) }()
+		}
 		feedDone := make(chan struct{})
 		chatDone = append(chatDone, feedDone)
 		go func() {

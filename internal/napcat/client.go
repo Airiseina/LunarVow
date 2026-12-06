@@ -20,6 +20,8 @@ import (
 )
 
 type Response struct {
+	Wording string          `json:"wording"`
+	Message string          `json:"message"`
 	Echo    string          `json:"echo"`
 	Status  string          `json:"status"`
 	Retcode *int            `json:"retcode"`
@@ -482,8 +484,11 @@ func responseReceipt(raw json.RawMessage) string {
 	return ""
 }
 func (c *Client) requestTimeout(action string) time.Duration {
-	if action == "send_private_forward_msg" || action == "send_group_forward_msg" {
+	switch action {
+	case "send_private_forward_msg", "send_group_forward_msg":
 		return 30 * time.Second
+	case "set_qq_avatar", "send_qzone_msg", "comment_qzone", "get_qzone_feeds":
+		return max(c.Timeout, 30*time.Second)
 	}
 	return c.Timeout
 }

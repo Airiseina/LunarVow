@@ -64,6 +64,7 @@ type Result struct {
 	Usage *Usage
 }
 type Call struct {
+	Lane                               string // Separate low-frequency profile/qzone slots; not a model purpose.
 	EventID                            string
 	Revision                           int64
 	TurnID, Role, Purpose, Personality string
@@ -125,6 +126,8 @@ type Gateway struct {
 	providers       map[string]bool
 	slots           chan struct{}
 	criticSlots     chan struct{}
+	profileSlots    chan struct{}
+	qzoneSlots      chan struct{}
 	Styles          StyleSource
 	Personas        PersonaSource
 	PublicInterests func(context.Context) ([]string, error)
@@ -161,7 +164,7 @@ func (b Budgets) defaults() Budgets {
 }
 
 func New(l Ledger, a Adapter, defaults Bindings, providers map[string]bool) *Gateway {
-	return &Gateway{ledger: l, adapter: a, defaults: defaults, providers: providers, slots: make(chan struct{}, 2), criticSlots: make(chan struct{}, 1)}
+	return &Gateway{ledger: l, adapter: a, defaults: defaults, providers: providers, slots: make(chan struct{}, 2), criticSlots: make(chan struct{}, 1), profileSlots: make(chan struct{}, 1), qzoneSlots: make(chan struct{}, 1)}
 }
 func Uniform(t Target) Bindings {
 	b := Bindings{}
@@ -409,6 +412,12 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 		return Result{}, Failure{Code: "provider_unavailable"}
 	}
 	slots := g.slots
+	if c.Lane == "profile" {
+		slots = g.profileSlots
+	}
+	if c.Lane == "qzone" {
+		slots = g.qzoneSlots
+	}
 	if c.Purpose == "probe" {
 		slots = make(chan struct{}, 1)
 	}

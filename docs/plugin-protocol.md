@@ -1,6 +1,6 @@
 # 外部插件协议 v2.1 与纯 Go SDK 规范
 
-> **状态说明**：第 1–7 节为迁移 36 已实现的正式契约。`profile_write` 的执行接口留待迁移 38，`chat_tool` 只保留能力常量。
+> **状态说明**：插件平台v2.1已实现；迁移38已接通profile_write原生NapCat执行队列，详见第9节。chat_tool仍只保留能力常量。
 
 外部插件部署在独立仓库和进程/容器。云端只提供注册、配置、动作队列、目标策略、图文转发、见闻大脑总结与回执，不执行插件代码或宿主机命令。内置编译期插件继续使用原 `sdk/plugin.go`。业务容器一律通过通用插件协议接入，不在主程序内硬编码具体业务采集器。
 
@@ -193,7 +193,7 @@ scheduler 每 30 秒领取一条，SQL 租约 3 分钟，整体并发 1；每次
 
 配置校验失败返回 `400 {"error":"配置校验失败","field_errors":[{"path":"sources[0].url","message":"类型或范围无效"}]}`。数字清空时编辑态保留空串，保存递归转 null，错误字段标红并展开分组/数组项。日志传 [] 清空，省略或 null 保留；最多15行、每行300 rune，脱敏在截断前完成。列表和详情包含 capabilities/granted_capabilities/recent_logs，始终不返回 endpoint_token。
 
-SDK 使用说明见 [sdk/external/README.md](../sdk/external/README.md)。HTTP Handler 可用 http.StripPrefix 挂载路径前缀。pull 执行结果先原子持久化再回报，未确认回执会重试；副作用与本地写文件之间的崩溃窗口需业务幂等键配合。profile-actions 本期服务端未实现，调用会得到 404。
+SDK 使用说明见 [sdk/external/README.md](../sdk/external/README.md)。HTTP Handler可用http.StripPrefix挂载路径前缀。pull执行结果先原子持久化再回报，未确认回执会重试；副作用与本地写文件之间的崩溃窗口需业务幂等键配合。profile-actions服务端已于迁移38实现。
 
 ## 8. 第一期逐文件交付清单
 
@@ -269,3 +269,15 @@ SDK 使用说明见 [sdk/external/README.md](../sdk/external/README.md)。HTTP H
 | `git diff --check` | 通过 |
 
 本期没有部署到现有运行服务或应用迁移到现有数据库。后续保留：trigger_event 的主动唤醒、云端自主上网、NapCat 形象/空间、profile-actions 服务端、chat_tool 实现及独立 bili-watcher。真实插件、SeaweedFS 和远程模型的上线联调仍需在部署后进行；本期通过已有图片托管实现及 fake model/httptest 验证契约和事务边界。
+
+## 9. 迁移38：profile_write原生形象请求队列
+
+POST /api/plugins/v1/profile-actions要求Scoped Token且管理员实授profile_write，不接受Manifest自提权。请求只包含action、params与可选dedup_key，返回202 {"action_id":123}；同source/插件/非空键幂等。示例：
+
+```json
+{"action":"set_self_longnick","params":{"longNick":"今天听点爵士"},"dedup_key":"signature-20261206"}
+```
+
+支持全部9项NapCat原生Action，规范见[napcat-actions.md](napcat-actions.md)。16 MiB请求、最多6图、base64每图2 MiB，图片体单独存素材。插件不拥有开关、模块、状态、频率或熔断控制权；执行前重新检查插件启用和授权，撤权使未执行计划skipped。赞评也延迟5–40分钟，只能作用于≥60分QQ好友。无授权403、停用409，HTTP不等待模型或NapCat。
+
+默认关闭的profile_config各子功能只需面板开启；后台分资料/空间两条协程按热配限频，风险即时独立熔断并通知管理员。头像vision审美≥7；公开灵感SQL排除private_only，成功头像/个签/说说写bot_self记忆。SDK ProfileAction新增可选DedupKey，RequestProfileAction无需额外模型Key。第8节验证结果仅指第一期历史记录；第三期数据库回归因本机无测试库而跳过，未做真实QQ写操作。

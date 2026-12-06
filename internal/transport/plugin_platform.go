@@ -148,6 +148,7 @@ func registerScopedPluginAPI(router *gin.Engine, s *pluginhost.ExternalService) 
 		c.Next()
 	})
 	registerLifeFeedAPI(api, s)
+	registerProfilePluginAPI(api, s)
 	id := func(c *gin.Context) string { return c.GetString("plugin_id") }
 	same := func(c *gin.Context, requested string) bool {
 		if requested != "" && requested != id(c) {
