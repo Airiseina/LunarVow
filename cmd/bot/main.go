@@ -263,6 +263,10 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		return fault.New(fault.HTTP, "cannot bind http.listen; check address and port availability")
 	}
 	if cfg.QQ.ReverseWS || cfg.QQ.WebSocketURL != "" {
+		background := qqruntime.NewBackgroundSignals()
+		options.WakeProfile = background.WakeProfile
+		options.WakeLifeFeed = background.WakeLifeFeed
+		options.WakeSurf = background.WakeSurf
 		policy := qq.NewPolicy(cfg.QQ.AccountID, cfg.QQ.DisabledGroups)
 		policy.Redline = cfg.Redline
 		policy.TrialGroup, policy.ProactiveDM, policy.SendMedia = cfg.QQ.TrialGroup, cfg.QQ.ProactiveDM, cfg.QQ.SendMedia
@@ -296,7 +300,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 			defer close(qqDone)
 			qqruntime.Runtime{
 				Client: qqClient, Pool: pool, Policy: policy, Log: log, Chat: gateway, Lookup: lookup, Memory: mem,
-				AdminID: cfg.QQ.AdminID, RSI: rsiService, Blobs: blobs,
+				AdminID: cfg.QQ.AdminID, RSI: rsiService, Blobs: blobs, Signals: background,
 			}.Run(qqCtx)
 		}()
 		defer func() { stopQQ(); <-qqDone }()

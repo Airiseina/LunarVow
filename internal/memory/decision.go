@@ -2,7 +2,6 @@ package memory
 
 import (
 	"encoding/json"
-	"errors"
 	"lunarvow/internal/jsonobject"
 	"strings"
 )
@@ -35,6 +34,7 @@ type Input struct {
 	Facts            []KnownFact       `json:"memories,omitempty"`
 }
 type Decision struct {
+	ParseWarning      string        `json:"-"`
 	Schedules         []Schedule    `json:"schedules,omitempty"`
 	Anniversaries     []Anniversary `json:"anniversaries,omitempty"`
 	CancelScheduleIDs []int64       `json:"cancel_schedule_ids,omitempty"`
@@ -53,16 +53,29 @@ func ParseDecision(raw string, in Input) (Decision, error) {
 	if err != nil {
 		return d, err
 	}
-	raw = object
-	if err := json.Unmarshal([]byte(raw), &d); err != nil {
-		return d, err
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(object), &fields) != nil {
+		return d, jsonobject.ParseError("invalid_json")
 	}
+	d.Action = decisionString(fields, "action")
+	d.Key = decisionString(fields, "key")
+	d.Value = decisionString(fields, "value")
+	d.Visibility = decisionString(fields, "visibility")
+	if len(fields["memory_id"]) > 0 && string(fields["memory_id"]) != "null" {
+		d.MemoryID, err = jsonobject.Integer(fields["memory_id"])
+		if err != nil {
+			d.ParseWarning = "invalid_memory_id"
+		}
+	}
+	d.Private, _ = jsonobject.Boolean(fields["private_request"])
+	parseDecisionExtras(fields, in, &d)
+	hasExtras := len(d.Schedules) > 0 || len(d.Anniversaries) > 0 || len(d.CancelScheduleIDs) > 0 || d.Followup != nil
 	// Accept the former extraction schema while operators change model presets.
-	if d.Action == "" && (len(d.Schedules) > 0 || len(d.Anniversaries) > 0 || len(d.CancelScheduleIDs) > 0) {
+	if d.Action == "" && hasExtras {
 		d.Action = "none"
 	}
 	if d.Action == "" {
-		n, keep, err := Classified(raw, in.Text, "")
+		n, keep, err := Classified(object, in.Text, "")
 		if err != nil {
 			return d, err
 		}
@@ -76,12 +89,17 @@ func ParseDecision(raw string, in Input) (Decision, error) {
 		}
 		d.Followup = followup
 	}
-	if f := d.Followup; f != nil {
-		f.Topic = Normalize(f.Topic)
-		f.Summary = strings.TrimSpace(f.Summary)
-		if f.Topic == "" || len([]rune(f.Topic)) > 60 || f.Summary == "" || len([]rune(f.Summary)) > 240 || f.DelayHours < 0 || f.DelayHours > 120 || HardSensitive(f.Topic+" "+f.Summary) {
-			d.Followup = nil
+	invalid := func(reason string) (Decision, error) {
+		if hasExtras {
+			d.Action = "none"
+			d.MemoryID = 0
+			d.Key = ""
+			d.Value = ""
+			d.Visibility = ""
+			d.ParseWarning = reason
+			return d, nil
 		}
+		return d, jsonobject.ParseError(reason)
 	}
 	d.Key = Normalize(d.Key)
 	d.Value = strings.TrimSpace(d.Value)
@@ -90,17 +108,20 @@ func ParseDecision(raw string, in Input) (Decision, error) {
 		return d, nil
 	case "upsert":
 		if d.Key == "" || len([]rune(d.Key)) > 50 || d.Value == "" || len(d.Value) > 1200 {
-			return d, errors.New("invalid memory value")
+			return invalid("invalid_memory_value")
 		}
 	case "set_visibility", "forget":
 		if d.MemoryID == 0 && d.Key == "" {
-			return d, errors.New("missing memory target")
+			return invalid("missing_memory_target")
 		}
 	default:
-		return d, errors.New("invalid memory action")
+		return invalid("invalid_memory_action")
+	}
+	if d.Action != "forget" && d.Visibility == "" {
+		d.Visibility = "private_only"
 	}
 	if d.Action != "forget" && d.Visibility != "private_only" && d.Visibility != "chat_shareable" {
-		return d, errors.New("invalid memory visibility")
+		return invalid("invalid_memory_visibility")
 	}
 	if d.Private || PrivateRequest(in.Text) {
 		d.Visibility = "private_only"

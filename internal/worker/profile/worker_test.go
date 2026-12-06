@@ -104,6 +104,41 @@ func okResponse(data string) napcat.Response {
 	zero := 0
 	return napcat.Response{Status: "ok", Retcode: &zero, Data: json.RawMessage(data)}
 }
+
+func TestGeneratedPostPreservesCallerVisibilityAndImages(t *testing.T) {
+	for _, tc := range []struct {
+		params string
+		right  float64
+		image  string
+	}{
+		{`{"ugc_right":64,"images":["profile-asset:7"],"target_uins":[]}`, 64, "profile-asset:7"},
+		{`{"content":"  ","ugc_right":4,"images":["https://example.com/caller.gif"]}`, 4, "https://example.com/caller.gif"},
+		{`{"ugc_right":1,"images":[]}`, 1, "https://example.com/model.gif"},
+	} {
+		r := newRepo()
+		decisions, sends := 0, 0
+		w := Worker{Repo: r, Decide: func(_ context.Context, action string, params json.RawMessage, _ Material) (Decision, error) {
+			decisions++
+			if action != "send_qzone_msg" || string(params) != tc.params {
+				t.Fatal(action, string(params))
+			}
+			return Decision{Action: action, Params: json.RawMessage(`{"content":"生成的文案","ugc_right":1,"target_uins":["12345"],"images":["https://example.com/model.gif"]}`)}, nil
+		}, Client: fixtureClient{send: func(_ context.Context, action string, p map[string]any) (napcat.Response, error) {
+			sends++
+			images, _ := p["images"].([]any)
+			if action != "send_qzone_msg" || p["content"] != "生成的文案" || p["ugc_right"] != tc.right || len(images) != 1 || images[0] != tc.image {
+				t.Fatal(p)
+			}
+			if tc.right == 64 && len(p["target_uins"].([]any)) != 0 {
+				t.Fatal("caller-selected recipients overwritten")
+			}
+			return okResponse(`{}`), nil
+		}}}
+		if err := w.execute(t.Context(), Action{ID: 1, Module: "qzone", Action: "send_qzone_msg", Params: json.RawMessage(tc.params)}); err != nil || decisions != 1 || sends != 1 || r.states[1] != "done" {
+			t.Fatal(err, decisions, sends, r.states, r.codes)
+		}
+	}
+}
 func TestRiskOpensOnlyOneModuleAndAlertsOnce(t *testing.T) {
 	r := newRepo()
 	alerts, sends := 0, 0

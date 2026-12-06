@@ -1,6 +1,25 @@
 package memory
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+	"time"
+)
+
+func TestFollowupDefaultsMissingOrNullDelayToZero(t *testing.T) {
+	for _, delay := range []string{"", `,"delay_hours":null`, `,"delay_hours":0`} {
+		d, err := ParseDecision(fmt.Sprintf(`{"followup":{"topic":"面试","summary":"关心进展"%s}}`, delay), Input{Kind: "dm"})
+		if err != nil || d.Action != "none" || d.Followup == nil || d.Followup.DelayHours != 0 || d.ParseWarning != "" {
+			t.Fatalf("%s: %+v, %v", delay, d, err)
+		}
+	}
+	for _, delay := range []string{`"bad"`, `-1`, `121`} {
+		d, err := ParseDecision(fmt.Sprintf(`{"action":"none","followup":{"topic":"面试","summary":"关心进展","delay_hours":%s}}`, delay), Input{Kind: "dm"})
+		if err != nil || d.Followup != nil || d.ParseWarning != "invalid_followup" {
+			t.Fatalf("%s: %+v, %v", delay, d, err)
+		}
+	}
+}
 
 func TestConversationalMemoryIntent(t *testing.T) {
 	in := Input{Facts: []KnownFact{{ID: 8, Revision: 2, Key: "宠物", Body: "上个月领养了一只猫"}}}
@@ -51,5 +70,34 @@ func TestDecisionValidationAllowsSemanticControl(t *testing.T) {
 		if !HardSensitive(phone) {
 			t.Fatal("formatted phone number was not recognized", phone)
 		}
+	}
+}
+
+func TestReminderFieldsSurviveIndependentDecoding(t *testing.T) {
+	in := Input{Text: "5分钟后提醒我喝水", Kind: "dm", Now: "2026-12-06T14:00:00+08:00"}
+	for _, tc := range []struct {
+		raw    string
+		action string
+	}{
+		{`{"action":"none","memory_id":null,"schedules":[{"kind":"reminder","fire_at":"2026-12-06T14:05:00+08:00","summary":"提醒对方喝水","target":"dm"}]}`, "none"},
+		{`{"action":"none","memory_id":null,"schedules":[{"kind":"reminder","fire_at":"2026-12-06 14:05:00","summary":"提醒对方喝水"}],"anniversaries":"bad optional field","cancel_schedule_ids":["12"]}`, "none"},
+		{`{"schedules":[{"kind":"reminder","fire_at":"2026-12-06 14:05","summary":"提醒对方喝水"}],"followup":{"topic":"喝水","summary":"可以关心一下","delay_hours":"1"}}`, "none"},
+		{`{"action":"upsert","memory_id":null,"schedules":[{"kind":"reminder","fire_at":"2026-12-06 14:05","summary":"提醒对方喝水"}]}`, "none"},
+		{`{"action":"upsert","key":"近况","value":"准备开始锻炼","schedules":[{"kind":"reminder","fire_at":"2026-12-06 14:05","summary":"提醒对方喝水"}]}`, "upsert"},
+	} {
+		d, err := ParseDecision(tc.raw, in)
+		if err != nil || d.Action != tc.action || len(d.Schedules) != 1 || d.Schedules[0].Target != "dm" {
+			t.Fatal(d, err)
+		}
+		if got := d.Schedules[0].FireAt.Format(time.RFC3339); got != "2026-12-06T14:05:00+08:00" {
+			t.Fatal(got)
+		}
+		if d.Action == "upsert" && d.Visibility != "private_only" {
+			t.Fatal(d)
+		}
+	}
+	d, err := ParseDecision(`{"memory_id":null,"cancel_schedule_ids":["12",13,"bad"],"followup":{"topic":"面试","summary":"关心进展","delay_hours":2}}`, in)
+	if err != nil || d.Action != "none" || len(d.CancelScheduleIDs) != 2 || d.Followup == nil {
+		t.Fatal(d, err)
 	}
 }

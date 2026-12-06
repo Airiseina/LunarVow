@@ -2,18 +2,19 @@
 package jsonobject
 
 import (
-	"errors"
 	"regexp"
 	"strings"
 )
 
 var thinking = regexp.MustCompile(`(?is)<think>.*?</think>|<analysis>.*?</analysis>`)
 
+func Clean(raw string) string { return strings.TrimSpace(thinking.ReplaceAllString(raw, "")) }
+
 func Extract(raw string) (string, error) {
-	raw = strings.TrimSpace(thinking.ReplaceAllString(raw, ""))
+	raw = Clean(raw)
 	start := strings.IndexByte(raw, '{')
 	if start < 0 {
-		return "", errors.New("missing JSON object")
+		return "", ParseError("missing_json_object")
 	}
 	depth, quoted, escape := 0, false, false
 	for i := start; i < len(raw); i++ {
@@ -40,5 +41,5 @@ func Extract(raw string) (string, error) {
 			}
 		}
 	}
-	return "", errors.New("incomplete JSON object")
+	return "", ParseError("incomplete_json_object")
 }

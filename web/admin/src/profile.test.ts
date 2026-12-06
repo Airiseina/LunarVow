@@ -2,22 +2,63 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { createSSRApp, h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import ProfileView from './views/ProfileView.vue'
+import { defaultProfileForm, profileActions, profileParams } from './profileForm'
 vi.mock('tdesign-vue-next',()=>({MessagePlugin:{success:vi.fn(),error:vi.fn()}}))
-vi.mock('vue',async original=>({...await original<typeof import('vue')>(),onMounted:vi.fn(),useSSRContext:()=>({modules:new Set()})}))
-afterEach(()=>vi.unstubAllGlobals())
-it('暂停模块清晰显示，头像与空间可分别恢复，测试解释实际队列行为',async()=>{
+vi.mock('vue',async original=>({...await original<typeof import('vue')>(),onMounted:vi.fn(),onBeforeUnmount:vi.fn(),useSSRContext:()=>({modules:new Set()})}))
+afterEach(()=>{vi.clearAllTimers();vi.useRealTimers();vi.unstubAllGlobals()})
+async function render(action='send_qzone_msg',enabled=false){
   const original=(ProfileView as any).setup
-  const app=createSSRApp({...ProfileView,setup(p:any,ctx:any){const page=original(p,ctx);page.loaded.value=true;page.breakers.value=[{module:'profile',state:'closed',consecutive_failures:0},{module:'qzone',state:'open',consecutive_failures:2,reason:'napcat_risk'}];return page}})
-  app.component('t-button',{setup(_:any,{slots}:any){return()=>h('button',slots.default?.())}})
-  const html=await renderToString(app)
-  for(const text of ['资料与头像','QQ 空间','已暂停，等待手动恢复','运行正常','每 10 分钟推进一次','一键开启'])expect(html).toContain(text)
+  const app=createSSRApp({...ProfileView,setup(p:any,ctx:any){const page=original(p,ctx);page.loaded.value=true;page.testAction.value=action;const key=profileActions.find(a=>a[0]===action)![2];page.saved.value={[key]:enabled};page.config.value={...page.saved.value};page.assets.value=[{id:7}];page.breakers.value=[{module:'profile',state:'closed',consecutive_failures:0},{module:'qzone',state:'open',consecutive_failures:2}];return page}})
+  const slot={setup(_:any,{slots}:any){return()=>h('div',Object.values(slots).flatMap((fn:any)=>fn?.()||[]))}}
+  for(const name of ['t-button','t-tag','t-switch','t-alert'])app.component(name,slot)
+  return renderToString(app)
+}
+it('功能分组与熔断状态清晰可见，测试提示先保存，JSON只在高级折叠区',async()=>{
+  const html=await render()
+  for(const text of ['资料与头像','QQ 空间','已熔断暂停','运行正常','请先开启并保存','先开启并保存','立即执行测试','仅自己可见（联调推荐）','高级：预览/微调请求参数 JSON'])expect(html).toContain(text)
+  expect(html).not.toContain('type="checkbox"')
+  expect(html).toMatch(/<details class="advanced"[^>]*>/)
+  expect(html).not.toMatch(/<details class="advanced"[^>]*\bopen\b/)
+  const avatar=await render('set_qq_avatar',true)
+  expect(avatar).toContain('/api/admin/profile/assets/7/image')
+  expect(avatar).toContain('自动挑选')
 })
-it('测试只安排动作并保留JSON参数，恢复只针对所选模块',async()=>{
-  const fetch=vi.fn((path:string,_options?:RequestInit)=>Promise.resolve(new Response(JSON.stringify(path==='/api/admin/profile'?{config:{},breakers:[],actions:[]}:{action_id:42}))))
+it('每种动作由结构化表单组装原生参数，无需手写JSON',()=>{
+  const f=defaultProfileForm()
+  f.content='爵士真好听';f.links='https://example.com/1.gif\nhttps://example.com/2.png'
+  expect(profileParams('send_qzone_msg',f)).toEqual({content:'爵士真好听',ugc_right:64,target_uins:[],images:['https://example.com/1.gif','https://example.com/2.png']})
+  f.avatar='profile-asset:7';expect(profileParams('set_qq_avatar',f)).toEqual({file:'profile-asset:7'})
+  f.longNick='慢慢来';expect(profileParams('set_self_longnick',f)).toEqual({longNick:'慢慢来'})
+  f.wording='听歌';expect(profileParams('set_diy_online_status',f)).toEqual({wording:'听歌',face_id:'14',face_type:'1'})
+  f.nickname='星奈';expect(profileParams('set_qq_profile',f)).toEqual({nickname:'星奈',personal_note:'',sex:0})
+  f.spaceName='小角落';expect(profileParams('set_qzone_profile',f)).toEqual({name:'小角落'})
+  expect(profileParams('get_qzone_feeds',f)).toEqual({page_num:1,count:10})
+  f.uin='12345';f.tid='post';f.comment='好听'
+  expect(profileParams('like_qzone',f)).toEqual({target_uin:'12345',tid:'post',abstime:0})
+  expect(profileParams('comment_qzone',f)?.content).toBe('好听')
+  expect(profileParams('set_qq_avatar',defaultProfileForm())).toBeUndefined()
+})
+it('勾选未保存的功能不能假成功提交测试',async()=>{
+  const fetch=vi.fn();vi.stubGlobal('fetch',fetch)
+  const page=(ProfileView as any).setup({},{expose:vi.fn()})
+  page.testAction.value='set_self_longnick';page.config.value={longnick_enabled:true};page.saved.value={longnick_enabled:false}
+  await page.test();expect(fetch).not.toHaveBeenCalled()
+})
+it('说说正文留空仍提交管理员选中的可见范围与配图',()=>{
+  const f=defaultProfileForm()
+  f.content='  ';f.images=['base64://fixture'];f.links='https://example.com/a.gif'
+  expect(profileParams('send_qzone_msg',f)).toEqual({ugc_right:64,target_uins:[],images:['base64://fixture','https://example.com/a.gif']})
+  f.visibility=4
+  expect(profileParams('send_qzone_msg',f)?.ugc_right).toBe(4)
+})
+it('测试立即入队，轮询终态停止，恢复只作用于所选模块',async()=>{
+  vi.useFakeTimers()
+  const fetch=vi.fn((path:string,_options?:RequestInit)=>Promise.resolve(new Response(JSON.stringify(path==='/api/admin/profile'?{config:{longnick_enabled:true},breakers:[],actions:[{id:42,state:'done'}]}:{action_id:42}))))
   vi.stubGlobal('fetch',fetch)
   const page=(ProfileView as any).setup({},{expose:vi.fn()})
-  page.testAction.value='set_self_longnick';page.params.value='{"longNick":"今天听爵士"}';await page.test()
+  page.testAction.value='set_self_longnick';page.saved.value={longnick_enabled:true};page.form.longNick='今天听爵士';await page.test()
   expect(JSON.parse(fetch.mock.calls[0]![1]!.body as string)).toEqual({action:'set_self_longnick',params:{longNick:'今天听爵士'}})
+  await vi.advanceTimersByTimeAsync(2000);expect(page.polling.value).toBe(false)
   await page.reset('qzone')
   expect(fetch.mock.calls.some(([path])=>path==='/api/admin/profile/breakers/qzone/reset')).toBe(true)
   expect(fetch.mock.calls.some(([path])=>path==='/api/admin/profile/breakers/profile/reset')).toBe(false)

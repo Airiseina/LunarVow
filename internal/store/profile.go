@@ -28,12 +28,34 @@ func (s *QQStore) AddProfileAsset(ctx context.Context, data []byte) (int64, erro
 	err := s.Pool.QueryRow(ctx, `INSERT INTO bot_profile_assets(source_id,data) VALUES($1,$2) RETURNING id`, s.SourceID, data).Scan(&id)
 	return id, err
 }
+
+type ProfileAsset struct {
+	ID        int64     `json:"id"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+func (s *QQStore) ProfileAssets(ctx context.Context) ([]ProfileAsset, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT id,created_at FROM bot_profile_assets WHERE source_id=$1 ORDER BY id DESC LIMIT 100`, s.SourceID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[ProfileAsset])
+}
+func (s *QQStore) ProfileAssetImage(ctx context.Context, id int64) ([]byte, error) {
+	var data []byte
+	err := s.Pool.QueryRow(ctx, `SELECT data FROM bot_profile_assets WHERE source_id=$1 AND id=$2`, s.SourceID, id).Scan(&data)
+	return data, err
+}
 func (s *QQStore) TestProfile(ctx context.Context, r profile.Request) (int64, error) {
 	params := strings.TrimSpace(string(r.Params))
 	var object map[string]json.RawMessage
 	empty := params == "" || params == "null" || json.Unmarshal([]byte(params), &object) == nil && len(object) == 0 && object != nil
 	if !empty {
-		return s.EnqueueProfile(ctx, r, "admin", "")
+		r, err := normalizeProfileTest(r)
+		if err != nil {
+			return 0, InputError(err.Error())
+		}
+		return s.enqueueProfile(ctx, r, "admin", "")
 	}
 	switch r.Action {
 	case "set_qq_avatar", "set_self_longnick", "set_diy_online_status", "set_qzone_profile", "send_qzone_msg", "get_qzone_feeds":
@@ -45,6 +67,26 @@ func (s *QQStore) TestProfile(ctx context.Context, r profile.Request) (int64, er
  INSERT INTO bot_profile_actions(source_id,module,action,origin,payload,dedup_key,state,error_code,done_at)
  SELECT $1,$2,$3,'admin','{}',$4,CASE WHEN open THEN 'skipped' ELSE 'planned' END,CASE WHEN open THEN 'circuit_open' ELSE '' END,CASE WHEN open THEN now() END FROM b RETURNING id`, s.SourceID, profile.Module(r.Action), r.Action, "admin:test:"+rand.Text()).Scan(&id)
 	return id, err
+}
+
+// Admin tests may provide post visibility and images while leaving the text to
+// the model. Validate the other fields with the same rules as a complete post.
+func normalizeProfileTest(r profile.Request) (profile.Request, error) {
+	var post napcat.QzonePostParams
+	if r.Action != "send_qzone_msg" || json.Unmarshal(r.Params, &post) != nil || strings.TrimSpace(post.Content) != "" {
+		return profile.Normalize(r)
+	}
+	post.Content = "待生成"
+	r.Params, _ = json.Marshal(post)
+	r, err := profile.Normalize(r)
+	if err != nil {
+		return r, err
+	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(r.Params, &fields)
+	delete(fields, "content")
+	r.Params, _ = json.Marshal(fields)
+	return r, nil
 }
 
 func (s *QQStore) ProfileConfig(ctx context.Context) (c profile.Config, err error) {
@@ -122,6 +164,10 @@ func (s *QQStore) EnqueueProfile(ctx context.Context, r profile.Request, origin,
 	if err != nil {
 		return 0, InputError(err.Error())
 	}
+	return s.enqueueProfile(ctx, r, origin, plugin)
+}
+
+func (s *QQStore) enqueueProfile(ctx context.Context, r profile.Request, origin, plugin string) (int64, error) {
 	if origin != "admin" && origin != "plugin" {
 		return 0, InputError("动作来源无效")
 	}
@@ -299,11 +345,11 @@ func (s *QQStore) PlanProfile(ctx context.Context, module string, now time.Time)
 		}
 		key := fmt.Sprintf("bot:%s:%d", action, now.Unix()/3600)
 		_, err = s.Pool.Exec(ctx, `INSERT INTO bot_profile_actions(source_id,module,action,origin,payload,dedup_key,planned_at)
- SELECT $1,$2,$3,'bot','{}',$4,$5 WHERE NOT EXISTS(SELECT FROM bot_profile_actions WHERE source_id=$1 AND action=$3 AND
+ SELECT $1,$2,$3,'bot','{}',$4,$5::timestamptz WHERE NOT EXISTS(SELECT FROM bot_profile_actions WHERE source_id=$1 AND action=$3 AND
  state IN ('planned','running'))
  AND ($7::int=0 OR (SELECT count(*) FROM bot_profile_actions WHERE source_id=$1 AND action=$3 AND state IN ('done','failed') AND started_at>=$8)<$7)
- AND ($7::int>0 OR NOT EXISTS(SELECT FROM bot_profile_actions WHERE source_id=$1 AND action=$3 AND state IN ('done','failed') AND started_at>$5-make_interval(secs=>$6)))
- AND NOT EXISTS(SELECT FROM bot_profile_actions WHERE source_id=$1 AND action=$3 AND state='skipped' AND error_code<>'circuit_open' AND done_at>$5-interval '6 hours')
+ AND ($7::int>0 OR NOT EXISTS(SELECT FROM bot_profile_actions WHERE source_id=$1 AND action=$3 AND state IN ('done','failed') AND started_at>$5::timestamptz-make_interval(secs=>$6)))
+ AND NOT EXISTS(SELECT FROM bot_profile_actions WHERE source_id=$1 AND action=$3 AND state='skipped' AND error_code<>'circuit_open' AND done_at>$5::timestamptz-interval '6 hours')
  AND NOT EXISTS(SELECT FROM bot_circuit_breakers WHERE source_id=$1 AND module=$2 AND state='open')
  ON CONFLICT(source_id,dedup_key) DO UPDATE SET state='planned',payload='{}',payload_summary='',error_code='',error_text='',started_at=NULL,done_at=NULL,planned_at=excluded.planned_at
  WHERE bot_profile_actions.state='skipped' AND bot_profile_actions.error_code='circuit_open'`, s.SourceID, module, action, key, now, interval.Seconds(), daily, dayStart(now))
@@ -324,7 +370,7 @@ func (s *QQStore) ClaimProfile(ctx context.Context, module string, now time.Time
 	}
 	// A process may die after submitting an action. Preserve that uncertainty and
 	// consume its frequency reservation rather than automatically replaying it.
-	if _, err = tx.Exec(ctx, `UPDATE bot_profile_actions SET state='failed',error_code='interrupted',done_at=$3 WHERE source_id=$1 AND module=$2 AND state='running' AND started_at<$3-interval '3 minutes'`, s.SourceID, module, now); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE bot_profile_actions SET state='failed',error_code='interrupted',done_at=$3::timestamptz WHERE source_id=$1 AND module=$2 AND state='running' AND started_at<$3::timestamptz-interval '3 minutes'`, s.SourceID, module, now); err != nil {
 		return profile.Action{}, false, err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE bot_profile_actions SET state='skipped',error_code='circuit_open',done_at=$3 WHERE source_id=$1 AND module=$2 AND state='planned' AND EXISTS(SELECT FROM bot_circuit_breakers WHERE source_id=$1 AND module=$2 AND state='open')`, s.SourceID, module, now); err != nil {

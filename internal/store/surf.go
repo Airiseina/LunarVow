@@ -11,6 +11,25 @@ import (
 	"time"
 )
 
+// Negative slots belong to explicit tests; normal daily appointments stay intact.
+func (s *QQStore) ClaimManualSurf(ctx context.Context, now time.Time) (int, error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,740))`, s.SourceID); err != nil {
+		return 0, err
+	}
+	var slot int
+	err = tx.QueryRow(ctx, `INSERT INTO bot_surf_runs(source_id,day,slot,fire_at,state)
+ SELECT $1,$2,least(coalesce(min(slot),0),0)-1,$3,'running' FROM bot_surf_runs WHERE source_id=$1 AND day=$2 RETURNING slot`, s.SourceID, dayStart(now).Format("2006-01-02"), now).Scan(&slot)
+	if err != nil {
+		return 0, err
+	}
+	return slot, tx.Commit(ctx)
+}
+
 func (s *QQStore) ClaimSurf(ctx context.Context, now time.Time) (int, bool, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {

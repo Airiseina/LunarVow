@@ -107,7 +107,7 @@ func registerPluginPlatformAdmin(admin *gin.RouterGroup, s *pluginhost.ExternalS
 	})
 }
 
-func registerScopedPluginAPI(router *gin.Engine, s *pluginhost.ExternalService) {
+func registerScopedPluginAPI(router *gin.Engine, s *pluginhost.ExternalService, wakeLifeFeed ...func()) {
 	api := router.Group("/api/plugins/v1", func(c *gin.Context) {
 		timeout := 20 * time.Second
 		if c.Request.URL.Path == "/api/plugins/v1/push" {
@@ -147,7 +147,7 @@ func registerScopedPluginAPI(router *gin.Engine, s *pluginhost.ExternalService) 
 		c.Set("plugin_repo", repo)
 		c.Next()
 	})
-	registerLifeFeedAPI(api, s)
+	registerLifeFeedAPI(api, s, wakeLifeFeed...)
 	registerProfilePluginAPI(api, s)
 	id := func(c *gin.Context) string { return c.GetString("plugin_id") }
 	same := func(c *gin.Context, requested string) bool {

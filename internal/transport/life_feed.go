@@ -9,7 +9,7 @@ import (
 	"lunarvow/internal/store"
 )
 
-func registerLifeFeedAPI(api *gin.RouterGroup, s *pluginhost.ExternalService) {
+func registerLifeFeedAPI(api *gin.RouterGroup, s *pluginhost.ExternalService, wakeLifeFeed ...func()) {
 	api.POST("/life-feed", func(c *gin.Context) {
 		if !requireCap(c, "life_feed") {
 			return
@@ -30,6 +30,9 @@ func registerLifeFeedAPI(api *gin.RouterGroup, s *pluginhost.ExternalService) {
 			return
 		}
 		c.JSON(202, gin.H{"feed_id": id, "duplicate": dup})
+		if len(wakeLifeFeed) > 0 && wakeLifeFeed[0] != nil {
+			wakeLifeFeed[0]()
+		}
 	})
 }
 func registerLifeFeedAdmin(admin *gin.RouterGroup, o Options) {
@@ -48,6 +51,27 @@ func registerLifeFeedAdmin(admin *gin.RouterGroup, o Options) {
 		}
 		return v
 	}
+	admin.POST("/life-feeds/summarize-now", func(c *gin.Context) {
+		if o.WakeLifeFeed == nil {
+			c.JSON(503, gin.H{"error": "见闻后台任务尚未启动"})
+			return
+		}
+		r := open(c)
+		if r == nil {
+			return
+		}
+		cfg, err := r.LifeConfig(c.Request.Context())
+		if err != nil {
+			pluginResult(c, nil, err)
+			return
+		}
+		if !cfg.Enabled {
+			c.JSON(400, gin.H{"error": "请先开启并保存见闻收集后再总结"})
+			return
+		}
+		o.WakeLifeFeed()
+		c.JSON(202, gin.H{"queued": true})
+	})
 	admin.GET("/life-feeds", func(c *gin.Context) {
 		r := open(c)
 		if r == nil {
@@ -83,7 +107,11 @@ func registerLifeFeedAdmin(admin *gin.RouterGroup, o Options) {
 			return
 		}
 		if c.Param("action") != "promote" {
-			pluginResult(c, gin.H{"saved": true}, r.LifeFeedAction(c.Request.Context(), id, c.Param("action")))
+			err := r.LifeFeedAction(c.Request.Context(), id, c.Param("action"))
+			if err == nil && c.Param("action") == "retry" && o.WakeLifeFeed != nil {
+				o.WakeLifeFeed()
+			}
+			pluginResult(c, gin.H{"saved": true}, err)
 			return
 		}
 		if o.Library == nil {

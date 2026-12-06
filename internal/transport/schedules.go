@@ -7,10 +7,18 @@ import (
 	"strconv"
 )
 
-func registerSchedules(admin *gin.RouterGroup, r *store.Relations) {
+func registerSchedules(admin *gin.RouterGroup, r *store.Relations, options ...Options) {
 	if r == nil {
 		return
 	}
+	admin.POST("/schedules/surf-now", func(c *gin.Context) {
+		if len(options) == 0 || options[0].WakeSurf == nil || options[0].Search == nil || !options[0].Search.Configured() {
+			c.JSON(400, gin.H{"error": "请先配置可用搜索源并启动后台任务"})
+			return
+		}
+		options[0].WakeSurf()
+		c.JSON(202, gin.H{"queued": true})
+	})
 	open := func(c *gin.Context) *store.QQStore {
 		s := &store.QQStore{Pool: r.Pool, Account: r.Account}
 		err := r.Pool.QueryRow(c.Request.Context(), `SELECT id::text FROM sources WHERE kind='qq_onebot11' AND account_id=$1 AND enabled`, r.Account).Scan(&s.SourceID)

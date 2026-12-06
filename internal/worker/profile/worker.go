@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"lunarvow/internal/napcat"
@@ -93,7 +94,16 @@ func (w Worker) execute(ctx context.Context, a Action) error {
 	if a.Action == "get_qzone_feeds" && string(a.Params) == "{}" {
 		a.Params, _ = json.Marshal(napcat.QzoneFeedsParams{PageNum: 1, Count: 10})
 	}
-	if a.Action == "qzone_interact" || string(a.Params) == "{}" {
+	var postParams map[string]json.RawMessage
+	generatePost := false
+	if a.Action == "send_qzone_msg" && json.Unmarshal(a.Params, &postParams) == nil && postParams != nil {
+		var content string
+		generatePost = json.Unmarshal(postParams["content"], &content) == nil && strings.TrimSpace(content) == ""
+		if _, exists := postParams["content"]; !exists {
+			generatePost = true
+		}
+	}
+	if a.Action == "qzone_interact" || string(a.Params) == "{}" || generatePost {
 		material, e := w.Repo.ProfileMaterial(call, a.TargetUin)
 		if e != nil {
 			return w.finish(ctx, a, "failed", "material_unavailable", false)
@@ -193,6 +203,22 @@ func (w Worker) execute(ctx context.Context, a Action) error {
 				decision.Params, _ = json.Marshal(p)
 			} else if decision.Action != a.Action {
 				return w.finish(ctx, a, "failed", "invalid_decision", false)
+			} else if generatePost {
+				var p map[string]json.RawMessage
+				if json.Unmarshal(decision.Params, &p) != nil || p == nil {
+					return w.finish(ctx, a, "failed", "invalid_decision", false)
+				}
+				// Caller-selected visibility and recipients belong to the request.
+				for _, key := range []string{"ugc_right", "target_uins"} {
+					if value, exists := postParams[key]; exists {
+						p[key] = value
+					}
+				}
+				var images []string
+				if json.Unmarshal(postParams["images"], &images) == nil && len(images) > 0 {
+					p["images"] = postParams["images"]
+				}
+				decision.Params, _ = json.Marshal(p)
 			}
 			a.Action, a.Params = decision.Action, decision.Params
 		}

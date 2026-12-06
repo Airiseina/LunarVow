@@ -73,3 +73,19 @@ func TestTextAndAttributeEscapingHaveSeparateBoundaries(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestSourcesKnowsScheduledRemindersAndNaturalVoice(t *testing.T) {
+	for _, value := range []string{"后台自动定时提醒能力", "到点时叫醒你发消息", "行 到点喊你", "绝对禁止说", "我没法自己掐点弹提醒", "我没有定时功能"} {
+		if !strings.Contains(Sources, value) {
+			t.Fatal(value)
+		}
+	}
+	if !strings.Contains(ScheduleReminder, "必须发送") || !strings.Contains(ScheduleReminder, "喝水去") || !strings.Contains(ProactiveGroupOpen, "主持人") {
+		t.Fatal("reminder/group voice missing")
+	}
+	for _, value := range []string{"schedules", "anniversaries", "cancel_schedule_ids", "5分钟后提醒我喝水", "2026-12-06T14:05:00+08:00"} {
+		if !strings.Contains(AnalyzeMemory, value) {
+			t.Fatal(value)
+		}
+	}
+}

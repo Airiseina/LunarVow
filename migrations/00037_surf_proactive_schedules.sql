@@ -56,12 +56,12 @@ CREATE TABLE bot_surf_runs (
 ALTER TABLE events ADD COLUMN schedule_id bigint REFERENCES bot_schedules(id);
 -- Preserve group/dm markers: event.kind and schedule_id distinguish intent, so existing delivery code stays compatible.
 ALTER TABLE admin_triggers DROP CONSTRAINT admin_triggers_kind_check;
-ALTER TABLE admin_triggers ADD CONSTRAINT admin_triggers_kind_check CHECK(kind IN ('memory','group','dm','rsi','sticker_patrol','group_open'));
+ALTER TABLE admin_triggers ADD CONSTRAINT admin_triggers_kind_check CHECK(kind IN ('memory','group','dm','rsi','sticker_patrol','briefing','group_open'));
 
 -- +goose Down
 DELETE FROM admin_triggers WHERE kind='group_open';
 ALTER TABLE admin_triggers DROP CONSTRAINT admin_triggers_kind_check;
-ALTER TABLE admin_triggers ADD CONSTRAINT admin_triggers_kind_check CHECK(kind IN ('memory','group','dm','rsi','sticker_patrol'));
+ALTER TABLE admin_triggers ADD CONSTRAINT admin_triggers_kind_check CHECK(kind IN ('memory','group','dm','rsi','sticker_patrol','briefing'));
 -- Preserve confirmed history; stop only unfinished synthetic work before removing the schedule schema.
 UPDATE outbox SET status='cancelled',outcome_code='migration_down'
  WHERE status='pending' AND action_id IN(SELECT a.id FROM actions a JOIN events e ON e.id=a.event_id WHERE e.kind IN ('qq_group_open','qq_schedule_fire'));

@@ -34,6 +34,7 @@ import (
 )
 
 type Runtime struct {
+	Signals    *BackgroundSignals
 	Client     *napcat.Client
 	Pool       *pgxpool.Pool
 	Policy     qq.Policy
@@ -48,6 +49,9 @@ type Runtime struct {
 }
 
 func (r Runtime) Run(ctx context.Context) {
+	if r.Signals == nil {
+		r.Signals = NewBackgroundSignals()
+	}
 	r.Policy.AdminID = r.AdminID
 	if r.Lookup != nil && r.Chat != nil {
 		var err error
@@ -153,7 +157,11 @@ func (r Runtime) Run(ctx context.Context) {
 		for _, module := range []string{"profile", "qzone"} {
 			done := make(chan struct{})
 			chatDone = append(chatDone, done)
-			go func() { defer close(done); scheduler.RunProfile(ctx, profileWorker, module, r.Log) }()
+			wake := r.Signals.Profile
+			if module == "qzone" {
+				wake = r.Signals.Qzone
+			}
+			go func() { defer close(done); scheduler.RunProfile(ctx, profileWorker, module, r.Log, wake) }()
 		}
 		feedDone := make(chan struct{})
 		chatDone = append(chatDone, feedDone)
@@ -177,11 +185,11 @@ func (r Runtime) Run(ctx context.Context) {
 				}
 				return r.Chat.SummarizeLifeFeed(call, input, images)
 			}
-			scheduler.RunLifeFeed(ctx, store.ExternalPlugins{Pool: r.Pool, SourceID: ledger.SourceID, AdminID: r.AdminID}, summarize, r.Log)
+			scheduler.RunLifeFeed(ctx, store.ExternalPlugins{Pool: r.Pool, SourceID: ledger.SourceID, AdminID: r.AdminID}, summarize, r.Log, r.Signals.LifeFeed)
 		}()
 		participation := scheduler.Participation{Ledger: ledger, Policy: r.Policy, Client: r.Client, Log: r.Log}
 		for _, run := range []func(context.Context){participation.Schedules, participation.GroupOpen, participation.CalendarScan, func(c context.Context) {
-			scheduler.RunSurf(c, ledger, surf.Worker{Lookup: r.Lookup, Queries: r.Chat.SurfQueries}, r.Log)
+			scheduler.RunSurf(c, ledger, surf.Worker{Lookup: r.Lookup, Queries: r.Chat.SurfQueries}, r.Log, scheduler.SurfSignals{Manual: r.Signals.Surf, LifeFeed: r.Signals.WakeLifeFeed})
 		}} {
 			done := make(chan struct{})
 			chatDone = append(chatDone, done)

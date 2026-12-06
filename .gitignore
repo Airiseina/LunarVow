@@ -4,6 +4,7 @@
 /bin/
 /reports/
 /config.local.json
+.lunarvow-plugin-state.json
 /vendor/
 /web/admin/node_modules/
 /web/admin/*.tsbuildinfo

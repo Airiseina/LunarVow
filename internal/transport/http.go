@@ -22,6 +22,9 @@ import (
 )
 
 type Options struct {
+	WakeProfile     func(string)
+	WakeLifeFeed    func()
+	WakeSurf        func()
 	OneBot          http.Handler
 	QQSummary       func(context.Context) (qq.Summary, error)
 	Models          *ModelAdmin
@@ -81,7 +84,7 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 	api.GET("/status", func(c *gin.Context) { c.JSON(200, status.Inspect(c.Request.Context())) })
 	if len(options) > 0 {
 		if options[0].ExternalPlugins != nil {
-			registerScopedPluginAPI(router, options[0].ExternalPlugins)
+			registerScopedPluginAPI(router, options[0].ExternalPlugins, options[0].WakeLifeFeed)
 		}
 		registerConsoleAPI(api, options[0], username)
 		registerForwardPush(api, options[0].Push)

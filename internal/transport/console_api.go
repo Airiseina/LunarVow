@@ -50,8 +50,8 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 		c.JSON(200, gin.H{"results": o.Search.Probe(c.Request.Context())})
 	})
 	actor := "admin:" + username
-	registerSchedules(admin, o.Relations)
-	registerProfileAdmin(admin, o.Relations)
+	registerSchedules(admin, o.Relations, o)
+	registerProfileAdmin(admin, o.Relations, o.WakeProfile)
 	if o.Personas != nil {
 		registerPersonas(admin, o.Personas, actor)
 	}

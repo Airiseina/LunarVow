@@ -5,13 +5,79 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math"
+	"strings"
 	"time"
 
 	"lunarvow/internal/jsonobject"
+	"lunarvow/internal/model"
 	"lunarvow/internal/store"
 )
 
 type LifeFeedSummary func(context.Context, string, []string) (string, error)
+
+type lifeFeedFailure struct {
+	ID  int64
+	Err error
+}
+
+func (e lifeFeedFailure) Error() string { return failureReason(e.Err) }
+func (e lifeFeedFailure) Unwrap() error { return e.Err }
+func failureReason(err error) string {
+	if reason := jsonobject.Reason(err); reason != "" {
+		return reason
+	}
+	return model.Code(err)
+}
+func parseLifeFeedResult(raw string) (r store.LifeFeedResult, err error) {
+	object, err := jsonobject.Extract(raw)
+	if err != nil {
+		return r, err
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(object), &fields) != nil {
+		return r, jsonobject.ParseError("invalid_json")
+	}
+	score, e := jsonobject.Number(fields["interest_score"])
+	if e != nil || math.Round(score) < 1 || math.Round(score) > 10 {
+		return r, jsonobject.ParseError("invalid_score")
+	}
+	r.InterestScore = int(math.Round(score))
+	for key, dest := range map[string]*string{"summary": &r.Summary, "impression": &r.Impression, "memory_key": &r.MemoryKey, "memory_body": &r.MemoryBody} {
+		if len(fields[key]) > 0 && json.Unmarshal(fields[key], dest) != nil {
+			return r, jsonobject.ParseError("invalid_text_field")
+		}
+		*dest = strings.TrimSpace(*dest)
+	}
+	if len(fields["tags"]) > 0 {
+		r.Tags, err = jsonobject.StringList(fields["tags"])
+		if err != nil {
+			return r, jsonobject.ParseError("invalid_tags")
+		}
+	}
+	if len(fields["memory_worthy"]) > 0 && string(fields["memory_worthy"]) != "null" {
+		r.MemoryWorthy, err = jsonobject.Boolean(fields["memory_worthy"])
+		if err != nil {
+			return r, jsonobject.ParseError("invalid_memory_worthy")
+		}
+	}
+	_ = json.Unmarshal(fields["memory_type"], &r.MemoryType)
+	r.MemoryType = strings.TrimSpace(r.MemoryType)
+	if r.MemoryType != "episodic" && r.MemoryType != "procedural" {
+		r.MemoryType = "semantic"
+	}
+	if r.Summary == "" {
+		r.Summary = r.Impression
+	}
+	if r.Impression == "" {
+		r.Impression = r.Summary
+	}
+	if r.Summary == "" {
+		return r, jsonobject.ParseError("missing_summary")
+	}
+	r.Impression = string([]rune(r.Impression)[:min(120, len([]rune(r.Impression)))])
+	return r, nil
+}
 
 func ProcessLifeFeed(ctx context.Context, repo store.ExternalPlugins, summarize LifeFeedSummary) (bool, error) {
 	f, ok, err := repo.ClaimLifeFeed(ctx)
@@ -29,25 +95,22 @@ func ProcessLifeFeed(ctx context.Context, repo store.ExternalPlugins, summarize 
 		var raw string
 		raw, err = summarize(ctx, string(input), f.Images)
 		if err == nil {
-			raw, err = jsonobject.Extract(raw)
-			if err == nil {
-				err = json.Unmarshal([]byte(raw), &result)
-			}
+			result, err = parseLifeFeedResult(raw)
 		}
-	}
-	if err == nil && (result.InterestScore < 1 || result.InterestScore > 10 || result.Summary == "") {
-		err = errors.New("见闻总结格式无效")
 	}
 	result.Impression = string([]rune(result.Impression)[:min(120, len([]rune(result.Impression)))])
 	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if e := repo.FinishLifeFeed(save, f, result, err); e != nil {
-		return true, e
+		return true, lifeFeedFailure{f.ID, e}
 	}
-	return true, err
+	if err != nil {
+		return true, lifeFeedFailure{f.ID, err}
+	}
+	return true, nil
 }
-func RunLifeFeed(ctx context.Context, repo store.ExternalPlugins, summarize LifeFeedSummary, log *slog.Logger) {
-	for ctx.Err() == nil {
+func RunLifeFeed(ctx context.Context, repo store.ExternalPlugins, summarize LifeFeedSummary, log *slog.Logger, wake ...<-chan struct{}) {
+	repeatWake(ctx, 30*time.Second, firstWake(wake), func(bool) {
 		work, cancel := context.WithTimeout(ctx, 120*time.Second)
 		if err := repo.CleanupLifeFeeds(work); err != nil && ctx.Err() == nil {
 			log.Warn("见闻清理延后", "code", "life_feed_cleanup_failed")
@@ -55,14 +118,9 @@ func RunLifeFeed(ctx context.Context, repo store.ExternalPlugins, summarize Life
 		_, err := ProcessLifeFeed(work, repo, summarize)
 		cancel()
 		if err != nil && ctx.Err() == nil {
-			log.Warn("见闻总结延后", "code", "life_feed_summary_failed")
+			var failed lifeFeedFailure
+			_ = errors.As(err, &failed)
+			log.Warn("见闻总结延后", "code", "life_feed_summary_failed", "feed_id", failed.ID, "reason", failureReason(err))
 		}
-		timer := time.NewTimer(30 * time.Second)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
-	}
+	})
 }

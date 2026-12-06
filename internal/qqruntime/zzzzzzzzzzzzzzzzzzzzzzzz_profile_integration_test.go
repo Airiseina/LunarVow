@@ -136,10 +136,10 @@ func TestProfilePrivacyRecallDelayAndIndependentBreakers(t *testing.T) {
 	if e := f.pool.QueryRow(f.ctx, `SELECT id::text FROM threads WHERE logical_key=$1`, "qq:"+f.s.Account+":dm:"+actor).Scan(&thread); e != nil {
 		t.Fatal(e)
 	}
-	f.sql(`INSERT INTO user_memories(source_id,thread_id,subject,fact_key,body,visibility,visibility_level,admin_curated,revision) VALUES
- ($1,$2,$3,'私事','PRIVATE_SENTINEL_938','PRIVATE','private_only',true,nextval('memory_version_seq')),
- ($1,$2,$3,'公开爱好','喜欢爵士','PRIVATE','chat_shareable',true,nextval('memory_version_seq'))`, f.s.SourceID, thread, actor)
-	f.sql(`INSERT INTO user_memories(source_id,subject,fact_key,body,visibility,visibility_level,admin_curated,revision) VALUES($1,'bot_self','爵士见闻','最近听到一首很喜欢的爵士','BOT_PUBLIC','chat_shareable',false,nextval('memory_version_seq'))`, f.s.SourceID)
+	f.sql(`INSERT INTO user_memories(source_id,thread_id,subject,fact_key,body,visibility,visibility_level,admin_curated,external_allowed,revision) VALUES
+ ($1,$2,$3,'私事','PRIVATE_SENTINEL_938','PRIVATE','private_only',true,true,nextval('memory_version_seq')),
+ ($1,$2,$3,'公开爱好','喜欢爵士','PRIVATE','chat_shareable',true,true,nextval('memory_version_seq'))`, f.s.SourceID, thread, actor)
+	f.sql(`INSERT INTO user_memories(source_id,subject,fact_key,body,visibility,visibility_level,admin_curated,external_allowed,revision) VALUES($1,'bot_self','爵士见闻','最近听到一首很喜欢的爵士','BOT_PUBLIC','chat_shareable',false,true,nextval('memory_version_seq'))`, f.s.SourceID)
 	var alerts int
 	var sent []string
 	risk := false

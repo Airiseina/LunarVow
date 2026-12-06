@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"encoding/json"
+	"lunarvow/internal/jsonobject"
 	"lunarvow/internal/memory"
 	"lunarvow/internal/memory/retriever"
 	prompts "lunarvow/internal/prompt"
@@ -379,6 +380,16 @@ func (g *Gateway) AnalyzeMemory(ctx context.Context, event string, input memory.
 		return memory.Decision{}, err
 	}
 	d, err := memory.ParseDecision(out.Text, input)
+	if err != nil || d.ParseWarning != "" {
+		reason := d.ParseWarning
+		if err != nil {
+			reason = jsonobject.Reason(err)
+			if reason == "" {
+				reason = "invalid_memory_schema"
+			}
+		}
+		slog.WarnContext(ctx, "记忆提炼解析诊断", "code", "invalid_memory_decision", "reason", reason, "output_len", len(out.Text))
+	}
 	if err != nil {
 		return memory.Decision{}, Failure{Code: "invalid_memory_decision"}
 	}
