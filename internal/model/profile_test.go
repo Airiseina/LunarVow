@@ -7,8 +7,49 @@ import (
 	"testing"
 	"time"
 
+	"lunarvow/internal/jsonobject"
 	"lunarvow/internal/worker/profile"
 )
+
+func TestAvatarReviewToleratesScoresAndClassifiesInvalidJSON(t *testing.T) {
+	bindings := Uniform(Target{Provider: "fixture", Model: "vision"})
+	bindings["vision"] = Target{Provider: "fixture", Model: "vision"}
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{`{"score":8,"description":"月亮"}`, 8},
+		{`{"score":"8","description":"月亮"}`, 8},
+		{`{"score":8.0}`, 8},
+		{`{"score":6.9}`, 6},
+		{"不是JSON", 0},
+		{`{score:8}`, 0},
+		{`{"description":"月亮"}`, 0},
+		{`{"score":11}`, 0},
+		{`{"score":"bad"}`, 0},
+	} {
+		g := New(&independentCriticLedger{}, rsiAdapter(func(_ context.Context, _ Target, _ []Message, tokens int) (Result, error) {
+			if tokens != 800 {
+				t.Fatal(tokens)
+			}
+			return Result{Text: tc.raw}, nil
+		}), bindings, map[string]bool{"fixture": true})
+		review, err := g.ReviewProfileAvatar(t.Context(), "https://example.com/avatar.gif")
+		if tc.want > 0 {
+			if err != nil || review.Score != tc.want {
+				t.Fatal(review, err)
+			}
+		} else if jsonobject.Reason(err) != "vision_invalid_json" {
+			t.Fatal(tc.raw, err)
+		}
+	}
+	g := New(&independentCriticLedger{}, rsiAdapter(func(context.Context, Target, []Message, int) (Result, error) {
+		return Result{}, Failure{Code: "provider_unavailable"}
+	}), bindings, map[string]bool{"fixture": true})
+	if _, err := g.ReviewProfileAvatar(t.Context(), "https://example.com/avatar.gif"); Code(err) != "provider_unavailable" {
+		t.Fatal(err)
+	}
+}
 
 func TestPublicProfilePromptsAndIndependentModelSlots(t *testing.T) {
 	bindings := Uniform(Target{Provider: "fixture", Model: "summary"})

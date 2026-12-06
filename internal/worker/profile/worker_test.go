@@ -11,8 +11,28 @@ import (
 	"testing"
 	"time"
 
+	"lunarvow/internal/jsonobject"
 	"lunarvow/internal/napcat"
 )
+
+func TestAvatarReviewInvalidJSONHasItsOwnReason(t *testing.T) {
+	for _, params := range []string{`{}`, `{"file":"https://example.com/avatar.gif"}`} {
+		r := newRepo()
+		r.material.Images = []string{"https://example.com/avatar.gif"}
+		w := Worker{Repo: r, ReviewAvatar: func(context.Context, string) (Review, error) {
+			return Review{}, jsonobject.ParseError("vision_invalid_json")
+		}, Client: fixtureClient{send: func(context.Context, string, map[string]any) (napcat.Response, error) {
+			t.Fatal("invalid review sent avatar")
+			return napcat.Response{}, nil
+		}}}
+		if err := w.execute(t.Context(), Action{ID: 1, Module: "profile", Action: "set_qq_avatar", Params: json.RawMessage(params)}); err != nil || r.states[1] != "skipped" || r.codes[1] != "vision_invalid_json" {
+			t.Fatal(err, r.states, r.codes)
+		}
+	}
+	if avatarSummary("") != "我换了新的QQ头像。" {
+		t.Fatal(avatarSummary(""))
+	}
+}
 
 type fixtureRepo struct {
 	mu                 sync.Mutex

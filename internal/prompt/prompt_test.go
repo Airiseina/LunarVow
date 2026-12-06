@@ -75,7 +75,7 @@ func TestTextAndAttributeEscapingHaveSeparateBoundaries(t *testing.T) {
 }
 
 func TestSourcesKnowsScheduledRemindersAndNaturalVoice(t *testing.T) {
-	for _, value := range []string{"后台自动定时提醒能力", "到点时叫醒你发消息", "行 到点喊你", "绝对禁止说", "我没法自己掐点弹提醒", "我没有定时功能"} {
+	for _, value := range []string{"后台自动定时提醒能力", "到点时自动唤醒你发消息", "行 到点喊你", "旧聊天记录", "绝不要再沿用或复读", "自己定闹钟"} {
 		if !strings.Contains(Sources, value) {
 			t.Fatal(value)
 		}

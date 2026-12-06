@@ -45,14 +45,20 @@ func RunSurf(ctx context.Context, s *store.QQStore, w surf.Worker, log *slog.Log
 		if !ok {
 			return
 		}
-		log.Info("自主上网开始", "manual", manual, "slot", slot)
-		work, cancel := context.WithTimeout(ctx, 50*time.Second)
+		items := 2
+		cfgCtx, cfgStop := context.WithTimeout(ctx, 2*time.Second)
+		if cfg, cfgErr := s.ScheduleConfig(cfgCtx); cfgErr == nil && cfg.SurfItemsPerRun > 0 {
+			items = cfg.SurfItemsPerRun
+		}
+		cfgStop()
+		log.Info("自主上网开始", "manual", manual, "slot", slot, "items", items)
+		work, cancel := context.WithTimeout(ctx, time.Duration(50+max(0, items-2)*5)*time.Second)
 		tags, err := s.SurfTags(work)
 		stage := "material"
 		var hits []task.Hit
 		if err == nil {
 			stage = "explore"
-			hits, err = w.Run(work, true, tags)
+			hits, err = w.Run(work, true, tags, items)
 		}
 		cancel()
 		save, finish := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)

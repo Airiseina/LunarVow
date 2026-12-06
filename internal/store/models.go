@@ -6,8 +6,10 @@ import (
 	"errors"
 	"log/slog"
 	"lunarvow/internal/memory/retriever"
+	"strconv"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"lunarvow/internal/model"
 )
@@ -15,6 +17,41 @@ import (
 type Models struct{ Pool *pgxpool.Pool }
 
 var ErrModelRevision = errors.New("model revision unavailable")
+
+// DeleteRevision serializes with activation while retaining usage and audit rows.
+func (s Models) DeleteRevision(ctx context.Context, id int64, actor string) error {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var active int64
+	if err = tx.QueryRow(ctx, `SELECT COALESCE(revision_id,0) FROM model_active FOR UPDATE`).Scan(&active); err != nil {
+		return err
+	}
+	if active == id {
+		return InputError("不能删除当前正在生效的版本")
+	}
+	var revision int64
+	if err = tx.QueryRow(ctx, `SELECT id FROM model_revisions WHERE id=$1 FOR UPDATE`, id).Scan(&revision); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE model_calls SET revision_id=NULL WHERE revision_id=$1`, id); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM model_revisions WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO audit_log(actor_id,operation,object_kind,object_key,before_revision_id,reason)
+ VALUES($1,'delete','model_revision',$2,$3,'admin deletion')`, actor, strconv.FormatInt(id, 10), id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
 
 // SaveAndActivate publishes a complete binding revision in one short transaction.
 func (s Models) SaveAndActivate(ctx context.Context, b model.Bindings, actor string) (int64, error) {

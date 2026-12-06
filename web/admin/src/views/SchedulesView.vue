@@ -13,7 +13,7 @@ const groupFields = [
   ['min_idle_minutes', '最短静默（分钟）', 30, 10080], ['cooldown_60_hours', '60 分冷却（小时）', 1, 720], ['cooldown_80_hours', '80 分冷却（小时）', 1, 720],
   ['cooldown_90_hours', '90 分冷却（小时）', 1, 720], ['jitter_min_minutes', '随机延迟下限（分钟）', 0, 180], ['jitter_max_minutes', '随机延迟上限（分钟）', 0, 360],
 ] as const
-const scheduleFields = [['festival_daily_limit', '节日与生日每日上限', 1, 300], ['reminder_pending_limit', '每人每会话待提醒上限', 1, 100], ['surf_runs_per_day', '每日上网次数', 1, 24], ['surf_window_start', '上网开始（时）', 0, 23], ['surf_window_end', '上网结束（时）', 0, 24]] as const
+const scheduleFields = [['festival_daily_limit', '节日与生日每日上限', 1, 300], ['reminder_pending_limit', '每人每会话待提醒上限', 1, 100], ['surf_runs_per_day', '每日上网次数', 1, 24], ['surf_items_per_run', '每次上网见闻条数', 1, 10], ['surf_window_start', '上网开始（时）', 0, 23], ['surf_window_end', '上网结束（时）', 0, 24]] as const
 const stateTheme=(state:string):'default'|'primary'|'success'|'warning'|'danger'=>({fired:'success',firing:'primary',skipped:'warning',expired:'warning',failed:'danger'} as Record<string,'success'|'primary'|'warning'|'danger'>)[state] || 'default'
 const skipReason=(code:string)=>({creator_cancelled:'发起人已取消',pending_limit:'超过待提醒数量',memory_withdrawn:'相关记忆已撤回',disabled:'功能已停用',busy:'会话忙碌，稍后再试',expired:'提醒已过期',ineligible:'关系条件不满足'} as Record<string,string>)[code] || code
 const clock = (value: string) => new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })

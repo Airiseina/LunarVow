@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"lunarvow/internal/jsonobject"
 	"lunarvow/internal/napcat"
 )
 
@@ -115,7 +116,8 @@ func (w Worker) execute(ctx context.Context, a Action) error {
 			if w.ReviewAvatar == nil {
 				return w.finish(ctx, a, "skipped", "vision_unavailable", false)
 			}
-			scored, visionFailed := false, false
+			scored := false
+			visionFailure := ""
 			localFailure := ""
 			for _, image := range material.Images[:min(5, len(material.Images))] {
 				params, _ := json.Marshal(napcat.AvatarParams{File: image})
@@ -133,7 +135,7 @@ func (w Worker) execute(ctx context.Context, a Action) error {
 				_ = json.Unmarshal(candidateWire, &p)
 				review, e := w.ReviewAvatar(call, p.File)
 				if e != nil {
-					visionFailed = true
+					visionFailure = avatarReviewCode(e)
 					continue
 				}
 				scored = true
@@ -141,13 +143,13 @@ func (w Worker) execute(ctx context.Context, a Action) error {
 					continue
 				}
 				a.Params, wire = candidate.Params, candidateWire
-				a.Summary = "我换了新的QQ头像：" + review.Description
+				a.Summary = avatarSummary(review.Description)
 				avatarReviewed = true
 				break
 			}
 			if !avatarReviewed {
-				if visionFailed {
-					return w.finish(ctx, a, "skipped", "vision_unavailable", false)
+				if visionFailure != "" {
+					return w.finish(ctx, a, "skipped", visionFailure, false)
 				}
 				if !scored && localFailure != "" {
 					return w.finish(ctx, a, "failed", localFailure, false)
@@ -243,12 +245,12 @@ func (w Worker) execute(ctx context.Context, a Action) error {
 		_ = json.Unmarshal(wire, &p)
 		review, e := w.ReviewAvatar(call, p.File)
 		if e != nil {
-			return w.finish(ctx, a, "skipped", "vision_unavailable", false)
+			return w.finish(ctx, a, "skipped", avatarReviewCode(e), false)
 		}
 		if review.Score < 7 || review.Score > 10 {
 			return w.finish(ctx, a, "skipped", "avatar_taste_low", false)
 		}
-		a.Summary = "我换了新的QQ头像：" + review.Description
+		a.Summary = avatarSummary(review.Description)
 	}
 	// Recheck after generation: hot changes made during remote IO take effect.
 	allowed, err = w.Repo.ReserveProfile(call, a, w.now())
@@ -325,4 +327,18 @@ func (w Worker) friend(ctx context.Context, id string) (bool, error) {
 		return false, nil
 	}
 	return w.Repo.ProfileFriend(ctx, id)
+}
+
+func avatarReviewCode(err error) string {
+	if jsonobject.Reason(err) == "vision_invalid_json" {
+		return "vision_invalid_json"
+	}
+	return "vision_unavailable"
+}
+
+func avatarSummary(description string) string {
+	if strings.TrimSpace(description) == "" {
+		return "我换了新的QQ头像。"
+	}
+	return "我换了新的QQ头像：" + description
 }

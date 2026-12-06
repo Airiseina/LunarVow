@@ -56,6 +56,7 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 		registerPersonas(admin, o.Personas, actor)
 	}
 	if a := o.Models; a != nil {
+		registerModelRevisionDelete(admin, a.Store, actor)
 		if a.Sources != nil {
 			registerProviders(admin, a.Sources)
 		}

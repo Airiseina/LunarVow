@@ -78,8 +78,8 @@ func TestProfileSQLFrequencyBoundaries(t *testing.T) {
 				if e != nil {
 					t.Fatal(e)
 				}
-				// Interaction plans are deliberately delayed; make the test's clock due.
-				f.sql(`UPDATE bot_profile_actions SET planned_at=$2 WHERE id=$1`, id, now)
+				// Exercise automatic quotas; explicit administrator tests bypass them.
+				f.sql(`UPDATE bot_profile_actions SET planned_at=$2,origin='bot' WHERE id=$1`, id, now)
 				a, ok, e := f.s.ClaimProfile(f.ctx, profile.Module(tc.action), now)
 				if e != nil || !ok || a.ID != id {
 					t.Fatal(a, ok, e)

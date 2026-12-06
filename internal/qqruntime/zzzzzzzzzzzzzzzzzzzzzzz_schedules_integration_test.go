@@ -393,3 +393,79 @@ func TestFestivalHotToggleAndLateReminderReceipt(t *testing.T) {
 		t.Fatal("actual confirmed delivery must be visible")
 	}
 }
+
+func TestConfigurableLifeFeedItemLimits(t *testing.T) {
+	f := phaseOneDB(t, "93781")
+	const group = "93782"
+	f.set("group", group, 85)
+	repo := store.ExternalPlugins{Pool: f.pool, SourceID: f.s.SourceID}
+	origLife, err := repo.LifeConfig(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origSched, err := f.s.ScheduleConfig(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = repo.SaveLifeConfig(f.ctx, origLife)
+		_ = f.s.SaveScheduleConfig(f.ctx, origSched)
+	})
+	sched := origSched
+	sched.SurfItemsPerRun = 4
+	if err = f.s.SaveScheduleConfig(f.ctx, sched); err != nil {
+		t.Fatal(err)
+	}
+	if loaded, err := f.s.ScheduleConfig(f.ctx); err != nil || loaded.SurfItemsPerRun != 4 {
+		t.Fatalf("surf_items_per_run not persisted: %+v err=%v", loaded, err)
+	}
+	for i := range 5 {
+		f.sql(`INSERT INTO bot_life_feeds(source_id,origin,kind,state,interest_score,summary,impression,summarized_at)
+		       VALUES($1,'surf','article','ready',9,$2,$3,now()-($4::int)*interval '1 minute')`,
+			f.s.SourceID, "公开见闻摘要"+string(rune('A'+i)), "公开见闻感受", i)
+	}
+	life := origLife
+	life.ChatContextLimit = 2
+	life.ProfileContextLimit = 3
+	life.ExternalEventDailyLimit = 1
+	if err = repo.SaveLifeConfig(f.ctx, life); err != nil {
+		t.Fatal(err)
+	}
+	material, err := f.s.ProfileMaterial(f.ctx, "")
+	if err != nil || len(material.Self) != 3 {
+		t.Fatalf("expected 3 profile life feeds, got %d err=%v", len(material.Self), err)
+	}
+	id := scheduleFixture(f, "self_timer", "group", group, "93783")
+	if _, err = f.s.FireDueSchedule(f.ctx, f.p, nil, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	turn := f.turn(true, true)
+	input, err := f.s.PrepareContext(f.ctx, turn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedBlocks := 0
+	for _, m := range input {
+		if strings.Contains(m.Text, `source="bot_public"`) {
+			feedBlocks++
+		}
+	}
+	if feedBlocks != 2 {
+		t.Fatalf("expected 2 chat life feed blocks, got %d (schedule %d)", feedBlocks, id)
+	}
+	f.finish(turn, "")
+	for i, actor := range []string{"93784", "93785"} {
+		f.set("friend", actor, 85)
+		repairFact(f, i+1, actor, "", "音乐偏好", "星夜交响乐", true)
+	}
+	var feedID int64
+	if err = f.pool.QueryRow(f.ctx, `INSERT INTO bot_life_feeds(source_id,origin,kind,trigger_event,state,attempts,lease_until) VALUES($1,'plugin','event',true,'summarizing',1,now()+interval '3 minutes') RETURNING id`, f.s.SourceID).Scan(&feedID); err != nil {
+		t.Fatal(err)
+	}
+	if err = repo.FinishLifeFeed(f.ctx, store.LifeFeed{ID: feedID, Attempts: 1, TriggerEvent: true}, store.LifeFeedResult{InterestScore: 9, Summary: "星夜交响乐限时巡演", Tags: []string{"星夜交响乐"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.n(`SELECT count(*) FROM bot_schedules WHERE source_id=$1 AND kind='external_event'`, f.s.SourceID); got != 1 {
+		t.Fatalf("expected external_event_daily_limit=1 to cap schedules at 1, got %d", got)
+	}
+}

@@ -41,7 +41,7 @@ func (s *QQStore) scheduledContext(ctx context.Context, t *Turn) ([]model.Messag
 		}
 	}
 	if t.EventKind == "qq_group_open" || t.ScheduleKind == "external_event" || t.ScheduleKind == "self_timer" {
-		rows, e := s.Pool.Query(ctx, `SELECT summary,impression FROM bot_life_feeds WHERE source_id=$1 AND state='ready' AND summarized_at>now()-interval '7 days' ORDER BY (id=coalesce((SELECT feed_id FROM bot_schedules WHERE fired_event_id=$2),0)) DESC,summarized_at DESC LIMIT 3`, s.SourceID, t.Event)
+		rows, e := s.Pool.Query(ctx, `SELECT summary,impression FROM bot_life_feeds WHERE source_id=$1 AND state='ready' AND summarized_at>now()-interval '7 days' ORDER BY (id=coalesce((SELECT feed_id FROM bot_schedules WHERE fired_event_id=$2),0)) DESC,summarized_at DESC LIMIT (SELECT chat_context_limit FROM life_feed_config)`, s.SourceID, t.Event)
 		if e != nil {
 			return nil, e
 		}

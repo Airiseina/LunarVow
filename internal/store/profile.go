@@ -419,7 +419,7 @@ func (s *QQStore) ProfileMaterial(ctx context.Context, target string) (m profile
 	rows, err = s.Pool.Query(ctx, `SELECT left(f.summary||' '||f.impression,600),
  ARRAY(SELECT image FROM jsonb_array_elements_text(f.images) AS images(image)
  WHERE NOT EXISTS(SELECT FROM bot_profile_actions a WHERE a.source_id=$1 AND a.action='set_qq_avatar' AND a.state='done' AND a.payload->>'file'=image))
- FROM bot_life_feeds f WHERE f.source_id=$1 AND f.state='ready' AND f.interest_score>=7 ORDER BY f.summarized_at DESC LIMIT 8`, s.SourceID)
+ FROM bot_life_feeds f WHERE f.source_id=$1 AND f.state='ready' AND f.interest_score>=7 ORDER BY f.summarized_at DESC LIMIT (SELECT profile_context_limit FROM life_feed_config)`, s.SourceID)
 	if err != nil {
 		return m, err
 	}
@@ -570,28 +570,30 @@ func (s *QQStore) ReserveProfile(ctx context.Context, a profile.Action, now time
 		}
 		return false, tx.Commit(ctx)
 	}
-	var last *time.Time
-	var count int
-	err = tx.QueryRow(ctx, `SELECT max(started_at),count(*) FILTER(WHERE started_at>=$4) FROM bot_profile_actions WHERE source_id=$1 AND action=$2 AND id<>$3 AND state IN ('running','done','failed')`, s.SourceID, a.Action, a.ID, dayStart(now)).Scan(&last, &count)
-	if err != nil {
-		return false, err
-	}
-	next := now
-	if last != nil && interval > 0 && last.Add(interval).After(next) {
-		next = last.Add(interval)
-	}
-	if daily > 0 && count >= daily {
-		next = dayStart(now).AddDate(0, 0, 1)
-	}
-	if !c.InWindow(now) && now.Add(10*time.Minute).After(next) {
-		next = now.Add(10 * time.Minute)
-	}
-	if next.After(now) {
-		_, err = tx.Exec(ctx, `UPDATE bot_profile_actions SET state='planned',planned_at=$2,started_at=NULL,error_code='frequency_wait' WHERE id=$1 AND state='running'`, a.ID, next)
+	if a.Origin != "admin" {
+		var last *time.Time
+		var count int
+		err = tx.QueryRow(ctx, `SELECT max(started_at),count(*) FILTER(WHERE started_at>=$4) FROM bot_profile_actions WHERE source_id=$1 AND action=$2 AND id<>$3 AND state IN ('running','done','failed')`, s.SourceID, a.Action, a.ID, dayStart(now)).Scan(&last, &count)
 		if err != nil {
 			return false, err
 		}
-		return false, tx.Commit(ctx)
+		next := now
+		if last != nil && interval > 0 && last.Add(interval).After(next) {
+			next = last.Add(interval)
+		}
+		if daily > 0 && count >= daily {
+			next = dayStart(now).AddDate(0, 0, 1)
+		}
+		if !c.InWindow(now) && now.Add(10*time.Minute).After(next) {
+			next = now.Add(10 * time.Minute)
+		}
+		if next.After(now) {
+			_, err = tx.Exec(ctx, `UPDATE bot_profile_actions SET state='planned',planned_at=$2,started_at=NULL,error_code='frequency_wait' WHERE id=$1 AND state='running'`, a.ID, next)
+			if err != nil {
+				return false, err
+			}
+			return false, tx.Commit(ctx)
+		}
 	}
 	// JSON contains only validated fields and asset references at this point.
 	params, err := s.storeProfileImages(ctx, tx, a.Params)
@@ -649,13 +651,7 @@ func (s *QQStore) FinishProfile(ctx context.Context, a profile.Action, state, co
 		}
 	}
 	if state == "done" && (a.Action == "set_qq_avatar" || a.Action == "set_self_longnick" || a.Action == "send_qzone_msg") {
-		body := profileSummary(a.Action, a.Params)
-		if a.Action == "set_qq_avatar" {
-			body = "我换了新的QQ头像。"
-			if a.Summary != "" {
-				body = a.Summary
-			}
-		}
+		body := profileMemoryBody(a)
 		_, err = tx.Exec(ctx, `INSERT INTO user_memories(source_id,subject,fact_key,body,visibility,visibility_level,thread_id,admin_curated,external_allowed,source_event_id,revision,memory_type)
  VALUES($1,'bot_self',$2,$3,'BOT_PUBLIC','chat_shareable',NULL,false,true,NULL,nextval('memory_version_seq'),'episodic')`, s.SourceID, fmt.Sprintf("形象与空间:%d:%s", a.ID, rand.Text()), body)
 		if err != nil {
@@ -663,4 +659,27 @@ func (s *QQStore) FinishProfile(ctx context.Context, a profile.Action, state, co
 		}
 	}
 	return opened, tx.Commit(ctx)
+}
+
+func profileMemoryBody(a profile.Action) string {
+	switch a.Action {
+	case "set_self_longnick":
+		var p napcat.LongNickParams
+		_ = json.Unmarshal(a.Params, &p)
+		return "我把QQ个性签名改成了：" + p.LongNick
+	case "send_qzone_msg":
+		var p napcat.QzonePostParams
+		_ = json.Unmarshal(a.Params, &p)
+		body := "我发了一条QQ空间说说：" + p.Content
+		if len(p.Images) > 0 {
+			body += "（带了配图）"
+		}
+		return body
+	case "set_qq_avatar":
+		if a.Summary != "" {
+			return a.Summary
+		}
+		return "我换了新的QQ头像。"
+	}
+	return ""
 }

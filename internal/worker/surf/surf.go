@@ -21,11 +21,15 @@ type Worker struct {
 	Queries func(context.Context, []string) ([]string, error)
 }
 
-func (w Worker) Run(ctx context.Context, enabled bool, tags []string) ([]task.Hit, error) {
+func (w Worker) Run(ctx context.Context, enabled bool, tags []string, maxItems ...int) ([]task.Hit, error) {
 	if !enabled || w.Lookup == nil || w.Queries == nil {
 		return nil, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	limit := 2
+	if len(maxItems) > 0 && maxItems[0] > 0 {
+		limit = min(10, maxItems[0])
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(45+max(0, limit-2)*5)*time.Second)
 	defer cancel()
 	queries, err := w.Queries(ctx, tags)
 	if err != nil {
@@ -34,8 +38,8 @@ func (w Worker) Run(ctx context.Context, enabled bool, tags []string) ([]task.Hi
 	hits := []task.Hit{}
 	seen := map[string]bool{}
 	var lookupErr error
-	searched:=false
-	slog.InfoContext(ctx,"自主搜索开始","queries",min(2,len(queries)))
+	searched := false
+	slog.InfoContext(ctx, "自主搜索开始", "queries", min(2, len(queries)), "limit", limit)
 	for _, q := range queries[:min(2, len(queries))] {
 		q = strings.TrimSpace(q)
 		if q == "" || len([]rune(q)) > 160 {
@@ -45,10 +49,10 @@ func (w Worker) Run(ctx context.Context, enabled bool, tags []string) ([]task.Hi
 		found, e := w.Lookup.Search(call, q)
 		stop()
 		if e != nil {
-			lookupErr=e
+			lookupErr = e
 			continue
 		}
-		searched=true
+		searched = true
 		for _, h := range task.ValidHits(found) {
 			if seen[h.URL] {
 				continue
@@ -58,12 +62,14 @@ func (w Worker) Run(ctx context.Context, enabled bool, tags []string) ([]task.Hi
 				h.Snippet = body
 			}
 			hits = append(hits, h)
-			if len(hits) == 2 {
+			if len(hits) == limit {
 				return hits, nil
 			}
 		}
 	}
-	if !searched&&lookupErr!=nil {return nil,lookupErr}
+	if !searched && lookupErr != nil {
+		return nil, lookupErr
+	}
 	return hits, nil
 }
 func PublicIP(ip netip.Addr) bool {

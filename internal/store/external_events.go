@@ -19,13 +19,20 @@ func (s ExternalPlugins) scheduleFeedEvents(ctx context.Context, tx pgx.Tx, f Li
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,739))`, s.SourceID); err != nil {
 		return err
 	}
+	var dailyLimit int
+	if err := tx.QueryRow(ctx, `SELECT external_event_daily_limit FROM life_feed_config`).Scan(&dailyLimit); err != nil {
+		return err
+	}
+	if dailyLimit <= 0 {
+		return nil
+	}
 	now := time.Now()
 	day := dayStart(now)
 	var count int
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM bot_schedules WHERE source_id=$1 AND kind='external_event' AND created_at>=$2 AND created_at<$3`, s.SourceID, day, day.AddDate(0, 0, 1)).Scan(&count); err != nil {
 		return err
 	}
-	if count >= 6 {
+	if count >= dailyLimit {
 		return nil
 	}
 	// Local BM25 sees only shareable, admitted memories of familiar friends. No remote vectors or private text.
@@ -82,7 +89,7 @@ func (s ExternalPlugins) scheduleFeedEvents(ctx context.Context, tx pgx.Tx, f Li
 		return rows.Err()
 	}
 	for _, t := range targets {
-		if count >= 6 {
+		if count >= dailyLimit {
 			break
 		}
 		key := fmt.Sprintf("external:%s:%s:%s", day.Format("2006-01-02"), t.kind, t.id)

@@ -7,6 +7,20 @@ import (
 	"lunarvow/internal/worker/profile"
 )
 
+func TestProfileMemoriesDescribeActionsNaturally(t *testing.T) {
+	for _, tc := range []struct{ action, params, summary, want string }{
+		{"set_self_longnick", `{"longNick":"慢慢来"}`, "", "我把QQ个性签名改成了：慢慢来"},
+		{"send_qzone_msg", `{"content":"听点爵士","images":["profile-asset:7"],"ugc_right":64}`, "", "我发了一条QQ空间说说：听点爵士（带了配图）"},
+		{"send_qzone_msg", `{"content":"听点爵士","target_uins":[],"ugc_right":4}`, "", "我发了一条QQ空间说说：听点爵士"},
+		{"set_qq_avatar", `{"file":"profile-asset:7"}`, "", "我换了新的QQ头像。"},
+		{"set_qq_avatar", `{"file":"profile-asset:7"}`, "我换了新的QQ头像：月亮", "我换了新的QQ头像：月亮"},
+	} {
+		if got := profileMemoryBody(profile.Action{Action: tc.action, Params: json.RawMessage(tc.params), Summary: tc.summary}); got != tc.want {
+			t.Fatal(got, tc.want)
+		}
+	}
+}
+
 func TestProfileTestAllowsPostOptionsWithoutContent(t *testing.T) {
 	for _, raw := range []string{
 		`{"ugc_right":64}`,

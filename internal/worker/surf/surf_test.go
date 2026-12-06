@@ -39,6 +39,25 @@ func TestSurfBoundsAndSnippetFallback(t *testing.T) {
 		t.Fatal("missing query failure")
 	}
 }
+func TestSurfConfigurableItemLimit(t *testing.T) {
+	w := Worker{Lookup: lookupFunc(func(c context.Context, q string) ([]task.Hit, error) {
+		return []task.Hit{
+			{Title: q + "-1", URL: "http://127.0.0.1/" + q + "/1", Snippet: "摘要1"},
+			{Title: q + "-2", URL: "http://127.0.0.1/" + q + "/2", Snippet: "摘要2"},
+			{Title: q + "-3", URL: "http://127.0.0.1/" + q + "/3", Snippet: "摘要3"},
+		}, nil
+	}), Queries: func(context.Context, []string) ([]string, error) {
+		return []string{"q1", "q2"}, nil
+	}}
+	h, e := w.Run(t.Context(), true, nil, 5)
+	if e != nil || len(h) != 5 {
+		t.Fatalf("expected 5 hits, got %d err=%v", len(h), e)
+	}
+	h, e = w.Run(t.Context(), true, nil, 1)
+	if e != nil || len(h) != 1 {
+		t.Fatalf("expected 1 hit, got %d err=%v", len(h), e)
+	}
+}
 func TestPublicFetchAndBodyBound(t *testing.T) {
 	for _, ip := range []string{"127.0.0.1", "10.1.2.3", "169.254.169.254", "100.64.1.1", "::1", "::ffff:192.168.1.1"} {
 		if PublicIP(netip.MustParseAddr(ip)) {

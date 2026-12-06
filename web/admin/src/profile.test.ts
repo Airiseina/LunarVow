@@ -3,9 +3,28 @@ import { createSSRApp, h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import ProfileView from './views/ProfileView.vue'
 import { defaultProfileForm, profileActions, profileParams } from './profileForm'
+import { MessagePlugin } from 'tdesign-vue-next'
 vi.mock('tdesign-vue-next',()=>({MessagePlugin:{success:vi.fn(),error:vi.fn()}}))
 vi.mock('vue',async original=>({...await original<typeof import('vue')>(),onMounted:vi.fn(),onBeforeUnmount:vi.fn(),useSSRContext:()=>({modules:new Set()})}))
 afterEach(()=>{vi.clearAllTimers();vi.useRealTimers();vi.unstubAllGlobals()})
+it('频率表单拒绝空值和非有限数字，并支持放宽后的范围',async()=>{
+  const fetch=vi.fn();vi.stubGlobal('fetch',fetch)
+  const page=(ProfileView as any).setup({},{expose:vi.fn()})
+  const valid=Object.fromEntries(page.limits.map(([key,,min]:any[])=>[key,min]))
+  Object.assign(valid,{active_end_hour:24,post_daily_limit:10,like_daily_limit:50,comment_daily_limit:20,delay_max_minutes:120})
+  page.config.value={...valid}
+  expect(page.validateSettings()).toBe(true)
+  for(const bad of ['',NaN,Infinity]){
+    page.config.value={...valid,avatar_hours:bad}
+    expect(await page.save()).toBe(false)
+    expect(MessagePlugin.error).toHaveBeenLastCalledWith(expect.stringContaining('头像间隔'))
+  }
+  page.config.value={...valid,delay_min_minutes:10,delay_max_minutes:5}
+  expect(page.validateSettings()).toBe(false)
+  page.config.value={...valid,active_end_hour:0}
+  expect(page.validateSettings()).toBe(false)
+  expect(fetch).not.toHaveBeenCalled()
+})
 async function render(action='send_qzone_msg',enabled=false){
   const original=(ProfileView as any).setup
   const app=createSSRApp({...ProfileView,setup(p:any,ctx:any){const page=original(p,ctx);page.loaded.value=true;page.testAction.value=action;const key=profileActions.find(a=>a[0]===action)![2];page.saved.value={[key]:enabled};page.config.value={...page.saved.value};page.assets.value=[{id:7}];page.breakers.value=[{module:'profile',state:'closed',consecutive_failures:0},{module:'qzone',state:'open',consecutive_failures:2}];return page}})

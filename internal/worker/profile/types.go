@@ -40,13 +40,37 @@ type Config struct {
 
 func (c Config) Validate() error {
 	// time.Duration stores nanoseconds; keep operator-supplied hours representable.
-	for _, h := range []int{c.AvatarHours, c.LongNickHours, c.OnlineHours, c.QQProfileHours, c.QzoneProfileHours} {
-		if h > int((1<<63-1)/int64(time.Hour)) {
-			return errors.New("频率间隔超出可表示范围")
+	for _, field := range []struct {
+		name  string
+		hours int
+	}{{"头像", c.AvatarHours}, {"个签", c.LongNickHours}, {"在线状态", c.OnlineHours}, {"个人资料", c.QQProfileHours}, {"空间资料", c.QzoneProfileHours}} {
+		if field.hours < 1 || field.hours > int((1<<63-1)/int64(time.Hour)) {
+			return fmt.Errorf("%s间隔须为1至%d小时", field.name, int((1<<63-1)/int64(time.Hour)))
 		}
 	}
-	if c.AvatarHours < 168 || c.LongNickHours < 72 || c.OnlineHours < 6 || c.QQProfileHours < 72 || c.QzoneProfileHours < 336 || c.PostDailyLimit != 1 || c.LikeDailyLimit < 1 || c.LikeDailyLimit > 15 || c.CommentDailyLimit < 1 || c.CommentDailyLimit > 5 || c.DelayMinMinutes < 5 || c.DelayMaxMinutes < c.DelayMinMinutes || c.DelayMaxMinutes > 40 || c.ActiveStartHour < 0 || c.ActiveStartHour > 23 || c.ActiveEndHour < 0 || c.ActiveEndHour > 24 || c.ActiveStartHour == c.ActiveEndHour {
-		return errors.New("形象与空间配置范围无效")
+	if c.PostDailyLimit < 1 || c.PostDailyLimit > 10 {
+		return errors.New("每日说说上限须为1至10条")
+	}
+	if c.LikeDailyLimit < 1 || c.LikeDailyLimit > 50 {
+		return errors.New("每日点赞上限须为1至50次")
+	}
+	if c.CommentDailyLimit < 1 || c.CommentDailyLimit > 20 {
+		return errors.New("每日评论上限须为1至20条")
+	}
+	if c.DelayMinMinutes < 0 || c.DelayMinMinutes > 120 {
+		return errors.New("互动延迟下限须为0至120分钟")
+	}
+	if c.DelayMaxMinutes < c.DelayMinMinutes || c.DelayMaxMinutes > 120 {
+		return errors.New("互动延迟上限须不小于下限，且不超过120分钟")
+	}
+	if c.ActiveStartHour < 0 || c.ActiveStartHour > 23 {
+		return errors.New("作息开始须为0至23时")
+	}
+	if c.ActiveEndHour < 0 || c.ActiveEndHour > 24 {
+		return errors.New("作息结束须为0至24时")
+	}
+	if c.ActiveStartHour == c.ActiveEndHour {
+		return errors.New("作息起止不能相同")
 	}
 	return nil
 }

@@ -39,10 +39,13 @@ type LifeFeed struct {
 	SummarizedAt      *time.Time      `json:"summarized_at"`
 }
 type LifeFeedConfig struct {
-	Enabled            bool `json:"enabled"`
-	PromoteThreshold   int  `json:"promote_threshold"`
-	HourlySummaryLimit int  `json:"hourly_summary_limit"`
-	RawRetentionDays   int  `json:"raw_retention_days"`
+	Enabled                 bool `json:"enabled"`
+	PromoteThreshold        int  `json:"promote_threshold"`
+	HourlySummaryLimit      int  `json:"hourly_summary_limit"`
+	RawRetentionDays        int  `json:"raw_retention_days"`
+	ChatContextLimit        int  `json:"chat_context_limit"`
+	ProfileContextLimit     int  `json:"profile_context_limit"`
+	ExternalEventDailyLimit int  `json:"external_event_daily_limit"`
 }
 type LifeFeedResult struct {
 	InterestScore int      `json:"interest_score"`
@@ -62,14 +65,14 @@ func scanFeed(row pgx.Row) (f LifeFeed, err error) {
 	return
 }
 func (s ExternalPlugins) LifeConfig(ctx context.Context) (c LifeFeedConfig, err error) {
-	err = s.Pool.QueryRow(ctx, `SELECT enabled,promote_threshold,hourly_summary_limit,raw_retention_days FROM life_feed_config`).Scan(&c.Enabled, &c.PromoteThreshold, &c.HourlySummaryLimit, &c.RawRetentionDays)
+	err = s.Pool.QueryRow(ctx, `SELECT enabled,promote_threshold,hourly_summary_limit,raw_retention_days,chat_context_limit,profile_context_limit,external_event_daily_limit FROM life_feed_config`).Scan(&c.Enabled, &c.PromoteThreshold, &c.HourlySummaryLimit, &c.RawRetentionDays, &c.ChatContextLimit, &c.ProfileContextLimit, &c.ExternalEventDailyLimit)
 	return
 }
 func (s ExternalPlugins) SaveLifeConfig(ctx context.Context, c LifeFeedConfig) error {
-	if c.PromoteThreshold < 1 || c.PromoteThreshold > 10 || c.HourlySummaryLimit < 1 || c.RawRetentionDays < 1 {
+	if c.PromoteThreshold < 1 || c.PromoteThreshold > 10 || c.HourlySummaryLimit < 1 || c.RawRetentionDays < 1 || c.ChatContextLimit < 0 || c.ChatContextLimit > 20 || c.ProfileContextLimit < 0 || c.ProfileContextLimit > 20 || c.ExternalEventDailyLimit < 0 || c.ExternalEventDailyLimit > 50 {
 		return InputError("见闻配置范围无效")
 	}
-	_, err := s.Pool.Exec(ctx, `UPDATE life_feed_config SET enabled=$1,promote_threshold=$2,hourly_summary_limit=$3,raw_retention_days=$4`, c.Enabled, c.PromoteThreshold, c.HourlySummaryLimit, c.RawRetentionDays)
+	_, err := s.Pool.Exec(ctx, `UPDATE life_feed_config SET enabled=$1,promote_threshold=$2,hourly_summary_limit=$3,raw_retention_days=$4,chat_context_limit=$5,profile_context_limit=$6,external_event_daily_limit=$7`, c.Enabled, c.PromoteThreshold, c.HourlySummaryLimit, c.RawRetentionDays, c.ChatContextLimit, c.ProfileContextLimit, c.ExternalEventDailyLimit)
 	return err
 }
 func (s ExternalPlugins) AddLifeFeed(ctx context.Context, id string, f LifeFeed) (int64, bool, error) {

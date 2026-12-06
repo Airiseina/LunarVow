@@ -28,7 +28,7 @@ func TestPluginV21LifeFeedMemoryRecallAndCompression(t *testing.T) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		_, _ = f.pool.Exec(ctx, `UPDATE life_feed_config SET enabled=true,promote_threshold=7,hourly_summary_limit=20,raw_retention_days=14,summary_count=0`)
+		_, _ = f.pool.Exec(ctx, `UPDATE life_feed_config SET enabled=true,promote_threshold=7,hourly_summary_limit=20,raw_retention_days=14,chat_context_limit=3,profile_context_limit=8,external_event_daily_limit=6,summary_count=0`)
 	})
 	token, sync, err := service.Connect(f.ctx, pluginhost.PluginConnect{ExternalManifest: store.ExternalManifest{PluginID: "v21-life-fixture", Name: "见闻测试"}})
 	if err != nil || len(sync.GrantedCapabilities) != 1 || sync.GrantedCapabilities[0] != "push_forward" {
