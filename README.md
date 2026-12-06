@@ -1,37 +1,161 @@
 # LunarVow
 
-LunarVow 是一个面向 QQ 好友私聊与群聊的**高度拟人化个人数字好友机器人**，基于 **Go + [tRPC-Agent-Go](https://github.com/trpc-group/trpc-agent-go) + PostgreSQL 17 + Vue 3 单二进制管理面板** 构建，专为 **4 核 4G 云服务器** 低资源常驻场景设计。
+LunarVow 是一个面向 QQ 好友私聊与群聊的**高度拟人化个人数字好友机器人**，基于 **Go 1.26 + [tRPC-Agent-Go](https://github.com/trpc-group/trpc-agent-go) + PostgreSQL 17 + Vue 3 单二进制管理面板** 构建，专为 **4 核 4G 云服务器** 低资源常驻场景设计。
 
-LunarVow 是专注于像真人好友一样聊天、建立关系、拥有长期记忆、生活节奏、个人见闻与 QQ 空间日常。
-
----
-
-## 核心特性
-
-- **轻量级 SuperAgent 内核与双驱动架构**：
-  - 借鉴 SuperAgent 的 **Router–Worker 分离、上下文强隔离与权威状态账本** 理念，基于 `tRPC-Agent-Go` `StateGraph` 与 PostgreSQL 构建 `Thread` / `Topic` / `Turn` / `Ticket` / `Mandate` / `Transactional Outbox` 状态机，全链路支持租约围栏、幂等防重与单调回执，所有外部 IO 均在数据库事务外执行。
-  - 针对个人 QQ 场景取消冗余“总控 LLM Router”，采用 **实时事件引擎 + 后台定时自驱引擎** 双驱动，普通闲聊直通零多余路由 Token。
-- **自然拟人化对话体验**：支持 1–3 条自然短气泡拆分、独立或纯表情包回复、图文理解、当轮只读 TXT/Markdown 附件阅读，以及经由隔离 `Ticket` 异步执行的云端网页搜索（Brave Search → OpenSERP `--raw` 自动降级）。
-- **纯 Go 好感度与社交节奏引擎**：
-  - 精确维护好友与群聊好感度及数据库幂等账本；负分对象在代码层直接静默隔离，仅管理员可手动解封。
-  - **高分群（≥ 60 分）双态旁听参与**：50 条有界队列 + 「巡检等待 ↔ 活跃参与窗口」双态节奏、多维参与度打分与模型自主接话/沉默决策。
-- **统一主动社交与自驱生活**：
-  - **主动私聊**：优先跟进对话内语义回访与群聊冷落关切，否则按亲密度、群冒泡与个人活跃时段进行概率心跳，带未回退避与连续两次未回自动挂起。
-  - **高分群主动开场与沉默复查**：按作息窗、静默时长与冷却评估暖场开聊（结合公开见闻，无连续未回挂起）。
-  - **统一日程、节日与定时唤醒**：自动识别对话中的提醒约定（群聊到期自动 `@发起人`）、内置 1900–2100 年公历/农历节日与本人记忆生日扫描、自主微定时及高优外部见闻分享。
-  - **自主上网与星奈见闻池**：白天低频自主搜索公开兴趣并交由云端大脑总结，沉淀至 `bot_self` 公开记忆；支持管理员热调单次上网条数、聊天/形象引用条数与每日外部见闻分享上限。
-- **四层长期记忆（L0–L3）与严格隐私隔离**：
-  - 基于 PostgreSQL 17（`pgvector` + `pg_jieba` + `pg_textsearch`）实现热/冷轨迹与跨期情景（L0）、原子笔记/卡片（L1）、可选 RAPTOR 摘要树与实体关系图谱（L2）及开局画像导航（L3）。
-  - 仅 ≥ 60 分好友沉淀与使用跨会话长期记忆；群聊检索在 SQL 层强制过滤 `visibility_level = 'chat_shareable'`，严禁泄露 `private_only` 隐私；支持用户口头遗忘与收紧共享。
-  - 内置管理员全局知识库（Markdown/TXT 结构切分、可选摘要增强与混合检索）与北京时间 `03:00–05:00` 凌晨压缩维护。
-- **纯 NapCat 4.18.42 个人形象与 QQ 空间**：直连 NapCat 原生 Action 实现换头像（Vision 审美审核）、改个签、自定义在线状态、发说说与逛 ≥ 60 分好友空间点赞/评论，配备资料与空间双独立风控熔断器，无需 `onebot-qzone` 等第三方桥接。
-- **公共表情池与 RSI 回复质量进化**：内存先审后存、双重去重、PG / SeaweedFS 双后端与凌晨纯文本低频巡视；可选 RSI 夜间评判沉淀个体相处习惯与去敏全局风格规则。
-- **外部容器插件平台 v2.1 与纯标准库 Go SDK**：支持 `pull`（30 秒反向心跳，本地 NAT 免 FRP）与 `http` 双模接入、细粒度 Scoped Bearer Token（`push_forward` / `life_feed` / `profile_write`）、动态配置表单与心跳日志上报；外部插件无需配置模型 API Key，由云端统一总结见闻。
-- **17 页单二进制 Vue 3 管理面板**：`//go:embed all:dist` 内嵌，支持 Cookie/Basic Auth + CSRF 保护、多套热切换角色人设（内置星奈 `sena-v3`）、多 Provider 与 8 角色模型热绑定/探测、只读分层召回沙盒与实时中文 SSE 链路日志。
+LunarVow 专注于像真人好友一样聊天、建立关系、拥有长期记忆、生活节奏、个人见闻与 QQ 空间日常，并采用轻量级 **SuperAgent 双驱动内核** 与 **L0–L3 四层隐私隔离记忆体系** 保证高并发下的稳定性与拟人体验。
 
 ---
 
-## 技术栈
+## 一、SuperAgent 双驱动架构与各 Worker 职责
+
+LunarVow 借鉴 **SuperAgent（超智能体）** 的核心工程范式——**Router–Worker 职责分离、执行上下文强隔离、PostgreSQL 权威状态账本与事务性 Outbox**，并针对个人 QQ 场景做了务实裁剪：**取消把所有后台任务塞进单一“总控 LLM Router”的冗余链路**，演进为**“实时事件引擎 + 后台定时自驱引擎”双驱动架构**。
+
+```mermaid
+flowchart LR
+    QQ["NapCatQQ (OneBot 11 WS)"] --> Ingress["StateGraph 入站路由 (internal/router)"]
+    Ingress --> Ledger["PostgreSQL 权威账本\n(threads / events / qq_topics / turns)"]
+    Ledger -->|普通闲聊直通| ChatW["Chat Worker\n(对话生成 / 气泡 / 配图)"]
+    Ledger -->|疑似需联网| RouteW["Route Worker\n(jobs: chat_lookup_route)"]
+    RouteW -->|签发 Ticket + Mandate| SearchW["Search Worker (StateGraph)\n(Brave -> OpenSERP 隔离检索)"]
+    SearchW -->|精简摘录回交原 Turn| ChatW
+    Ledger -->|语义分析队列| MemExtW["Memory Extraction Worker\n(记忆 / 隐私 / 日程 / 回访)"]
+    Ledger -->|媒体候选| StickerW["Sticker Worker\n(先审后存 / 去重 / 巡视)"]
+    Ledger -->|高分群未@入有界队列| Sched["后台定时自驱引擎 (internal/scheduler)"]
+    Sched -->|群巡检 / 主动私聊 / 群开场 / 日程节日| ChatW
+    Sched -->|自主上网 / 见闻总结| LifeW["Surf & LifeFeed Workers\n(公开冲浪 -> 云端大脑总结)"]
+    Sched -->|形象维护 / QQ空间| ProfileW["Profile & QZone Worker\n(双协程 + 双独立熔断)"]
+    Sched -->|凌晨压缩 / 质量评判| NightW["Memory Compression & RSI Workers\n(L0-L3 压缩 / 风格进化)"]
+    ChatW --> Outbox["Transactional Outbox\n(actions / outbox 单调回执)"]
+    Outbox --> QQ
+```
+
+### 1.1 SuperAgent 核心状态机原语
+
+系统不依赖易失内存会话，而是通过 PostgreSQL 短事务维护六组核心原语（所有外部模型/搜索/媒体/OneBot IO 严格在数据库事务外执行）：
+
+- **Thread & Event Ledger**（`threads` / `events` / `qq_ingress_keys` / `message_anchors`）：按 `logical_key` 划分会话线程，单调 `seq` 串行化入站事件，配合幂等键防重与消息锚点溯源。
+- **Topic 软分轨与群聊多维拓扑**（`qq_topics` / `qq_topic_members`）：通过递归 CTE 构建最多 5 层引用拓扑树，联合 5 分钟显式 `@` 社交图、当前发言人 120 秒连贯发言与多因子相关性打分（同话题 `0.35` + 同发言人 `0.20` + 15 分钟指数衰减 `0.25` + BM25 `0.20`），严格拆分主对话轨迹与旁听背景气氛（`group_ambient`），避免群聊多线并发串台。
+- **Turn 租约与纪元**（`turns`）：部分唯一索引确保同会话单活跃回合防抢话；以 `lease` / `fence` / `deadline_at` / `memory_epoch` 防脑裂、防过期投递，记忆或权限变更时精准中止在途回合。
+- **Ticket & Mandate**（`tickets` / `mandates` / `worker_states`）：外部联网检索通过签发带最小权限的 `Mandate` 与可续期检查点 `worker_states` 隔离执行，防止外部任务阻塞或污染会话。
+- **Transactional Outbox**（`actions` / `outbox`）：出站消息经 `payload_hash` 与 `idempotency_key` 落账，发送前二次校验好感度、窗口与记忆纪元，回执状态单调演进（超时绝不覆盖晚到确认）。
+
+### 1.2 各 Worker 职责详解
+
+| Worker | 代码位置 | 驱动方式 | 核心职责 | 上下文隔离与容错边界 |
+| --- | --- | --- | --- | --- |
+| **Ingress Router（入站状态图）** | `internal/router/`、`internal/workflow/` | 实时事件（OneBot WS） | 基于 `tRPC-Agent-Go` `StateGraph` 完成消息规范化、幂等去重、负分/红线准入与严格互斥分流（私聊/群 `@` 直通、低分群静默、高分群未 `@` 入 50 条有界队列） | 仅做确定性代码路由与短事务入库，零 LLM 调用 |
+| **Route Worker（联网分流）** | `internal/qqruntime/`（`routeLoop`）、`internal/store/routes.go` | 实时按需（`jobs: chat_lookup_route`） | 仅对含实时信息查询特征的消息调用轻量 `router` 模型，决定直走普通聊天或签发 `chat.lookup.v1` Ticket | 普通闲聊直接跳过（零多余路由 Token）；超时或失败自动平滑降级为普通聊天 |
+| **Search Worker（云端公开检索）** | `internal/worker/search/` | 实时异步（领取 `tickets`） | 基于 `StateGraph` 执行 Brave Search → OpenSERP `--raw` 自动降级检索，提取结构化标题、摘要与来源链接 | 与对话历史完全隔离；带租约续期、围栏校验与取消监听；完成后仅将精简摘录回交原 `Chat Turn` 统一作答，原始网页不污染主上下文 |
+| **Chat Worker（主对话生成）** | `internal/worker/chat/`、`internal/store/context.go` | 实时事件 + 主动/日程合成事件 | 负责单 `Thread` 串行回复生成：组装稳定人设 `system` + 真实历史 + 隔离标注的 `turn_context`（L0–L3 记忆、知识库、搜索摘录、图片视觉、当轮文本附件、动态状态栏），输出 1–3 条自然短气泡或纯表情 | 每 300ms 监听租约、记忆纪元与权限变化；主动发言可接入可选 RSI 在线快评并支持输出「保持沉默」 |
+| **Memory Extraction Worker（记忆与日程提炼）** | `internal/qqruntime/`（`extractLoop`）、`internal/store/memory_extraction.go` | 对话前同步提取 + 后台异步队列 | 调用 `memory_extract` 角色，在单次调用中同步输出：个人事实增改/遗忘/保密（`upsert`/`forget`/`set_visibility`）、对话约定提醒与微定时（`schedules`）、本人公历/农历纪念日（`anniversaries`）及语义回访（`proactive_followups`） | 严格受 ≥ 60 分双门槛约束；取消提醒与遗忘历史记忆对降分用户同样生效；凭据/隐私由代码兜底锁定 `private_only` |
+| **Sticker Worker（表情采集与巡视）** | `internal/worker/sticker/`、`internal/scheduler/sticker_patrol.go` | 后台常驻采集 + 凌晨低频巡视 | 采集端做 `origin_asset_key` + `content_sha` 双重去重、内存下载与保留动图帧清洗、单次 `vision` 鉴图达标才落盘 PG/SeaweedFS；聊天端按标签/描述智能选图；巡视端在 `03:00–05:00` 用单次纯文本 `summary` 淘汰低质与同质重复 | 未绑定 `vision` 时绝不盲目下载落盘；30 天拒收指纹防复读刷鉴图；手工收藏豁免自动淘汰 |
+| **Surf Worker（自主上网探索）** | `internal/worker/surf/`、`internal/scheduler/surf.go` | 后台自驱（每日随机槽位） | 仅根据激活人设与公开 `bot_self` 标签生成搜索词，复用 Brave → OpenSERP 检索并严格校验公网 IP 读取前 256 KiB 正文（最多抽取 700 字），按管理员配置的「每次上网见闻条数」写入见闻池 | 严禁读取任何用户聊天记录或 `private_only` 记忆；关闭开关时远程调用严格为 0；入库后即时唤醒见闻总结 |
+| **Life Feed Summary Worker（见闻大脑总结）** | `internal/scheduler/life_feed.go`、`internal/model/life_feed.go` | 后台单并发（30s 轮询 + 即时唤醒） | 统一消化外部插件上报与自主上网采集的原始公开素材（外部插件免配 LLM Key），调用可选 `vision` + `summary` 结合激活人设打分（1–10）并生成摘要与第一人称感受 | 单并发 3 分钟租约、每小时总结配额与最多 3 次重试；高价值条目沉淀至 `bot_self` 公开记忆，高优 `trigger_event` 匹配公开记忆生成分享日程，不污染管理员全局知识库 |
+| **Profile & QZone Worker（形象与 QQ 空间）** | `internal/worker/profile/`、`internal/scheduler/profile.go` | 后台双独立协程（10 分钟周期 + 手动唤醒） | 直连 NapCat 4.18.42 原生 9 项 Action：换头像（`vision` 审美 ≥ 7）、改个签、自定义在线状态、发说说、拉取并延迟赞评 ≥ 60 分 QQ 好友动态，成功动作回写 `bot_self` 情景记忆 | 资料与空间分协程、分锁、分模型槽、**双独立风控熔断器**（明确风控或连续失败 2 次立刻暂停并私聊告警管理员，绝不波及主聊天）；SQL 层彻底无 `private_only` 分支 |
+| **Memory Compression & RSI Workers（夜间压缩与自进化）** | `internal/scheduler/memory.go`、`internal/store/memory_night.go`、`internal/store/rsi.go` | 北京时间 `03:00–05:00` 夜间 + 日间脏计数维护 | 夜间先执行 RSI 抽样评判（沉淀个体 `procedural` 习惯与去敏全局风格规则），再执行四维显著性筛选、余弦聚类、冷表归档、L3 画像刷新与可选 L2 RAPTOR/图谱构建；日间按脏计数执行轻量维护 | 按权限域（`scope_key`）细粒度隔离，不锁全局；RSI 与压缩均带每晚预算与独立超时，单步失败不阻断其余维护 |
+
+---
+
+## 二、四层记忆架构（L0–L3）设计
+
+LunarVow 将长期记忆完全收口在单一 **PostgreSQL 17** 实例内（结合 `pgvector`、`pg_jieba`、`pg_textsearch`），在 4C4G 资源红线下实现分层存储、高精准混合召回与严格的 SQL 级隐私隔离。
+
+### 2.1 四层存储映射
+
+| 层级 | 职责与数据形态 | PostgreSQL 核心表 / 视图 |
+| --- | --- | --- |
+| **L0 · 原始与情景层** | 完整对话轨迹（热表与冷归档表统一视图）+ 跨期情景摘要（按话题与参与者打包，防长对话注意力稀释） | `conversation_messages` 视图（整合 `qq_messages` / `outbox` 与 `conversation_messages_cold` / `conversation_replies_cold`）、`memory_episodes` |
+| **L1 · 摘要与原子层** | 去噪聚类话题摘要 + 原子长期记忆，支持 4 种结构化格式（`simple_note`、`enhanced_note`、`json_card`、`advanced_json_card`）与 3 类认知记忆（`semantic` 事实偏好、`episodic` 经历见闻、`procedural` 相处习惯） | `topic_summaries`、`user_memories`、`user_memory_cold`、`memory_fact_contents` 视图（`subject='bot_self'` 独立承载 Bot 自身公开见闻与形象记忆） |
+| **L2 · 知识地图与网络层** | **RAPTOR 语义摘要树**（多层聚类递归摘要 + `pgvector` HNSW 索引）+ **轻量实体关系图谱**（关系边表 + SQL 递归 CTE 多跳查询），受面板运行期开关独立热控 | `raptor_summary_nodes`、`memory_graph_edges`、`memory_runtime_config` |
+| **L3 · 开局导航层** | 轻量用户画像与专属称呼导航（称呼与边界 / 核心画像 / 近期与常聊 / 检索线索），开局直接注入 `system`；纯寒暄也可自然带入称呼并跳过远程向量调用 | `user_persona_nav` |
+
+### 2.2 隐私与权限硬隔离
+
+- **≥ 60 分双门槛**：仅经 NapCat 验证且当前好感度 ≥ 60 分的 QQ 好友才会沉淀与召回个人跨会话长期记忆（入库与读取/压缩时双重校验；低分对象直接跳过远程 Embedding / Reranker 调用）。
+- **私聊分级与群聊 SQL 硬过滤**：私聊记忆按语义分为 `chat_shareable`（公开兴趣爱好，仅当该好友本人在群内发言或被显式提及/引用时可自然带入）与 `private_only`（隐私倾诉、手机号、身份证号、凭据，严禁进入任何群聊）。**群聊检索在 SQL 层强制过滤 `visibility_level = 'chat_shareable'`**，绝不仅依赖 Prompt 防泄密。
+- **用户遗忘权与精确依赖失效（Scoped Epoch）**：每轮对话在 `memory_dependencies` 记录精确注入的记忆、情景与知识库切片修订号；好友随时可通过自然语言要求遗忘或收紧保密（降分至 0–59 仍保留撤回权），触发器仅按受影响 `scope_key` 清理关联向量、话题摘要、图谱边、RAPTOR 节点、L3 导航及关联提醒/生日，并递增局部 `memory_epoch`，绝不连坐中断无关用户或群聊的在途回复。
+
+### 2.3 五阶段混合召回与 MMR 多样性重排
+
+在线记忆召回遵循五阶段管道，并在管理台「记忆空间 → 召回沙盒」提供零副作用的逐阶段只读透视：
+
+1. **前置准入过滤（SQL）**：按 `source_id`、会话类型、发言人好感度 ≥ 60、群聊 `chat_shareable` 与隐藏事件表划定唯一合法候选集合。
+2. **BM25 词法召回**：优先使用 PostgreSQL `pg_jieba` + `pg_textsearch` 中文 BM25 索引；无扩展时自动回退至便携 Go 端中文双字切分 BM25。
+3. **向量近邻检索**：通过远程 OpenAI 兼容 `/embeddings` 接口计算查询向量，在 `pgvector` 向量空间（按实际 URL + 模型自动隔离）检索语义近邻。
+4. **RRF 倒排融合**：按倒排秩融合公式 `1 / (61 + rank)` 合并词法与向量候选（无向量配置或远程异常时平滑退化为纯 BM25，不阻塞聊天）。
+5. **远程 Reranker 重排 + MMR 多样性选择**：调用兼容 Cohere 的 `/rerank` 精排后，执行 **MMR（Maximal Marginal Relevance）多样性去重**——综合固定初始相关性、90 天近因衰减与重要度权重，对近 3 轮已注入记忆施加 `×0.65` 疲劳衰减，并按词法重叠与向量余弦相似度扣除冗余惩罚（近重复直接剔除），避免每轮机械复读同一条记忆；最终按原子事实优先（携带北京时间与归属标注）、L2 树/图导航（关闭开关时远程调用严格为 0）与 L0 跨期情景的分层预算注入上下文。
+
+### 2.4 上下文感知切分知识库（Contextual Retrieval）
+
+管理员全局知识库（`memory_collections.scope='BOT_PUBLIC'`）采用 **Contextual Retrieval（上下文感知检索增强）** 范式，解决传统定长切分丢失主语与语境的问题，并与普通用户附件严格分流：
+
+- **标题层级结构化切分**：支持 256 KiB UTF-8 TXT/Markdown，按 Markdown 标题层级与段落边界切分为目标 450 字符、上限 650 字符的语义切片，保留完整章节路径（`heading_path`），超长段落自动保留约 80 字符滑动重叠。
+- **上下文语境补全（Contextual Enrichment）**：上传时可勾选启用 `summary` 模型上下文增强（最多 24 块、2 并发），将全文前 600 字概览（`doc_overview`）、当前章节路径（`section_path`）与切片正文一并输入，为每块生成 ≤ 60 字的专属语境背景说明（`context_summary`）拼入检索文本。
+- **事务外批量向量与混合召回**：每批 16 块调用远程 Embedding；全部远程增强与向量计算均在数据库事务外完成（20 秒总预算），超时或失败自动降级保留本地切片与标题路径；在线聊天复用 BM25 + 查询向量 RRF 融合召回 Top 3 完整切片（约 1800 字符）。
+- **用户附件分流**：普通用户发送的 TXT/Markdown 文件仅在当前 Turn 临时阅读，绝不自动导入全局知识库。
+
+### 2.5 凌晨三层压缩与日间增量维护
+
+- **四维显著性打分**：北京时间 `03:00–05:00` 按水位线对候选轨迹打分筛选低价值水话，公式综合四个维度：
+  $$\text{Salience} = 0.24 \times \text{访问频次} + 0.18 \times \text{情绪/重要度} + 0.30 \times \text{时间近因(90天衰减)} + 0.28 \times \text{词汇独特性}$$
+- **聚类摘要与冷热分离**：基于向量余弦相似度聚类生成 `topic_summaries`，并将旧原文与历史记忆载荷下沉至冷表（`conversation_messages_cold` / `user_memory_cold`）释放热表配额；缺少向量服务时仍可使用 `summary` 模型独立刷新 L3 导航。
+- **日间增量维护**：通过 `memory_watermarks.dirty_count` 在白天轻量推进脏域更新，避免全量重算。
+
+---
+
+## 三、项目功能全景
+
+### 1. 自然拟人化聊天体验
+- **真实 QQ 气泡节奏**：支持将回复自然拆分为 1–3 条短气泡（500–1400ms 随机间隔，短句自动去句尾句号），支持文字与表情包分气泡发送或纯表情包回复。
+- **动态运行状态与时间感知**：每轮自动注入北京时间（日期/星期/时段/工作日或周末）、近 10 分钟群活跃人数与条数、三档关系、今日轮次、会话间隔、私聊挂念及进行中联网任务；私聊历史间隔 ≥ 15 分钟或跨日自动插入时间锚点。
+- **多模态与附件阅读**：支持好友私聊、群 `@` 及高分群旁听图片理解（经 `vision` 角色）；支持当轮阅读好友/群友发送的 UTF-8 TXT/Markdown 文本文件（单份 ≤ 256 KiB）。
+- **多套热切换角色人设**：内置默认随和女生好友人设 **星奈（`sena-v3`）**，支持在面板创建、编辑、热切换多套人设（含核心人设、低/中/高三档关系语气、视觉表情审美与 RSI 评判锚点）。
+- **提示词来源隔离**：采用稳定 `system` 前缀 + 真实 `user`/`assistant` 对话历史 + 末尾按来源与可信度（`source` / `trust`）分块标注的 XML 边界标签，对群背景、网页摘录、知识库与用户附件做无损标签转义，防御提示词注入。
+
+### 2. 纯 Go 好感度引擎与社交边界
+- **精确数值状态机**：新好友初始 5 分；新群聊按群内 ≥ 60 分好友占比动态计算初始分（5–60 分）；有效回复确认送达 +1 分（北京时间自然日上限 +5 分、30 秒冷却，群内好友与私聊共享积分池，非好友不加个人分）。
+- **红线与负分隔离**：内置可配置 `RedlineChecker` 轻/重红线词库钩子（轻度在 ≥ 60 分记 0 分、低于 60 分 -1 分；重度一律 -10 分，群内非好友重度违规记个人负分优先拦截）；负分对象在 Go 代码层直接静默丢弃、零 LLM 调用，仅管理员可手动解封。
+- **数据库级幂等**：所有加减分与调分同事务写入 `affinity_ledger` 唯一键账本，平台超时重推绝不重复计分。
+
+### 3. 高分群双态旁听与统一主动社交
+- **高分群双态旁听插话**：≥ 60 分群未 `@` 普通消息进入 50 条有界队列；被真实 `@`、引用回复 Bot 或巡检到期进入活跃参与窗口（60–100 分曲线、微防抖与打分门槛支持面板热调），窗口内通过纯 Go 多维打分（熟人加权、引用加权、兴趣命中、近期发言密度软衰减）筛选后由模型自主决定接茬或保持沉默。
+- **主动私聊（`qq_dm_open`）**：优先跟进对话内语义回访及高分群好友被刷屏冷落时的溢出关切（`group_spillover`），否则按亲密度、静默时长、个人活跃时段与近 30 分钟高分群冒泡进行概率心跳；确认送达后首次未回冷却翻倍，连续 2 次未回自动挂起，好友再次私聊或管理员重置后恢复。
+- **高分群主动开场与沉默复查（`qq_group_open`）**：高分群静默满设定时长且冷却到期后，携带近期群背景与新鲜公开见闻交由模型评估暖场或保持沉默；**无连续未回挂起**，按正常冷却持续评估，绝不污染群巡检水位。
+- **对话内约定提醒与自主微定时**：自然对话中约定提醒（如“5 分钟后提醒我喝水”）由 `memory_extract` 顺手入库，到点精准唤醒；`reminder` 不占主动日上限、不计私聊疲劳、跳过主动挂起，**群聊到期自动组装真实 OneBot `@发起人`**，支持对话内语义取消。
+- **内置公历/农历节日、生日与外部见闻分享**：内置 1900–2100 年纯 Go 公历/农历日历引擎（支持跨零点 00:00–00:30 节日问候）、自动扫描 ≥ 60 分好友本人公历/农历生日（严格仅发本人私聊），以及外部插件高优见闻（`trigger_event=true`）基于公开记忆匹配的主动分享。
+
+### 4. 星奈见闻池与定时自主上网
+- **云端大脑统一消化**：外部插件与云端自主上网采集的公开素材统一进入 `bot_life_feeds`，由云端复用已绑定 `summary`/`vision` 角色总结打分，高价值条目晋升至 `bot_self` 公开记忆，管理员也可一键精选固化至全局知识库。
+- **安全抓取与零外调降级**：自主上网在 `DialContext` 层强校验解析后的公网 IP（拦截私网、回环、CGNAT 与云元数据地址）并限制 256 KiB 有界读取；关闭自主上网或对应子模块时远程调用严格为 0。
+- **四项见闻条数热配置**：管理员可在面板自由调节——单次自主上网带回条数（1–10）、主动发言参考见闻条数（0–20）、形象与空间参考见闻条数（0–20）及每日外部见闻主动分享上限（0–50）。
+
+### 5. 表情包公共池与低频纯文本巡视
+- 自动候选经来源键 + 内容哈希双重去重、内存保留动图帧清洗、单次 Vision 鉴图打分达标后才落盘 PG 或 SeaweedFS 公共池；支持面板热调品味门槛、最大容量、每日/单消息入池上限；管理员上传或私聊引用收藏豁免自动淘汰；凌晨低频纯文本巡视自动清理低质与同质重复。
+
+### 6. 纯 NapCat 4.18.42 个人形象与 QQ 空间
+- 无需 `onebot-qzone` 等第三方桥接，直连 NapCat 4.18.42 原生 9 项 Action 完成换头像（支持素材库上传与 Vision 审美审核）、改个签、改在线状态、改个人/空间资料、发说说及逛 ≥ 60 分好友空间随机延迟点赞/评论。
+- 全部子开关默认关闭，支持面板热调频率/作息与即时结构化测试；资料与空间配备**双独立风控熔断器**，遇风控立即暂停对应子模块并私聊告警管理员，绝不影响主聊天。
+
+### 7. RSI 回复质量评判与风格进化
+- 默认关闭，开启并绑定 `critic` 后于每日凌晨抽样评判过观察期的已送达回复，将个体习惯沉淀为 `procedural` 记忆，并将多源共性问题经去敏归纳为最多 5 条 / 300 字全局风格规则（支持版本发布、回滚与可选在线主动快评）。
+
+### 8. 外部容器插件平台 v2.1 与纯标准库 Go SDK
+- 独立容器/进程通过 `pull`（30 秒反向心跳，本地 NAT 免 FRP）或 `http` 双模接入，使用单插件 Scoped Bearer Token；数据库严格分离插件声明 `capabilities` 与管理员实授 `granted_capabilities`（`push_forward` / `life_feed` / `profile_write` / `chat_tool`）。
+- 支持动态 Schema 表单（分组折叠、排序与嵌套 `field_errors` 标红）、心跳上报 15 行脱敏日志与 16 MiB 图文合并转发（按 3200 字符 / 9000 UTF-8 字节 / 14 节点 / 6 图自动分包且间隔 500ms，遇协议拒绝递归二分拆包至单节点才降级纯文本）；提供零第三方依赖的嵌套 Go 模块 [sdk/external](sdk/external/README.md) 供独立插件开发。
+
+### 9. 17 页单二进制 Vue 3 管理面板与管理员命令
+内置 Cookie/Basic Auth + CSRF 保护的 17 页管理台（`//go:embed all:dist`）：
+
+| 分类 | 页面 |
+| --- | --- |
+| **运维与模型** | 运行概览、模型配置（多 Provider / 8 角色热绑定 / 历史版本管理 / 模型与搜索源探测）、角色人设、用量统计 |
+| **社交与记忆** | 群聊管理（双态曲线热调 / 静默 / 禁主动）、好友关系（好感度 / 主动私聊配置 / 疲劳重置）、记忆空间（L0–L3 检查 / 召回沙盒 / RAPTOR & Graph 热开关）、全局知识库 |
+| **生活与生态** | 表情收藏、星奈见闻、定时与日程、形象与空间、回复改进（RSI）、插件管理 |
+| **监控与排障** | 后台任务、操作审计、链路日志（中文脱敏 SSE 实时流） |
+
+---
+
+## 四、技术栈
 
 | 层级 | 核心选型与组件 | 说明 |
 | --- | --- | --- |
@@ -40,24 +164,13 @@ LunarVow 是专注于像真人好友一样聊天、建立关系、拥有长期�
 | **数据库与检索** | **PostgreSQL 17**、`pgvector`、`pg_jieba`、`pg_textsearch` | 统一承载事件账本、好感度、L0–L3 记忆、中文 BM25、向量 HNSW、RAPTOR 树与图谱边表 |
 | **对象存储与搜索** | **SeaweedFS 3.79**（可选）、Brave Search API、**OpenSERP `--raw`**（可选） | SeaweedFS 托管表情与插件图片（留空自动回退 PG）；搜索采用 Brave → OpenSERP 纯 HTTP 无浏览器降级链 |
 | **QQ 协议层** | **NapCatQQ v4.18.42**（OneBot 11） | 反向 WebSocket `/onebot/v11/ws` 优先（兼容正向 WS），并直连 9 项原生个人形象与 QQ 空间 Action |
-| **AI 模型策略** | 全远程 API Key 调用（OpenAI 兼容接口 + Cohere 兼容 `/rerank`） | 支持多 Provider 与 8 角色独立热绑定（`chat`/`router`/`summary`/`memory_extract`/`vision`/`critic` + `embedding`/`reranker`），云端零本地模型推理进程 |
+| **AI 模型策略** | 全远程 API Key 调用（OpenAI 兼容接口 + Cohere 兼容 `/rerank`） | 支持多 Provider 与 8 角色独立热绑定（`chat`/`router`/`summary`/`memory_extract`/`vision`/`critic` + `embedding`/`reranker`）；内置 `internal/jsonobject` 宽容结构化输出解析（兼容思考链、Markdown 围栏与标量偏差），云端零本地模型推理进程 |
 | **外部插件 SDK** | `lunarvow/sdk/external`（纯 Go 标准库） | 独立嵌套 Go 模块、零第三方依赖，内置 `pull`/`http` 双模 Runner、脱敏环形日志与强类型客户端 |
 | **容器与交付** | Docker 多阶段构建（Node 22 → Go 1.26 → `scratch` 非 root 镜像）+ Docker Compose | 面向 4 核 4G 云服务器：Core Bot（≤ 512 MiB）+ PostgreSQL 17（≤ 1200 MiB）+ NapCat（≤ 1 GiB）+ 可选 SeaweedFS（256 MiB）+ 可选 OpenSERP（128 MiB） |
 
 ---
 
-## 文档导航
-
-- [技术架构设计方案](docs/architecture.md) — 双驱动引擎、好感度与社交规则、四层记忆隔离、统一自驱唤醒、见闻池与外部插件协同架构
-- [管理面板与运维入口](docs/admin-console.md) — 17 个管理页面、认证与 CSRF、HTTP API 接口及管理员私聊 `/管理` 命令完整参考
-- [外部插件协议 v2.1 与纯 Go SDK 规范](docs/plugin-protocol.md) — `pull`/`http` 协议、Scoped Token 权限、动态 Schema、图文转发与见闻上报接口
-- [Go 外部插件 SDK](sdk/external/README.md) — 零第三方依赖嵌套模块 `lunarvow/sdk/external` 使用指南
-- [RSI 回复质量与相处习惯](docs/rsi.md) — 夜间评判、个体习惯沉淀、全局风格归纳与在线主动快评机制
-- [分阶段实施计划](docs/implementation-plan.md) — 项目阶段总览、目录职责与验证底线
-
----
-
-## 快速启动（Docker Compose）
+## 五、快速启动（Docker Compose）
 
 ```bash
 # 1. 复制配置模板并填写数据库密码、管理后台密码、QQ 账号与 OneBot Token（切勿提交 .env）
@@ -80,11 +193,11 @@ docker compose up -d
 1. 访问 `http://127.0.0.1:18080/` 登录管理面板，在「模型配置」中绑定远程服务商与各角色模型。
 2. 访问 `http://127.0.0.1:16099/webui` 登录 NapCatQQ，配置反向 WebSocket 客户端指向 `ws://bot:8080/onebot/v11/ws` 并填入与 `.env` 中 `LUNARVOW_QQ_TOKEN` 一致的 Token。
 
-> 更多环境变量（搜索源、记忆开关、RSI、SeaweedFS、聊天采样参数与 NapCat 固定设备指纹等）请参阅 [.env.example](.env.example)。
+> 更多可选环境变量（搜索源、记忆开关、RSI、SeaweedFS、聊天采样参数与 NapCat 固定设备指纹等）请参阅 [.env.example](.env.example)。
 
 ---
 
-## 管理员私聊命令速查
+## 六、管理员私聊命令速查
 
 仅非匿名管理员本人私聊（配置 `LUNARVOW_QQ_ADMIN_ID`）生效，支持中英文参数混用；普通用户或群聊中的同类文本仅作普通聊天处理：
 
@@ -103,7 +216,9 @@ docker compose up -d
 
 ---
 
-## 仓库目录结构
+## 七、仓库目录结构与文档导航
+
+### 目录结构
 
 | 目录 | 职责说明 |
 | --- | --- |
@@ -117,4 +232,21 @@ docker compose up -d
 | `internal/scheduler/`、`internal/transport/`、`internal/pluginhost/` | 后台自驱调度器、HTTP API/探针/反连端点与内外置插件宿主 |
 | `sdk/`、`sdk/external/` | 内置编译期插件接口与零依赖纯标准库外部 Go 插件 SDK |
 | `web/`、`web/admin/` | Vue 3 管理面板源码与 `//go:embed all:dist` 静态资源嵌入包 |
-| `migrations/`、`deployment/` | `goose` 显式 SQL 迁移脚本与 PostgreSQL 17 扩展镜像构建文件 |
+| `migrations/`、`deployment/` | `goose` 显式基线 SQL 迁移（`00001_init.sql`）与 PostgreSQL 17 扩展镜像构建文件 |
+
+### 文档导航
+
+- [技术架构设计方案](docs/architecture.md) — SuperAgent 双驱动引擎、好感度与社交规则、四层记忆隔离、统一自驱唤醒、见闻池与外部插件协同架构
+- [管理面板与运维入口](docs/admin-console.md) — 17 个管理页面、认证与 CSRF、HTTP API 接口及管理员私聊 `/管理` 命令完整参考
+- [外部插件协议 v2.1 与纯 Go SDK 规范](docs/plugin-protocol.md) — `pull`/`http` 协议、Scoped Token 权限、动态 Schema、图文转发与见闻上报接口
+- [Go 外部插件 SDK](sdk/external/README.md) — 零第三方依赖嵌套模块 `lunarvow/sdk/external` 使用指南
+- [RSI 回复质量与相处习惯](docs/rsi.md) — 夜间评判、个体习惯沉淀、全局风格归纳与在线主动快评机制
+- [分阶段实施计划](docs/implementation-plan.md) — 项目阶段总览、目录职责与验证底线
+
+---
+
+## 使用声明与开源协议
+
+本项目仅供个人学习研究与私域好友日常互动使用，请遵守相关平台服务规范与当地法律法规；因高频或不当操作导致的账号限制由使用者自行承担。
+
+本项目基于 [MIT License](LICENSE) 开源。
