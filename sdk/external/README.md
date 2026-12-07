@@ -1,6 +1,6 @@
 # LunarVow 外部插件 SDK
 
-独立模块 `lunarvow/sdk/external`，Go 1.26，零第三方依赖。独立仓库可用 `require lunarvow/sdk/external v0.0.0` 和 `replace lunarvow/sdk/external => /path/to/LunarVow/sdk/external` 引入；正式发布独立仓库时再调整模块域名前缀。
+独立模块 `github.com/Airiseina/LunarVow/sdk/external`，Go 1.26，零第三方依赖。独立仓库可用 `require github.com/Airiseina/LunarVow/sdk/external v0.1.0` 和 `replace github.com/Airiseina/LunarVow/sdk/external => /path/to/LunarVow/sdk/external` 引入；发布 `sdk/external/v0.1.0` tag 后可移除 replace 并远程 go get。未发布时请使用经过校验的 vendor 快照，以支持独立 Docker 构建。
 
 设置 `LUNARVOW_BASE_URL`、`LUNARVOW_PLUGIN_ID`、`LUNARVOW_PLUGIN_TOKEN` 后运行 `go run ./examples/pullbasic`。面板授予 `life_feed`，点击 refresh，原始素材即交给云端总结；插件无需模型 Key。
 
@@ -13,3 +13,5 @@ RingLogHandler 包装 slog 下游，仅保留 INFO+ 最近15行/每行300字符�
 `RequestProfileAction(ctx, ProfileAction{Action:"set_self_longnick", Params:map[string]any{"longNick":"今天听点爵士"}, DedupKey:"signature-20261206"})` 返回202的action_id JSON。插件只提交请求，云端统一执行频控/熔断与头像视觉审核；赞评必须是≥60分QQ好友且延迟5–40分钟。参数与边界见[原生Action契约](../../docs/napcat-actions.md)。
 
 验证：`go test -race -count=1 ./...`、`go vet ./...`。testdata/protocol JSON 同时供服务端测试对拍。
+
+OnSync(ctx, Sync) 在每次成功注册/心跳后调用（锁外），可用于送达核对；OnConfigChange 仍仅在配置/启用状态变化时调用。HTTP 命令结果持久化标记 origin=http，不会进入 pull 回执队列；业务调用前先落防重状态，崩溃后须发新命令。

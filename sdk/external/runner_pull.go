@@ -11,12 +11,14 @@ import (
 )
 
 type Runner struct {
-	Client            *Client
-	Manifest          Manifest
-	Log               *RingLogHandler
-	StateFile         string
-	BearerToken       string
-	OnConfigChange    func(Sync)
+	Client         *Client
+	Manifest       Manifest
+	Log            *RingLogHandler
+	StateFile      string
+	BearerToken    string
+	OnConfigChange func(Sync)
+	// OnSync runs after every successful registration/heartbeat, outside the runner lock.
+	OnSync            func(context.Context, Sync)
 	HandleCommand     func(context.Context, Command) (string, error)
 	HeartbeatInterval time.Duration
 	mu                sync.Mutex
@@ -26,6 +28,9 @@ type Runner struct {
 }
 
 func (r *Runner) apply(v Sync) {
+	if r.configured && v.ConfigVersion < r.version {
+		return
+	}
 	if r.Log != nil {
 		var secrets func(map[string]Field, map[string]any)
 		secrets = func(schema map[string]Field, values map[string]any) {
@@ -75,7 +80,9 @@ func (r *Runner) execute(ctx context.Context, cmd Command) (commandResult, error
 	}
 	key := commandKey(cmd.ID)
 	if v, ok := state[key]; ok {
-		v.Acknowledged = false
+		if v.Origin != "http" {
+			v.Acknowledged = false
+		}
 		state[key] = v
 		if err = saveState(path, state); err != nil {
 			return v, err
@@ -85,8 +92,14 @@ func (r *Runner) execute(ctx context.Context, cmd Command) (commandResult, error
 	if r.HandleCommand == nil {
 		return commandResult{}, fmt.Errorf("no command handler")
 	}
+	// Persist before calling business code so a crash cannot replay its side effects.
+	origin, _ := ctx.Value(commandOriginKey{}).(string)
+	state[key] = commandResult{State: "failed", Result: "任务执行中断，请创建新命令重试", Origin: origin, Acknowledged: origin == "http"}
+	if err = saveState(path, state); err != nil {
+		return commandResult{}, err
+	}
 	text, callErr := r.HandleCommand(ctx, cmd)
-	v := commandResult{State: "completed", Result: text}
+	v := commandResult{State: "completed", Result: text, Origin: origin, Acknowledged: origin == "http"}
 	if callErr != nil {
 		v.State = "failed"
 		v.Result = callErr.Error()
@@ -130,19 +143,6 @@ func (r *Runner) Run(ctx context.Context) error {
 	for ctx.Err() == nil {
 		var v Sync
 		var err error
-		if registered {
-			err = r.flushReceipts(ctx)
-		}
-		if err != nil {
-			if !retryableReceiptError(err) {
-				return err
-			}
-			if !wait(ctx, backoff(attempt)) {
-				return nil
-			}
-			attempt++
-			continue
-		}
 		if !registered {
 			v, err = r.Client.Register(ctx, r.Manifest)
 		} else {
@@ -156,19 +156,25 @@ func (r *Runner) Run(ctx context.Context) error {
 		if err == nil {
 			r.mu.Lock()
 			r.apply(v)
-			if v.Enabled {
+			r.mu.Unlock()
+			if r.OnSync != nil {
+				r.OnSync(ctx, v)
+			}
+			r.mu.Lock()
+			if r.enabled {
 				for _, cmd := range v.PendingCommands {
 					_, err = r.execute(ctx, cmd)
 					if err != nil {
 						break
 					}
 				}
-				if err == nil {
-					err = r.flushReceipts(ctx)
-					if err != nil && !retryableReceiptError(err) {
-						r.mu.Unlock()
-						return err
-					}
+			}
+			// Existing receipts must still be acknowledged while business execution is disabled.
+			if err == nil {
+				err = r.flushReceiptsLocked(ctx)
+				if err != nil && !retryableReceiptError(err) {
+					r.mu.Unlock()
+					return err
 				}
 			}
 			r.mu.Unlock()
@@ -197,6 +203,12 @@ func (r *Runner) Run(ctx context.Context) error {
 }
 
 func (r *Runner) flushReceipts(ctx context.Context) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.flushReceiptsLocked(ctx)
+}
+
+func (r *Runner) flushReceiptsLocked(ctx context.Context) error {
 	path := r.StateFile
 	if path == "" {
 		path = "./.lunarvow-plugin-state.json"

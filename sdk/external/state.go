@@ -9,6 +9,7 @@ import (
 )
 
 type commandResult struct {
+	Origin       string `json:"origin,omitempty"`
 	Acknowledged bool   `json:"acknowledged"`
 	State        string `json:"state"`
 	Result       string `json:"result"`

@@ -108,7 +108,7 @@ type Heartbeat struct {
 type Node struct {
 	Name   string   `json:"name"`
 	Text   string   `json:"text"`
-	Images []string `json:"images,omitempty"`
+	Images []string `json:"images"`
 }
 type PushRequest struct {
 	IdempotencyKey string          `json:"idempotency_key"`

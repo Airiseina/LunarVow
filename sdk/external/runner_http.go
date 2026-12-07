@@ -1,11 +1,14 @@
 package external
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"net/http"
 	"strings"
 )
+
+type commandOriginKey struct{}
 
 // Handler can be mounted at a prefix with http.StripPrefix.
 func (r *Runner) Handler() http.Handler {
@@ -55,7 +58,7 @@ func (r *Runner) Handler() http.Handler {
 				runnerError(w, 409, "disabled")
 				return
 			}
-			v, err := r.execute(q.Context(), Command{ID: in.ID, ActionID: action, Payload: in.Payload})
+			v, err := r.execute(context.WithValue(q.Context(), commandOriginKey{}, "http"), Command{ID: in.ID, ActionID: action, Payload: in.Payload})
 			if err != nil {
 				runnerError(w, 500, "command state unavailable")
 				return

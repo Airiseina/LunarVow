@@ -178,4 +178,4 @@ RSI 模块与实时聊天主链路解耦（默认关闭，详见 [rsi.md](rsi.md
 详见 [外部插件协议 v2.1 与纯 Go SDK 规范](plugin-protocol.md) 与 [sdk/external/README.md](../sdk/external/README.md)：
 - **双模接入与细粒度权限**：支持 `pull` / `http` 接入与单插件独立 Scoped Bearer Token；数据库严格分离 Manifest 声明的 `capabilities` 与管理员实授 `granted_capabilities`（`/register` 不可覆盖防自提权），涵盖 `push_forward`、`life_feed`、`profile_write` 与远期预留的 `chat_tool`。
 - **动态配置表单与轻量化观测**：支持 `string`/`text`/`int`/`float`/`bool`/`time`/`select`/`secret`/`list`/`object` 完整 Schema、排序、折叠分组与字段级嵌套校验标红；心跳可选上报最近 15 行脱敏日志并在管理台折叠查看。
-- **零第三方依赖 Go SDK（`lunarvow/sdk/external`）**：内置强类型 Schema Builder、双模 `Runner`、原子命令防重持久化、脱敏环形日志处理器 `RingLogHandler` 与云端能力客户端（`Push` / `ReportLifeFeed` / `RequestProfileAction` / `HasCapability`）。
+- **零第三方依赖 Go SDK（`github.com/Airiseina/LunarVow/sdk/external`）**：内置强类型 Schema Builder、双模 `Runner`、原子命令防重持久化、脱敏环形日志处理器 `RingLogHandler` 与云端能力客户端（`Push` / `ReportLifeFeed` / `RequestProfileAction` / `HasCapability`）。

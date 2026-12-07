@@ -181,7 +181,7 @@ LUNARVOW_PLUGIN_TOKEN=<面板生成的一次性 Token>
 
 ## 10. 纯标准库 Go 插件 SDK（`sdk/external`）
 
-`lunarvow/sdk/external` 为独立嵌套 Go 模块，**零第三方依赖**，开箱提供：
+`github.com/Airiseina/LunarVow/sdk/external` 为独立嵌套 Go 模块，**零第三方依赖**，开箱提供：
 - 强类型 Manifest / Schema Builder 与四项能力常量（`CapPushForward`、`CapLifeFeed`、`CapProfileWrite`、`CapChatTool`）；
 - `pull` / `http` 双模 `Runner`（30 秒心跳、配置热回调、原子命令持久化防重、指数退避与优雅停机）；
 - 对接 `log/slog` 的脱敏环形日志处理器 `RingLogHandler`（保留最近 15 行，自动脱敏 Token 与 secret 字段）；

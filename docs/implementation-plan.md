@@ -38,7 +38,7 @@
 利用本地家庭宽带 IP 优势与 `sdk/external` 的 `pull` 模式，在独立仓库构建业务采集插件：
 
 1. **Go 版 `bili-watcher`（`pull` 模式）**：本地调用 `kukemc/bili-cli` 低频拉取推荐流与视频摘要/字幕/弹幕/画面图，本地 SQLite 30 天 `bvid` 去重后通过 `Client.ReportLifeFeed` 上报原始素材至云端大脑总结（插件零 LLM Key、免 FRP）；电脑关机心跳自然中断，云端聊天与其余调度不受影响。
-2. **既有外部生产器 Go 化**：按需将外部热点简报等生产器迁移至 `lunarvow/sdk/external`，统一复用动态 Schema 表单、15 行脱敏心跳日志与云端能力接口。
+2. **既有外部生产器 Go 化**：按需将外部热点简报等生产器迁移至 `github.com/Airiseina/LunarVow/sdk/external`，统一复用动态 Schema 表单、15 行脱敏心跳日志与云端能力接口。
 
 ---
 

@@ -7,7 +7,7 @@ import (
 	"os"
 	"os/signal"
 
-	"lunarvow/sdk/external"
+	"github.com/Airiseina/LunarVow/sdk/external"
 )
 
 func main() {
