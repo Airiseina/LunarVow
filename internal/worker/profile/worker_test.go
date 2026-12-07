@@ -18,7 +18,7 @@ import (
 func TestAvatarReviewInvalidJSONHasItsOwnReason(t *testing.T) {
 	for _, params := range []string{`{}`, `{"file":"https://example.com/avatar.gif"}`} {
 		r := newRepo()
-		r.material.Images = []string{"https://example.com/avatar.gif"}
+		r.material.AvatarCandidates = []string{"https://example.com/avatar.gif"}
 		w := Worker{Repo: r, ReviewAvatar: func(context.Context, string) (Review, error) {
 			return Review{}, jsonobject.ParseError("vision_invalid_json")
 		}, Client: fixtureClient{send: func(context.Context, string, map[string]any) (napcat.Response, error) {
@@ -40,7 +40,12 @@ type fixtureRepo struct {
 	fail               map[string]int
 	states             map[int64]string
 	friends            map[string]bool
+	familiar           []string
 	feeds              []napcat.QzoneFeed
+	immediate          []bool
+	recorded           []napcat.QzoneFeed
+	configCalls        int
+	finished           map[int64]Action
 	deny               bool
 	current            bool
 	config             Config
@@ -52,10 +57,13 @@ type fixtureRepo struct {
 
 func newRepo() *fixtureRepo {
 	return &fixtureRepo{open: map[string]bool{}, fail: map[string]int{}, states: map[int64]string{}, friends: map[string]bool{}, current: true,
-		config: Config{LikeEnabled: true, CommentEnabled: true}, codes: map[int64]string{},
+		config: Config{LikeEnabled: true, CommentEnabled: true, AvatarMinScore: 8}, codes: map[int64]string{}, finished: map[int64]Action{},
 		material: Material{Self: []string{"公开音乐见闻"}, Friend: []string{"喜欢爵士"}, Versions: []FactVersion{{ID: 1, Revision: 1}}}}
 }
-func (r *fixtureRepo) ProfileConfig(context.Context) (Config, error)      { return r.config, nil }
+func (r *fixtureRepo) ProfileConfig(context.Context) (Config, error) {
+	r.configCalls++
+	return r.config, nil
+}
 func (*fixtureRepo) PlanProfile(context.Context, string, time.Time) error { return nil }
 func (*fixtureRepo) ClaimProfile(context.Context, string, time.Time) (Action, bool, error) {
 	return Action{}, false, nil
@@ -69,12 +77,27 @@ func (r *fixtureRepo) ProfileMaterialCurrent(context.Context, []FactVersion) (bo
 func (r *fixtureRepo) ProfileFriend(_ context.Context, id string) (bool, error) {
 	return r.friends[id], r.friendErr
 }
-func (r *fixtureRepo) PlanQzoneFeed(_ context.Context, f napcat.QzoneFeed, _ time.Time) error {
+func (r *fixtureRepo) ProfileFamiliarFriends(context.Context, int) ([]string, error) {
+	return r.familiar, nil
+}
+func (r *fixtureRepo) PlanQzoneFeed(_ context.Context, f napcat.QzoneFeed, _ time.Time, immediate bool) (bool, error) {
 	if r.planErr != nil {
-		return r.planErr
+		return false, r.planErr
 	}
 	r.feeds = append(r.feeds, f)
-	return nil
+	r.immediate = append(r.immediate, immediate)
+	return true, nil
+}
+func (r *fixtureRepo) RecordQzoneFeed(_ context.Context, f napcat.QzoneFeed, _ time.Time) (bool, error) {
+	r.recorded = append(r.recorded, f)
+	r.feeds = append(r.feeds, f)
+	return true, nil
+}
+func (r *fixtureRepo) RecentQzoneFeed(context.Context, string, string) (napcat.QzoneFeed, bool, error) {
+	if len(r.feeds) > 0 {
+		return r.feeds[0], true, nil
+	}
+	return napcat.QzoneFeed{}, false, nil
 }
 func (r *fixtureRepo) ReserveProfile(_ context.Context, a Action, _ time.Time) (bool, error) {
 	r.mu.Lock()
@@ -96,6 +119,7 @@ func (r *fixtureRepo) FinishProfile(_ context.Context, a Action, state, code str
 	defer r.mu.Unlock()
 	r.states[a.ID] = state
 	r.codes[a.ID] = code
+	r.finished[a.ID] = a
 	if state == "done" {
 		r.fail[a.Module] = 0
 	}
@@ -263,7 +287,7 @@ func TestFeedsRequireBothFriendshipAndAffinity(t *testing.T) {
 	}
 }
 func TestAvatarNeedsVisionTasteAndDisabledWorkCostsZeroModels(t *testing.T) {
-	for _, score := range []int{6, 7} {
+	for _, score := range []int{7, 8} {
 		r := newRepo()
 		sends := 0
 		w := Worker{Repo: r, Client: fixtureClient{send: func(context.Context, string, map[string]any) (napcat.Response, error) {
@@ -273,7 +297,7 @@ func TestAvatarNeedsVisionTasteAndDisabledWorkCostsZeroModels(t *testing.T) {
 		if e := w.execute(t.Context(), Action{ID: 1, Module: "profile", Action: "set_qq_avatar", Params: json.RawMessage(`{"file":"https://example.org/avatar.gif"}`)}); e != nil {
 			t.Fatal(e)
 		}
-		if (score == 7) != (sends == 1) {
+		if (score == 8) != (sends == 1) {
 			t.Fatal(score, sends)
 		}
 	}
@@ -330,7 +354,7 @@ func TestAutomaticAvatarTriesCandidatesAndReviewsChosenImageOnlyOnce(t *testing.
 		wantFile, wantCode string
 	}{
 		{name: "low_then_good", scores: []int{6, 8}, wantCalls: 2, wantFile: "https://example.com/1.gif"},
-		{name: "error_then_good", scores: []int{0, 7}, errors: map[int]bool{0: true}, wantCalls: 2, wantFile: "https://example.com/1.gif"},
+		{name: "error_then_good", scores: []int{0, 8}, errors: map[int]bool{0: true}, wantCalls: 2, wantFile: "https://example.com/1.gif"},
 		{name: "all_low", scores: []int{1, 6}, wantCalls: 2, wantCode: "avatar_taste_low"},
 		{name: "all_errors", scores: []int{0, 0}, errors: map[int]bool{0: true, 1: true}, wantCalls: 2, wantCode: "vision_unavailable"},
 		{name: "mixed_error_and_low", scores: []int{0, 6}, errors: map[int]bool{0: true}, wantCalls: 2, wantCode: "vision_unavailable"},
@@ -340,13 +364,13 @@ func TestAutomaticAvatarTriesCandidatesAndReviewsChosenImageOnlyOnce(t *testing.
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRepo()
 			for i := range tc.scores {
-				r.material.Images = append(r.material.Images, fmt.Sprintf("https://example.com/%d.gif", i))
+				r.material.AvatarCandidates = append(r.material.AvatarCandidates, fmt.Sprintf("https://example.com/%d.gif", i))
 			}
 			calls, sends := 0, 0
 			w := Worker{Repo: r, ReviewAvatar: func(_ context.Context, image string) (Review, error) {
 				i := calls
 				calls++
-				if image != r.material.Images[i] {
+				if image != r.material.AvatarCandidates[i] {
 					t.Fatal(image, i)
 				}
 				if tc.errors[i] {
@@ -376,7 +400,7 @@ func TestAutomaticAvatarTriesCandidatesAndReviewsChosenImageOnlyOnce(t *testing.
 
 func TestExplicitAvatarDoesNotFallBackToOtherCandidates(t *testing.T) {
 	r := newRepo()
-	r.material.Images = []string{"https://example.com/other.gif"}
+	r.material.AvatarCandidates = []string{"https://example.com/other.gif"}
 	calls := 0
 	w := Worker{Repo: r, ReviewAvatar: func(_ context.Context, image string) (Review, error) {
 		calls++
@@ -395,7 +419,7 @@ func TestExplicitAvatarDoesNotFallBackToOtherCandidates(t *testing.T) {
 
 func TestAvatarUsesResolvedImageForReviewAndSend(t *testing.T) {
 	r := newRepo()
-	r.material.Images = []string{"profile-asset:7"}
+	r.material.AvatarCandidates = []string{"profile-asset:7"}
 	resolves := 0
 	r.resolve = func(_ context.Context, p json.RawMessage) (json.RawMessage, error) {
 		resolves++
@@ -433,7 +457,7 @@ func TestInteractionDecidesOnlyAmongEnabledActions(t *testing.T) {
 		{"like_only", Config{LikeEnabled: true}, []string{"like_qzone"}},
 		{"comment_only", Config{CommentEnabled: true}, []string{"comment_qzone"}},
 		{"both", Config{LikeEnabled: true, CommentEnabled: true}, []string{"like_qzone", "comment_qzone"}},
-		{"neither", Config{}, nil},
+		{"neither", Config{}, []string{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRepo()
@@ -450,13 +474,10 @@ func TestInteractionDecidesOnlyAmongEnabledActions(t *testing.T) {
 			if err := w.execute(t.Context(), Action{ID: 1, Module: "qzone", Action: "qzone_interact", Params: json.RawMessage(`{}`)}); err != nil {
 				t.Fatal(err)
 			}
-			if len(tc.allowed) == 0 {
-				if calls != 0 || r.codes[1] != "disabled" {
-					t.Fatal(calls, r.codes[1])
-				}
-			} else if calls != 1 {
-				t.Fatal(calls)
+			if calls != 1 || r.codes[1] != "chose_silence" {
+				t.Fatal(calls, r.codes[1])
 			}
+
 		})
 	}
 }
@@ -477,7 +498,7 @@ func TestFeedPlanningErrorsFinishAction(t *testing.T) {
 			if err := w.execute(t.Context(), Action{ID: 1, Module: "qzone", Action: "get_qzone_feeds", Params: json.RawMessage(`{}`)}); err != nil {
 				t.Fatal(err)
 			}
-			if r.states[1] != "failed" || r.codes[1] != "feed_plan_failed" {
+			if r.states[1] != "failed" || r.codes[1] != "invalid_feeds" {
 				t.Fatal(r.states[1], r.codes[1])
 			}
 		})

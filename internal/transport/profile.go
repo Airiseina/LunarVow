@@ -45,6 +45,9 @@ type profileAdminRepository interface {
 	AddProfileAsset(context.Context, []byte) (int64, error)
 	ProfileAssets(context.Context) ([]store.ProfileAsset, error)
 	ProfileAssetImage(context.Context, int64) ([]byte, error)
+	RecentQzoneFeeds(context.Context) ([]store.SeenQzoneFeed, error)
+	DeleteProfileAsset(context.Context, int64) error
+	CleanupProfileAssets(context.Context, bool) (int64, error)
 }
 
 func registerProfileAdmin(admin *gin.RouterGroup, r *store.Relations, wake ...func(string)) {
@@ -83,7 +86,12 @@ func registerProfileRoutes(admin *gin.RouterGroup, open func(*gin.Context) profi
 			return
 		}
 		actions, err := s.ProfileActions(c.Request.Context())
-		apiResult(c, gin.H{"config": cfg, "breakers": breakers, "actions": actions}, err)
+		if err != nil {
+			apiResult(c, nil, err)
+			return
+		}
+		feeds, err := s.RecentQzoneFeeds(c.Request.Context())
+		apiResult(c, gin.H{"config": cfg, "breakers": breakers, "actions": actions, "recent_feeds": feeds}, err)
 	})
 	admin.PUT("/profile/config", func(c *gin.Context) {
 		var in profile.Config
@@ -120,7 +128,7 @@ func registerProfileRoutes(admin *gin.RouterGroup, open func(*gin.Context) profi
 			return
 		}
 		enabled, _, _ := cfg.Limits(in.Action)
-		labels := map[string]string{"set_qq_avatar": "更换头像", "set_self_longnick": "更新个签", "set_qq_profile": "修改个人资料", "set_diy_online_status": "自定义在线状态", "set_qzone_profile": "修改空间资料", "send_qzone_msg": "发表说说", "get_qzone_feeds": "逛好友空间", "like_qzone": "点赞", "comment_qzone": "评论"}
+		labels := map[string]string{"set_qq_avatar": "更换头像", "set_self_longnick": "更新个签", "set_qq_profile": "修改个人资料", "set_diy_online_status": "自定义在线状态", "set_qzone_profile": "修改空间资料", "send_qzone_msg": "发表说说", "get_qzone_feeds": "逛好友空间", "like_qzone": "点赞", "comment_qzone": "评论", "qzone_interact": "自主互动"}
 		label, known := labels[in.Action]
 		if !known {
 			c.JSON(400, gin.H{"error": "测试动作无效"})
@@ -152,6 +160,27 @@ func registerProfileRoutes(admin *gin.RouterGroup, open func(*gin.Context) profi
 		}
 		wake(profile.Module(in.Action))
 		c.JSON(202, gin.H{"action_id": id})
+	})
+
+	admin.DELETE("/profile/assets/:id", func(c *gin.Context) {
+		id, e := strconv.ParseInt(c.Param("id"), 10, 64)
+		if e != nil || id <= 0 {
+			c.JSON(400, gin.H{"error": "素材编号无效"})
+			return
+		}
+		s := open(c)
+		if s == nil {
+			return
+		}
+		apiResult(c, gin.H{"deleted": true}, s.DeleteProfileAsset(c.Request.Context(), id))
+	})
+	admin.POST("/profile/assets/cleanup", func(c *gin.Context) {
+		s := open(c)
+		if s == nil {
+			return
+		}
+		n, e := s.CleanupProfileAssets(c.Request.Context(), true)
+		apiResult(c, gin.H{"removed": n}, e)
 	})
 	admin.GET("/profile/assets", func(c *gin.Context) {
 		s := open(c)

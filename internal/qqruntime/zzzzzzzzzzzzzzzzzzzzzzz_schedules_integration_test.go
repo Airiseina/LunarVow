@@ -266,7 +266,7 @@ func TestLifeFeedExternalWakeupsOnlyMatchShareableMemory(t *testing.T) {
 		t.Fatal(slot, ok, e)
 	}
 	tags, e := f.s.SurfTags(f.ctx)
-	if e != nil || strings.Contains(strings.Join(tags, " "), "PRIVATE_SURF_KEY") {
+	if e != nil || strings.Contains(strings.Join(append(tags.Interests, tags.RecentTags...), " "), "PRIVATE_SURF_KEY") {
 		t.Fatal(tags, e)
 	}
 }

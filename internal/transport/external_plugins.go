@@ -14,7 +14,10 @@ import (
 )
 
 func pluginResult(c *gin.Context, value any, err error) {
+	var upstream *pluginhost.PluginHTTPError
 	switch {
+	case errors.As(err, &upstream):
+		c.JSON(502, gin.H{"error": upstream.Error()})
 	case errors.Is(err, pluginhost.ErrPullReadDenied):
 		c.JSON(403, gin.H{"error": err.Error()})
 	case errors.Is(err, pluginhost.ErrRunnerUnavailable):

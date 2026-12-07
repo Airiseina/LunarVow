@@ -31,10 +31,10 @@
 | `/#/stickers` 表情收藏 | `GET /api/admin/stickers`、`GET /api/admin/stickers/:id/image`、`POST /api/admin/stickers/config`、`/upload`、`/update`、`/scope` |
 | `/#/rsi` 回复改进 | `GET/POST /api/admin/rsi`：启停总开关、评判记录、规则发布/回滚与快评覆写 |
 | `/#/tasks` 后台任务 | `GET /api/admin/tasks`、`/triggers`，`POST /api/admin/triggers`、`/tasks/:id/cancel` |
-| `/#/plugins` 插件管理 | `GET/POST /api/admin/plugins`、`GET /plugins/:id`、`/commands`、`/runs`、`PUT /plugins/:id/config`、`/capabilities`、`POST /token`、`/actions/:actionId`、`POST/DELETE /recipients` |
+| `/#/plugins` 插件管理 | `GET/POST /api/admin/plugins`、`GET /plugins/:id`、`/commands`、`/runs`、`PUT /plugins/:id/config`、`/capabilities`、`/schedule`、`POST /token`、`/pull-forward`、`/actions/:actionId`、`POST/DELETE /recipients` 及插件商店 `/plugin-store/*` |
 | `/#/life-feeds` 星奈见闻 | `GET /api/admin/life-feeds`、`PUT /api/admin/life-feeds/config`、`POST /api/admin/life-feeds/summarize-now`、`POST /api/admin/life-feeds/:id/:action` |
 | `/#/schedules` 定时与日程 | `GET/POST /api/admin/schedules`、`POST /schedules/:id/:action`、`/schedules/config`、`/schedules/surf-now`、`POST /api/admin/groups/open-config` |
-| `/#/profile` 形象与空间 | `GET /api/admin/profile`、`PUT /profile/config`、`POST /profile/test`、`POST /profile/breakers/:module/reset`、`GET/POST /profile/assets`、`GET /profile/assets/:id/image` |
+| `/#/profile` 形象与空间 | `GET /api/admin/profile`、`PUT /profile/config`、`POST /profile/test`、`POST /profile/breakers/:module/reset`、`GET/POST /profile/assets`、`DELETE /profile/assets/:id`、`POST /profile/assets/cleanup`、`GET /profile/assets/:id/image` |
 | `/#/audit` 操作审计 | `GET /api/admin/audit`：管理员与系统关键操作审计 |
 | `/#/traces` 链路日志 | `GET /api/admin/traces`、`/traces/stream`（SSE 实时脱敏中文日志） |
 
@@ -68,7 +68,7 @@
 - **先审后存、硬删除与手工豁免**：自动候选经内存清洗与单次 Vision 鉴图达标后才落盘 PG/SeaweedFS；未通过记 30 天拒收指纹；管理员上传或私聊引用收藏豁免自动淘汰；删除执行硬删除并在事务外回收无引用对象。
 
 ### 3.6 外部插件、星奈见闻、定时与日程、形象与空间
-- **外部插件管理**：接入 `pull`/`http` 插件、签发/轮换一次性 Scoped Token、勾选管理员实授能力（`push_forward` / `life_feed` / `profile_write` / `chat_tool`）、渲染动态配置表单（支持分组折叠、排序与字段级标红 `field_errors`）、查看 15 行脱敏心跳日志、命令队列与推送历史（详见 [plugin-protocol.md](plugin-protocol.md)）。
+- **外部插件管理**：内置「已安装插件」与「插件商店」双 Tab，支持接入 `pull`/`http` 插件、通过伴生 `plugin-runner` 一键安装/升级云端托管插件、签发/轮换一次性 Scoped Token、勾选管理员实授能力（`pull_read` / `push_forward` / `life_feed` / `profile_write` / `chat_tool`）、渲染动态配置表单（支持分组折叠、多选芯片组、排序与字段级标红 `field_errors`）、查看 15 行脱敏心跳日志、命令队列与推送历史；HTTP 插件支持主程序手动拉取并推送 QQ 合并转发（`POST /api/admin/plugins/:id/pull-forward`）以及北京时间每日最多 6 个时间点的定时自动拉取转发（`PUT /api/admin/plugins/:id/schedule`，热生效，详见 [plugin-protocol.md](plugin-protocol.md)）。
 - **星奈见闻**（`/#/life-feeds`）：展示最近 100 条来自插件或自主上网的见闻、兴趣分、标签、摘要与第一人称感受，支持立即总结（`POST /api/admin/life-feeds/summarize-now`）、重新总结、丢弃及手动精选至全局知识库。配置卡片热调：
   - `enabled`（收集总开关，默认开启）
   - `promote_threshold`（记忆晋升分数，1–10，默认 7）
@@ -79,12 +79,12 @@
   - `external_event_daily_limit`（每日外部见闻主动分享上限，0–50，默认 6）
 - **定时与日程**（`/#/schedules`）：
   - **群主动开场配置**（`POST /api/admin/groups/open-config`）：`enabled`（默认关闭）、作息窗（支持跨零点）、`daily_limit`（1–50，默认 3）、`min_idle_minutes`（30–10080，默认 720）、三档冷却与随机延迟，支持一键立即评估。
-  - **节日、提醒与自主上网配置**（`POST /api/admin/schedules/config`）：`festival_enabled`、`festival_daily_limit`（1–300，默认 30）、内置节日开关与零点问候、`reminder_pending_limit`（1–100，默认 5）、`surf_enabled`（默认关闭）、`surf_runs_per_day`（1–24，默认 3）、`surf_items_per_run`（1–10，默认 2）、`surf_window_start` / `surf_window_end`（默认 10 / 22），支持点击「立即上网一次」（`POST /api/admin/schedules/surf-now`）。
+  - **节日、提醒与自主上网配置**（`POST /api/admin/schedules/config`）：`festival_enabled`、`festival_daily_limit`（1–300，默认 30）、内置节日开关与零点问候、`reminder_pending_limit`（1–100，默认 5）、`surf_enabled`（默认关闭）、`surf_runs_per_day`（1–24，默认 3）、`surf_items_per_run`（1–10，默认 2）、`surf_window_start` / `surf_window_end`（默认 10 / 22）及上网兴趣模式（`mixed` / `custom_only` / `persona_auto`）、自定义兴趣列表与排除话题，支持点击「立即上网一次」（`POST /api/admin/schedules/surf-now`）。
   - **日程管理**：支持按类型/状态筛选（最多 200 条）、手动创建（群提醒必填发起人 QQ）、立即触发与取消。
 - **形象与空间**（`/#/profile`）：
-  - 9 项原生 NapCat 能力独立开关（默认全部关闭）与一键开启；支持资料与空间双独立熔断状态展示及手动恢复（`POST /api/admin/profile/breakers/:module/reset`）。
-  - 频率与作息热调：头像/个签/在线状态/个人资料/空间资料间隔（均 ≥ 1 小时，默认 168 / 72 / 6 / 72 / 336）、每日说说（1–10，默认 1）、每日点赞（1–50，默认 15）、每日评论（1–20，默认 5）、互动随机延迟（0–120 分钟，默认 5–40）与作息窗（支持跨零点，默认 09–23）。
-  - 头像素材库上传与鉴权预览（单张 ≤ 2 MiB，保留动图）及 9 类结构化动作即时测试（`POST /api/admin/profile/test`；手动测试跳过常规冷却、日上限和作息窗，仍严格遵守已保存开关、熔断、好友资格与视觉审图，参数详见 [napcat-actions.md](napcat-actions.md)）。
+  - 原生 NapCat 能力独立开关（默认全部关闭）与一键开启；支持资料与空间双独立熔断状态展示及手动恢复（`POST /api/admin/profile/breakers/:module/reset`）。
+  - 频率、作息与头像池热调：头像/个签/在线状态/个人资料/空间资料间隔（均 ≥ 1 小时，默认 168 / 72 / 6 / 72 / 336）、每日说说（1–10，默认 1）、每日点赞（1–50，默认 15）、每日评论（1–20，默认 5）、互动随机延迟（0–120 分钟，默认 5–40）、头像候选上限（1–10，默认 10）、上网收录审美门槛（7–10，默认 8）、定期清理开关与周期（7–180 天，默认 30）及作息窗（支持跨零点，默认 09–23）。
+  - 头像素材库上传、鉴权预览、单张删除与手动清理（单张 ≤ 2 MiB，保留动图），最近 30 条高分好友动态展示（含好友 QQ、实时好感度分数、说说 `tid`、发布时间与一键 AI 赞评测试），以及 `direct` / `ai` 双模式结构化动作即时测试（`POST /api/admin/profile/test`；手动测试跳过常规冷却、日上限和作息窗，仍严格遵守已保存开关、熔断、好友资格与视觉审图，参数详见 [napcat-actions.md](napcat-actions.md)）。
 
 ---
 

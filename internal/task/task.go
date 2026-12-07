@@ -8,13 +8,24 @@ import (
 	"lunarvow/internal/jsonobject"
 	"net/url"
 	"strings"
+	"time"
 	"unicode"
 )
 
 type Lookup interface {
 	Search(context.Context, string) ([]Hit, error)
 }
-type Hit struct{ Title, URL, Snippet, Engine string }
+type Hit struct {
+	Title, URL, Snippet, Engine string
+	Images                      []string
+	PublishedAt                 *time.Time
+}
+type SurfContext struct {
+	Interests  []string `json:"admin_interests"`
+	Mode       string   `json:"interest_mode"`
+	Exclude    []string `json:"exclude_topics"`
+	RecentTags []string `json:"recent_searched_tags"`
+}
 
 // SearchEvidence is the bounded, public part of a lookup that may enter a chat turn.
 type SearchEvidence struct {

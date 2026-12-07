@@ -49,14 +49,14 @@ describe('通用插件动态配置', () => {
   expect(page.selected.value.recent_runs[0].id).toBe(9);expect(page.pullForwardBusy.value).toBe(false)
  })
  it('模型失败明确提示且不显示推送成功', async () => {
-  const fetch=vi.fn(async()=>new Response(JSON.stringify({error:'主程序素材总结失败：模型需返回合法 JSON'}),{status:400}))
+  const fetch=vi.fn(async(path:string)=>path.endsWith('/runs')?new Response(JSON.stringify({runs:[{id:1,state:'failed'}]})):new Response(JSON.stringify({error:'主程序素材总结失败：模型需返回合法 JSON'}),{status:400}))
   vi.stubGlobal('fetch',fetch)
   const page=(PluginsView as any).setup({}, {expose:vi.fn()});page.selected.value={plugin_id:'news',mode:'http',enabled:true,granted_capabilities:['pull_read']}
-  await page.pullForward();expect(MessagePlugin.error).toHaveBeenCalledWith(expect.stringContaining('模型需返回合法 JSON'));expect(fetch).toHaveBeenCalledTimes(1);expect(page.pullForwardBusy.value).toBe(false)
+  await page.pullForward();expect(MessagePlugin.error).toHaveBeenCalledWith(expect.stringContaining('模型需返回合法 JSON'));expect(fetch).toHaveBeenCalledTimes(2);expect(page.selected.value.recent_runs[0].state).toBe('failed');expect(page.pullForwardBusy.value).toBe(false)
  })
  it('两处分区展示主程序按钮，未声明和预留能力折叠，通用文案不含业务名', async () => {
   const html=await render(PluginsView,{},p=>{p.selected.value={plugin_id:'news',name:'News',mode:'http',enabled:true,capabilities:['pull_read'],granted_capabilities:['pull_read'],config_schema:{},actions:[],recipients:[]};p.recipient.news={kind:'dm',target_id:''}})
-  expect(html.match(/主程序拉取并推送 QQ 合并转发/g)).toHaveLength(2)
+  expect(html.match(/主程序拉取并推送 QQ 合并转发/g)).toHaveLength(3)
   expect(html.match(/本次推送参数/g)).toHaveLength(2)
   for(const label of ['本次条数','关注主题','去重策略','跳过近 24 小时已推（推荐）','跳过近 6 小时已推','跳过近 72 小时已推','不去重（强制重推当前热榜）','留空则按所选热榜综合精选；填写后优先召回并按语义归类置顶']) expect(html).toContain(label)
   expect(html).toMatch(/type="number" min="3" max="20"/)
@@ -104,4 +104,15 @@ describe('通用插件动态配置', () => {
   const page=(PluginsView as any).setup({}, {expose:vi.fn()});page.connection.mode='http';await page.connect()
   expect(page.token.value).toBe('fixture-once');expect(page.connection.plugin_id).toBe('new-plugin')
  })
+})
+
+it('插件定时设置独立保存，保留时间点、关注主题及去重选项',async()=>{
+ const fetch=vi.fn(async(path:string)=>new Response(JSON.stringify(path.endsWith('/schedule')?{saved:true}:{external:[{plugin_id:'news',mode:'http',enabled:true,schedule_enabled:true,schedule_times:['08:30','20:00'],schedule_options:{max_items:12,topics:['游戏','动漫'],dedup_hours:6}}]})))
+ vi.stubGlobal('fetch',fetch)
+ const page=(PluginsView as any).setup({}, {expose:vi.fn()})
+ page.detail({plugin_id:'news',mode:'http',enabled:true,config_values:{}})
+ Object.assign(page.schedule,{enabled:true,times:['08:30','20:00'],max_items:12,topics:'游戏、动漫',dedup_hours:6})
+ await page.saveSchedule()
+ expect((fetch.mock.calls[0] as any)[1].method).toBe('PUT')
+ expect(JSON.parse((fetch.mock.calls[0] as any)[1].body)).toEqual({schedule_enabled:true,schedule_times:['08:30','20:00'],schedule_options:{max_items:12,topics:['游戏','动漫'],dedup_hours:6}})
 })

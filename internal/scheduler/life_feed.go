@@ -91,7 +91,7 @@ func ProcessLifeFeed(ctx context.Context, repo store.ExternalPlugins, summarize 
 		if len(meta) > 2000 {
 			meta = meta[:2000]
 		}
-		input, _ := json.Marshal(map[string]any{"title": f.Title, "url": f.URL, "kind": f.Kind, "text": f.Text, "meta_excerpt": string(meta), "occurred_at": f.OccurredAt, "recent_memory_titles": titles})
+		input, _ := json.Marshal(map[string]any{"title": f.Title, "url": f.URL, "kind": f.Kind, "text": f.Text, "meta_excerpt": string(meta), "occurred_at": f.OccurredAt, "published_at": f.OccurredAt, "current_date": time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600)).Format("2006-01-02"), "recent_memory_titles": titles})
 		var raw string
 		raw, err = summarize(ctx, string(input), f.Images)
 		if err == nil {

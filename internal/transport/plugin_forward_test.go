@@ -38,7 +38,7 @@ func TestAdminPullForwardUsesPullGrantAndExtendedDeadline(t *testing.T) {
 		lastOptions = opts
 		deadline, ok := ctx.Deadline()
 		remaining := time.Until(deadline)
-		if !ok || remaining < 85*time.Second || remaining > 90*time.Second {
+		if !ok || remaining < 175*time.Second || remaining > 180*time.Second {
 			t.Error("request timeout", remaining)
 		}
 		return []qq.ForwardNode{{Text: "中文资讯\nhttps://source.test/a"}}, json.RawMessage(`{"title":"中文资讯"}`), "中文资讯", nil
@@ -74,7 +74,7 @@ func TestAdminPullForwardUsesPullGrantAndExtendedDeadline(t *testing.T) {
 	p.ConfigValues = map[string]any{"topics": []string{"插件主题"}}
 	repo.plugins["news"] = p
 	w = request("POST", "/api/admin/plugins/news/pull-forward")
-	if w.Code != 200 || pulls != 1 || time.Until(w.deadline) < 85*time.Second {
+	if w.Code != 200 || pulls != 1 || time.Until(w.deadline) < 175*time.Second {
 		t.Fatal(w.Code, w.Body.String(), w.deadline)
 	}
 	var result struct {

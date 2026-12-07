@@ -95,8 +95,15 @@ func TestPullAndForwardUsesBotModelAndExistingRunLedger(t *testing.T) {
 				}
 				return
 			}
-			if err == nil || len(sent) != 0 || len(repo.ledger.runs) != 0 {
+			if err == nil || len(sent) != 0 {
 				t.Fatal(run, err, sent)
+			}
+			if scenario == "denied" {
+				if len(repo.ledger.runs) != 0 {
+					t.Fatal(repo.ledger.runs)
+				}
+			} else if run.State != "failed" || run.Error == "" || len(repo.ledger.runs) != 1 {
+				t.Fatal(run, repo.ledger.runs)
 			}
 			if scenario == "denied" && (!errors.Is(err, ErrPullReadDenied) || calls != 0 || summaries != 0) {
 				t.Fatal(err, calls, summaries)
@@ -320,8 +327,8 @@ func TestPullAndForwardAllRecentAndHistoryFailureDoNotSend(t *testing.T) {
 		}}
 		_, err := svc.PullAndForward(t.Context(), "news", "manual")
 		plugin.Close()
-		if err == nil || len(repo.ledger.runs) != 0 {
-			t.Fatal(err)
+		if err == nil || len(repo.ledger.runs) != 1 || repo.ledger.finish.State != "failed" {
+			t.Fatal(err, repo.ledger.finish)
 		}
 		if !fail && err.Error() != "近期已推内容去重后暂无新热点，可稍后再试或在面板将去重窗口改为「不去重」" {
 			t.Fatal(err)

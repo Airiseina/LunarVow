@@ -11,9 +11,10 @@ import (
 )
 
 type SurfSignals struct {
-	Manual   <-chan struct{}
-	LifeFeed func()
-	Plugins  SurfPlugins
+	Manual       <-chan struct{}
+	LifeFeed     func()
+	Plugins      SurfPlugins
+	ReviewAvatar store.AvatarReviewer
 }
 
 func RunSurf(ctx context.Context, s *store.QQStore, w surf.Worker, log *slog.Logger, signals ...SurfSignals) {
@@ -75,6 +76,12 @@ func RunSurf(ctx context.Context, s *store.QQStore, w surf.Worker, log *slog.Log
 			log.Warn("自主上网本轮结束", "code", "surf_failed", "stage", stage, "reason", failureReason(err))
 			return
 		}
+
+		avatarCtx, stopAvatar := context.WithTimeout(ctx, 3*time.Minute)
+		if e := s.CollectSurfAvatars(avatarCtx, hits, signal.ReviewAvatar); e != nil {
+			log.Warn("上网头像候选收录延后", "code", "surf_avatar_failed")
+		}
+		stopAvatar()
 		log.Info("自主上网完成", "manual", manual, "hits", len(hits), "plugin_items", added)
 		if (len(hits) > 0 || added > 0) && signal.LifeFeed != nil {
 			signal.LifeFeed()
@@ -89,7 +96,7 @@ type SurfPlugins interface {
 	ImportPulledItems(context.Context, string, []pluginhost.PullItem) (int, error)
 }
 
-func collectSurfMaterials(ctx context.Context, w surf.Worker, plugins SurfPlugins, tags []string, limit int, log *slog.Logger) ([]task.Hit, int, error) {
+func collectSurfMaterials(ctx context.Context, w surf.Worker, plugins SurfPlugins, tags task.SurfContext, limit int, log *slog.Logger) ([]task.Hit, int, error) {
 	added := 0
 	if plugins != nil {
 		// Charge only discovery/pull IO to this budget; media ingestion has its own timeout.
@@ -109,7 +116,7 @@ func collectSurfMaterials(ctx context.Context, w surf.Worker, plugins SurfPlugin
 			// Reserve a fair share for later plugins if this one is slow or offline.
 			pull, stopPull := context.WithTimeout(ctx, min(18*time.Second, remaining/time.Duration(len(list)-i)))
 			started = time.Now()
-			result, e := plugins.PullPlugin(pull, p.PluginID, pluginhost.PullRequest{Keywords: tags, Limit: limit - added, FetchArticle: true})
+			result, e := plugins.PullPlugin(pull, p.PluginID, pluginhost.PullRequest{Keywords: tags.Interests, Limit: limit - added, FetchArticle: true})
 			stopPull()
 			remaining -= time.Since(started)
 			if e != nil {

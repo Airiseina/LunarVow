@@ -75,10 +75,22 @@ it('测试立即入队，轮询终态停止，恢复只作用于所选模块',as
   const fetch=vi.fn((path:string,_options?:RequestInit)=>Promise.resolve(new Response(JSON.stringify(path==='/api/admin/profile'?{config:{longnick_enabled:true},breakers:[],actions:[{id:42,state:'done'}]}:{action_id:42}))))
   vi.stubGlobal('fetch',fetch)
   const page=(ProfileView as any).setup({},{expose:vi.fn()})
-  page.testAction.value='set_self_longnick';page.saved.value={longnick_enabled:true};page.form.longNick='今天听爵士';await page.test()
-  expect(JSON.parse(fetch.mock.calls[0]![1]!.body as string)).toEqual({action:'set_self_longnick',params:{longNick:'今天听爵士'}})
+  page.testAction.value='set_self_longnick';page.mode.value='direct';page.saved.value={longnick_enabled:true};page.form.longNick='今天听爵士';await page.test()
+  expect(JSON.parse(fetch.mock.calls[0]![1]!.body as string)).toEqual({action:'set_self_longnick',mode:'direct',params:{longNick:'今天听爵士'}})
   await vi.advanceTimersByTimeAsync(2000);expect(page.polling.value).toBe(false)
   await page.reset('qzone')
   expect(fetch.mock.calls.some(([path])=>path==='/api/admin/profile/breakers/qzone/reset')).toBe(true)
   expect(fetch.mock.calls.some(([path])=>path==='/api/admin/profile/breakers/profile/reset')).toBe(false)
+})
+
+it('AI 测试不要求手填赞评，已选动态保留真实发布时间',()=>{
+ const f=defaultProfileForm()
+ for(const action of ['set_qq_profile','set_self_longnick','set_diy_online_status','set_qzone_profile'])expect(profileParams(action,f,'ai')).toEqual({})
+ expect(profileParams('like_qzone',f,'ai')).toEqual({target_uin:'',tid:'',abstime:0})
+ f.uin='60';f.tid='post';f.abstime=1800000000
+ for(const action of ['like_qzone','comment_qzone','qzone_interact'])expect(profileParams(action,f,'ai')).toEqual({target_uin:'60',tid:'post',abstime:1800000000})
+})
+it('最近动态可一键选择并支持头像来源与清理配置',async()=>{
+ const html=await render('set_qq_avatar',true)
+ for(const text of ['测试模式','AI 决策并执行','直接按表单执行','最近看到的好友动态','启用头像候选定期清理','立即清理一次','手工上传'])expect(html).toContain(text)
 })

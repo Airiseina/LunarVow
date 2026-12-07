@@ -205,7 +205,7 @@ func TestProfilePrivacyRecallDelayAndIndependentBreakers(t *testing.T) {
 		t.Fatal("delay", at.Sub(clock))
 	}
 	// The same feed cannot create a second plan, including after restart.
-	if e := f.s.PlanQzoneFeed(f.ctx, napcat.QzoneFeed{Uin: actor, TID: "jazz"}, clock); e != nil {
+	if _, e := f.s.PlanQzoneFeed(f.ctx, napcat.QzoneFeed{Uin: actor, TID: "jazz"}, clock, false); e != nil {
 		t.Fatal(e)
 	}
 	if f.n(`SELECT count(*) FROM bot_profile_actions WHERE source_id=$1 AND ref_tid='jazz'`, f.s.SourceID) != 1 {

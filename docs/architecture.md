@@ -124,14 +124,14 @@ flowchart LR
    - 达到晋升门槛且具长期价值的条目写入 `user_memories(subject='bot_self', visibility='BOT_PUBLIC', visibility_level='chat_shareable', thread_id=NULL, admin_curated=false)`，不自动污染管理员全局知识库（仅支持管理员在面板手动精选晋升）。
    - 管理员可在面板热调四项见闻条数参数：单次自主上网带回条数（`surf_items_per_run`）、主动发言参考条数（`chat_context_limit`）、形象空间参考条数（`profile_context_limit`）与每日外部见闻主动分享上限（`external_event_daily_limit`）。
 2. **定时自主上网探索（`internal/worker/surf`）**：
-   - 每日在配置作息窗内持久化随机槽位（`bot_surf_runs`），仅基于激活人设与公开 `bot_self` 标签生成搜索词，经 Brave → OpenSERP 检索并严格校验公网 IP 读取前 256 KiB 正文（最多抽取 700 字），失败保留搜索摘录，入库后自动唤醒见闻总结。
+   - 每日在配置作息窗内持久化随机槽位（`bot_surf_runs`），支持管理员在面板热调兴趣模式（`mixed`/`custom_only`/`persona_auto`）、自定义兴趣列表与排除话题，结合当前北京时间年份/季度与近期避重标签生成搜索词；经 Brave → OpenSERP 检索并严格校验公网 IP 读取前 256 KiB 正文（最多抽取 700 字）、公网图片 URL 及发布时间，入库见闻池并做时间比对，同时将上网图片经高门槛视觉审图筛选后沉淀至头像候选库。
 3. **表情包公共池与低频巡视（`internal/worker/sticker`）**：
-   - `origin_asset_key` + `content_sha` 双重去重；自动候选仅保留来源引用，在内存完成下载、保留动画帧清洗与单次 `vision` 鉴图，达标后才落盘 PG/SeaweedFS 公共池；未通过留 30 天拒收指纹；手工收藏豁免自动淘汰。
+   - `origin_asset_key` + `content_sha` 双重去重；自动候选仅保留来源引用，在内存完成下载、保留动画帧清洗与单次 `vision` 鉴图（默认预算 `2048` tokens / `1` 次 / `40s`，外层总超时 `60s`），达标后才落盘 PG/SeaweedFS 公共池；未通过留 30 天拒收指纹；手工收藏豁免自动淘汰。
    - 每日 `03:00–05:00` 按周期执行低频纯文本巡视（单次 `summary` 调用，不下载图片、不重调 `vision`），结合人设、兴趣与使用频次淘汰低质与同质重复素材。
 4. **纯 NapCat 4.18.42 个人形象维护与 QQ 空间（`internal/worker/profile`）**：
-   - 复用 [internal/napcat/client.go](../internal/napcat/client.go) 的 `Client.Send` 直连 9 项原生 Action（`set_qq_avatar`、`set_self_longnick`、`set_qq_profile`、`set_diy_online_status`、`set_qzone_profile`、`send_qzone_msg`、`get_qzone_feeds`、`like_qzone`、`comment_qzone`，参数契约见 [napcat-actions.md](napcat-actions.md)）。
+   - 复用 [internal/napcat/client.go](../internal/napcat/client.go) 的 `Client.Send` 直连原生 Action（`set_qq_avatar`、`set_self_longnick`、`set_qq_profile`、`set_diy_online_status`、`set_qzone_profile`、`send_qzone_msg`、`get_qzone_feeds`、`get_qzone_msg_list`、`like_qzone`、`comment_qzone`，参数契约见 [napcat-actions.md](napcat-actions.md)），各动作拆分独立提示词（说说去总结味、个签独立分享好句、资料由 Bot 自主更新），测试支持 `direct` / `ai` 双模式；全局流零命中时可对最多 5 位 ≥ 60 分好友定点补拉且单人失败不触发熔断。
    - 资料/头像与 QQ 空间分别运行独立协程、短事务锁、模型并发槽、频控账本与**双独立风控熔断器**（明确风控或连续失败 2 次即熔断对应子模块并私聊告警管理员，绝不波及主聊天）。
-   - 头像更换经 `vision` 按人设审美打分 ≥ 7 才执行；好友空间互动仅限当前 QQ 好友且 ≥ 60 分，带可配置随机延迟与已读去重，SQL 层无 `private_only` 分支；成功更换头像、个签或发说说同事务回写 `bot_self` 情景记忆。
+   - 头像候选库独立管理（`bot_profile_assets`，自动收录上限 1–10 张、默认门槛 `avatar_min_score=8`、支持自定义周期定期清理且手工上传豁免）；好友空间互动仅限当前 QQ 好友且 ≥ 60 分，带可配置随机延迟与已读去重，SQL 层无 `private_only` 分支，近 24 小时新动态可复用现有主动私聊开关触发外部事件驱动回访（不受普通防骚扰冷却/挂起阻塞，送达后重置常规冷却）；成功更换头像、个签、个人/空间资料或发说说同事务回写 `bot_self` 情景记忆。
 
 ---
 
@@ -173,9 +173,9 @@ RSI 模块与实时聊天主链路解耦（默认关闭，详见 [rsi.md](rsi.md
 | **4C4G 云服务器** | NapCatQQ 4.18.42（≤ 1 GB）+ Go 核心主进程（≤ 512 MB）+ PostgreSQL 17（≤ 1200 MB）+ 可选 SeaweedFS 3.79（256 MB）+ 可选 OpenSERP `--raw`（128 MB） | 24 小时承载 QQ 聊天、好感度、四层记忆、自主上网、统一日程/节日/主动调度、NapCat 形象与空间维护、17 页管理面板与外部插件网关 |
 | **本地电脑（可选）** | 基于 `sdk/external` 的 **`pull` 模式独立 Go 插件**（如本地热点简报、家庭 IP 采集类插件） | 通过 `pull` 30 秒反向心跳直连云端，**免 FRP 内网穿透、免插件侧配置 LLM API Key**；离线时心跳中断自动跳过零积压，不影响云端核心服务 |
 
-### 6.2 外部插件平台 v2.1 与 `sdk/external`
+### 6.2 外部插件平台 v2.2 与 `sdk/external`
 
 详见 [外部插件协议 v2.1 与纯 Go SDK 规范](plugin-protocol.md) 与 [sdk/external/README.md](../sdk/external/README.md)：
-- **双模接入与细粒度权限**：支持 `pull` / `http` 接入与单插件独立 Scoped Bearer Token；数据库严格分离 Manifest 声明的 `capabilities` 与管理员实授 `granted_capabilities`（`/register` 不可覆盖防自提权），涵盖 `push_forward`、`life_feed`、`profile_write` 与远期预留的 `chat_tool`。
+- **双模接入与细粒度权限**：支持 `pull` / `http` 接入与单插件独立 Scoped Bearer Token；数据库严格分离 Manifest 声明的 `capabilities` 与管理员实授 `granted_capabilities`（`/register` 不可覆盖防自提权），涵盖 `pull_read`、`push_forward`、`life_feed`、`profile_write` 与远期预留的 `chat_tool`。HTTP 插件支持在管理台配置每日最多 6 个北京时间定时自动拉取并转发槽位，由后台每 30 秒原子占位后在事务外调用主程序总结并推送。
 - **动态配置表单与轻量化观测**：支持 `string`/`text`/`int`/`float`/`bool`/`time`/`select`/`secret`/`list`/`object` 完整 Schema、排序、折叠分组与字段级嵌套校验标红；心跳可选上报最近 15 行脱敏日志并在管理台折叠查看。
 - **零第三方依赖 Go SDK（`github.com/Airiseina/LunarVow/sdk/external`）**：内置强类型 Schema Builder、双模 `Runner`、原子命令防重持久化、脱敏环形日志处理器 `RingLogHandler` 与云端能力客户端（`Push` / `ReportLifeFeed` / `RequestProfileAction` / `HasCapability`）。

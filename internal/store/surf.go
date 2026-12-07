@@ -3,11 +3,13 @@ package store
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/jackc/pgx/v5"
 	"lunarvow/internal/task"
 	"math/rand/v2"
+	"strings"
 	"time"
 )
 
@@ -71,12 +73,25 @@ func (s *QQStore) ClaimSurf(ctx context.Context, now time.Time) (int, bool, erro
 	}
 	return slot, true, tx.Commit(ctx)
 }
-func (s *QQStore) SurfTags(ctx context.Context) ([]string, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT DISTINCT tag FROM (SELECT tags FROM bot_life_feeds WHERE source_id=$1 AND state='ready' ORDER BY summarized_at DESC LIMIT 10) f CROSS JOIN LATERAL unnest(tags) tag UNION SELECT fact_key FROM user_memories WHERE source_id=$1 AND subject='bot_self' AND active AND visibility_level='chat_shareable' AND visibility='BOT_PUBLIC' LIMIT 20`, s.SourceID)
+func (s *QQStore) SurfTags(ctx context.Context) (task.SurfContext, error) {
+	cfg, err := s.ScheduleConfig(ctx)
 	if err != nil {
-		return nil, err
+		return task.SurfContext{}, err
 	}
-	return pgx.CollectRows(rows, pgx.RowTo[string])
+	c := task.SurfContext{Mode: cfg.SurfInterestMode, Exclude: cfg.SurfExcludeTopics}
+	rows, err := s.Pool.Query(ctx, `SELECT tag FROM (SELECT tags FROM bot_life_feeds WHERE source_id=$1 ORDER BY created_at DESC,id DESC LIMIT 10) f CROSS JOIN LATERAL unnest(tags) tag`, s.SourceID)
+	if err != nil {
+		return c, err
+	}
+	c.RecentTags, err = pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return c, err
+	}
+	c.Interests = rotateSurfInterests(cfg.SurfInterests, c.RecentTags)
+	if c.Mode == "persona_auto" {
+		c.Interests = nil
+	}
+	return c, nil
 }
 func (s *QQStore) FinishSurf(ctx context.Context, now time.Time, slot int, hits []task.Hit, failed bool) error {
 	tx, err := s.Pool.Begin(ctx)
@@ -86,7 +101,7 @@ func (s *QQStore) FinishSurf(ctx context.Context, now time.Time, slot int, hits 
 	defer tx.Rollback(ctx)
 	for _, h := range hits {
 		key := fmt.Sprintf("surf:%s:%d:%x", dayStart(now).Format("2006-01-02"), slot, sha256.Sum256([]byte(h.URL)))
-		if _, err = tx.Exec(ctx, `INSERT INTO bot_life_feeds(source_id,origin,idempotency_key,kind,title,url,raw_text) VALUES($1,'surf',$2,'article',$3,$4,$5) ON CONFLICT DO NOTHING`, s.SourceID, key, h.Title, h.URL, h.Snippet); err != nil {
+		if _, err = tx.Exec(ctx, `INSERT INTO bot_life_feeds(source_id,origin,idempotency_key,kind,title,url,raw_text,images,occurred_at) VALUES($1,'surf',$2,'article',$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, s.SourceID, key, h.Title, h.URL, h.Snippet, surfImages(h.Images), h.PublishedAt); err != nil {
 			return err
 		}
 	}
@@ -99,4 +114,37 @@ func (s *QQStore) FinishSurf(ctx context.Context, now time.Time, slot int, hits 
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func surfImages(images []string) []byte {
+	if images == nil {
+		images = []string{}
+	}
+	b, _ := json.Marshal(images[:min(6, len(images))])
+	return b
+}
+
+// Prefer unexplored interests, but shuffle within each group so every configured topic can rotate in.
+func rotateSurfInterests(interests, recent []string) []string {
+	fresh, repeated := []string{}, []string{}
+	for _, interest := range interests {
+		needle := strings.ToLower(interest)
+		found := false
+		for _, tag := range recent {
+			tag = strings.ToLower(tag)
+			if needle != "" && tag != "" && (strings.Contains(needle, tag) || strings.Contains(tag, needle)) {
+				found = true
+				break
+			}
+		}
+		if found {
+			repeated = append(repeated, interest)
+		} else {
+			fresh = append(fresh, interest)
+		}
+	}
+	rand.Shuffle(len(fresh), func(i, j int) { fresh[i], fresh[j] = fresh[j], fresh[i] })
+	rand.Shuffle(len(repeated), func(i, j int) { repeated[i], repeated[j] = repeated[j], repeated[i] })
+	ordered := append(fresh, repeated...)
+	return ordered[:min(3, len(ordered))]
 }

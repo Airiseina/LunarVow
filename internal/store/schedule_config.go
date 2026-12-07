@@ -15,6 +15,9 @@ type FestivalConfig struct {
 	AllowMidnight bool   `json:"allow_midnight"`
 }
 type ScheduleConfig struct {
+	SurfInterests        []string         `json:"surf_interests"`
+	SurfInterestMode     string           `json:"surf_interest_mode"`
+	SurfExcludeTopics    []string         `json:"surf_exclude_topics"`
 	FestivalEnabled      bool             `json:"festival_enabled"`
 	FestivalDailyLimit   int              `json:"festival_daily_limit"`
 	Festivals            []FestivalConfig `json:"festivals"`
@@ -42,7 +45,7 @@ func (c GroupOpenConfig) dm() DMConfig {
 	return DMConfig{Enabled: c.Enabled, ActiveStartHour: c.ActiveStartHour, ActiveEndHour: c.ActiveEndHour, Cooldown60Hours: c.Cooldown60Hours, Cooldown80Hours: c.Cooldown80Hours, Cooldown90Hours: c.Cooldown90Hours, JitterMinMinutes: c.JitterMinMinutes, JitterMaxMinutes: c.JitterMaxMinutes, DailyGlobalLimit: c.DailyLimit}
 }
 func readScheduleConfig(ctx context.Context, q taskQuery) (c ScheduleConfig, err error) {
-	err = q.QueryRow(ctx, `SELECT festival_enabled,festival_daily_limit,festivals,reminder_pending_limit,surf_enabled,surf_runs_per_day,surf_items_per_run,surf_window_start,surf_window_end FROM schedule_config`).Scan(&c.FestivalEnabled, &c.FestivalDailyLimit, &c.Festivals, &c.ReminderPendingLimit, &c.SurfEnabled, &c.SurfRunsPerDay, &c.SurfItemsPerRun, &c.SurfWindowStart, &c.SurfWindowEnd)
+	err = q.QueryRow(ctx, `SELECT festival_enabled,festival_daily_limit,festivals,reminder_pending_limit,surf_enabled,surf_runs_per_day,surf_items_per_run,surf_window_start,surf_window_end,surf_interests,surf_interest_mode,surf_exclude_topics FROM schedule_config`).Scan(&c.FestivalEnabled, &c.FestivalDailyLimit, &c.Festivals, &c.ReminderPendingLimit, &c.SurfEnabled, &c.SurfRunsPerDay, &c.SurfItemsPerRun, &c.SurfWindowStart, &c.SurfWindowEnd, &c.SurfInterests, &c.SurfInterestMode, &c.SurfExcludeTopics)
 	return
 }
 func readGroupOpenConfig(ctx context.Context, q taskQuery) (c GroupOpenConfig, err error) {
@@ -56,6 +59,29 @@ func (s *QQStore) GroupOpenConfig(ctx context.Context) (GroupOpenConfig, error) 
 	return readGroupOpenConfig(ctx, s.Pool)
 }
 func (s *QQStore) SaveScheduleConfig(ctx context.Context, c ScheduleConfig) error {
+	if c.SurfInterestMode == "" {
+		c.SurfInterestMode = "mixed"
+	}
+	if c.SurfInterestMode != "mixed" && c.SurfInterestMode != "custom_only" && c.SurfInterestMode != "persona_auto" {
+		return InputError("上网兴趣模式无效")
+	}
+	if len(c.SurfInterests) > 30 || len(c.SurfExcludeTopics) > 20 {
+		return InputError("上网兴趣最多30项，排除话题最多20项")
+	}
+	for _, list := range [][]string{c.SurfInterests, c.SurfExcludeTopics} {
+		for _, v := range list {
+			if len([]rune(v)) > 40 {
+				return InputError("单项兴趣或排除话题最多40字")
+			}
+		}
+	}
+	if c.SurfInterests == nil {
+		c.SurfInterests = []string{}
+	}
+	if c.SurfExcludeTopics == nil {
+		c.SurfExcludeTopics = []string{}
+	}
+
 	if c.FestivalDailyLimit < 1 || c.FestivalDailyLimit > 300 || c.ReminderPendingLimit < 1 || c.ReminderPendingLimit > 100 || c.SurfRunsPerDay < 1 || c.SurfRunsPerDay > 24 || c.SurfItemsPerRun < 1 || c.SurfItemsPerRun > 10 || c.SurfWindowStart < 0 || c.SurfWindowStart > 23 || c.SurfWindowEnd < 0 || c.SurfWindowEnd > 24 {
 		return InputError("日程配置范围无效")
 	}
@@ -70,7 +96,7 @@ func (s *QQStore) SaveScheduleConfig(ctx context.Context, c ScheduleConfig) erro
 	if err != nil {
 		return err
 	}
-	_, err = s.Pool.Exec(ctx, `UPDATE schedule_config SET festival_enabled=$1,festival_daily_limit=$2,festivals=$3,reminder_pending_limit=$4,surf_enabled=$5,surf_runs_per_day=$6,surf_items_per_run=$7,surf_window_start=$8,surf_window_end=$9`, c.FestivalEnabled, c.FestivalDailyLimit, raw, c.ReminderPendingLimit, c.SurfEnabled, c.SurfRunsPerDay, c.SurfItemsPerRun, c.SurfWindowStart, c.SurfWindowEnd)
+	_, err = s.Pool.Exec(ctx, `UPDATE schedule_config SET festival_enabled=$1,festival_daily_limit=$2,festivals=$3,reminder_pending_limit=$4,surf_enabled=$5,surf_runs_per_day=$6,surf_items_per_run=$7,surf_window_start=$8,surf_window_end=$9,surf_interests=$10,surf_interest_mode=$11,surf_exclude_topics=$12`, c.FestivalEnabled, c.FestivalDailyLimit, raw, c.ReminderPendingLimit, c.SurfEnabled, c.SurfRunsPerDay, c.SurfItemsPerRun, c.SurfWindowStart, c.SurfWindowEnd, c.SurfInterests, c.SurfInterestMode, c.SurfExcludeTopics)
 	return err
 }
 func (s *QQStore) SaveGroupOpenConfig(ctx context.Context, c GroupOpenConfig) error {

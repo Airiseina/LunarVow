@@ -121,6 +121,11 @@ func (r Runtime) Run(ctx context.Context) {
 	dayDone := make(chan struct{})
 	go func() { defer close(dayDone); scheduler.RunMemoryDay(ctx, ledger, r.Log) }()
 	chatDone := []chan struct{}{nightDone, dayDone}
+	if r.ExternalPlugins != nil {
+		pluginDone := make(chan struct{})
+		chatDone = append(chatDone, pluginDone)
+		go func() { defer close(pluginDone); scheduler.RunPluginSchedules(ctx, r.ExternalPlugins, r.Log) }()
+	}
 	patrolDone := make(chan struct{})
 	chatDone = append(chatDone, patrolDone)
 	go func() { defer close(patrolDone); scheduler.RunStickerPatrol(ctx, ledger, r.Log) }()
@@ -131,7 +136,7 @@ func (r Runtime) Run(ctx context.Context) {
 		scheduler.RunAdminTriggers(ctx, ledger, r.Policy, r.Client.FriendIDs, r.Log)
 	}()
 	if r.Chat != nil {
-		profileWorker := profile.Worker{Repo: ledger, Client: r.Client, Decide: r.Chat.ProfileDecision,
+		profileWorker := profile.Worker{Repo: ledger, Client: r.Client, Decide: r.Chat.ProfileDecision, Wake: r.Signals.WakeProfile,
 			ReviewAvatar: func(call context.Context, image string) (profile.Review, error) {
 				if r.Blobs != nil && r.Blobs.Backend() == "seaweedfs" {
 					blobs := storage.PluginStore(r.Blobs)
@@ -195,7 +200,7 @@ func (r Runtime) Run(ctx context.Context) {
 			if r.ExternalPlugins != nil {
 				pullSources = r.ExternalPlugins
 			}
-			scheduler.RunSurf(c, ledger, surf.Worker{Lookup: r.Lookup, Queries: r.Chat.SurfQueries}, r.Log, scheduler.SurfSignals{Manual: r.Signals.Surf, LifeFeed: r.Signals.WakeLifeFeed, Plugins: pullSources})
+			scheduler.RunSurf(c, ledger, surf.Worker{Lookup: r.Lookup, Queries: r.Chat.SurfQueries}, r.Log, scheduler.SurfSignals{Manual: r.Signals.Surf, LifeFeed: r.Signals.WakeLifeFeed, Plugins: pullSources, ReviewAvatar: r.Chat.ReviewProfileAvatar})
 		}} {
 			done := make(chan struct{})
 			chatDone = append(chatDone, done)
@@ -232,7 +237,7 @@ func (r Runtime) Run(ctx context.Context) {
 			client := diagnostics.NewClient()
 			defer client.CloseIdleConnections()
 			for pause(ctx, 2*time.Second) {
-				call, stop := context.WithTimeout(ctx, 35*time.Second)
+				call, stop := context.WithTimeout(ctx, 60*time.Second)
 				var tagger func(context.Context, string, func(context.Context) bool) (string, error)
 				binding, bindingErr := r.Chat.Active(call)
 				if bindingErr == nil {

@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"lunarvow/internal/task"
 	"slices"
 	"testing"
 )
@@ -26,7 +27,7 @@ func TestSurfQueriesBudgetIsEightHundred(t *testing.T) {
 		}
 		return Result{Text: `["新番资讯"]`}, nil
 	}), Uniform(Target{Provider: "fixture", Model: "summary"}), map[string]bool{"fixture": true})
-	if q, err := g.SurfQueries(t.Context(), nil); err != nil || len(q) != 1 {
+	if q, err := g.SurfQueries(t.Context(), task.SurfContext{}); err != nil || len(q) != 1 {
 		t.Fatal(q, err)
 	}
 }

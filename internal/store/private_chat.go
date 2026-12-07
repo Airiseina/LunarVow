@@ -175,9 +175,10 @@ func (s *QQStore) SchedulePrivateChat(ctx context.Context, p qq.Policy, friends 
  LEFT JOIN LATERAL(SELECT f.* FROM proactive_followups f WHERE f.source_id=r.source_id AND f.actor_id=r.actor_id AND f.state='pending' AND f.due_after<=$3 AND f.expires_at>$3
    AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=f.source_event_id)
    AND (f.source_kind<>'group_spillover' OR EXISTS(SELECT FROM events origin JOIN qq_group_activity g ON g.thread_id=origin.thread_id WHERE origin.id=f.source_event_id AND g.score>=60))
-   ORDER BY f.due_after LIMIT 1) f ON true
+   AND (f.source_kind<>'qzone_feed' OR (SELECT browse_enabled FROM profile_config))
+   ORDER BY (f.source_kind='qzone_feed') DESC,f.due_after LIMIT 1) f ON true
  WHERE r.source_id=$1 AND r.actor_id=ANY($2::text[]) AND r.actor_id<>s.account_id AND mode.enabled
- AND r.score>=60 AND NOT r.proactive_optout AND NOT r.proactive_suspended
+ AND r.score>=60 AND NOT r.proactive_optout AND (NOT r.proactive_suspended OR f.source_kind='qzone_feed')
  AND NOT EXISTS(SELECT FROM events e WHERE e.thread_id=t.id AND (e.chat_pending OR (NOT $5 AND f.id IS NULL AND e.kind='qq_message' AND e.received_at>$3::timestamptz-$6::int*interval '1 hour')))
  AND NOT EXISTS(SELECT FROM turns tr WHERE tr.thread_id=t.id AND tr.status IN ('running','queued'))
  AND NOT EXISTS(SELECT FROM actions a JOIN outbox o ON o.action_id=a.id WHERE a.thread_id=t.id AND o.status IN ('pending','sending'))
@@ -294,8 +295,10 @@ func (s *QQStore) proactiveDMActive(ctx context.Context, q taskQuery, d *QQDeliv
       SELECT 1 FROM events e JOIN qq_dm_mode mode ON mode.source_id=e.source_id
       JOIN qq_relations r ON r.source_id=e.source_id AND r.actor_id=e.actor_id
       WHERE e.id=$1 AND e.source_id=$2 AND e.thread_id=$3 AND e.actor_id=$4 AND e.kind='qq_dm_open'
-      AND (e.proactive_until IS NULL OR e.proactive_until>clock_timestamp()) AND mode.enabled AND e.received_at>=mode.reset_at AND r.score>=60 AND NOT r.proactive_optout AND NOT r.proactive_suspended
+      AND (e.proactive_until IS NULL OR e.proactive_until>clock_timestamp()) AND mode.enabled AND e.received_at>=mode.reset_at AND r.score>=60 AND NOT r.proactive_optout
+      AND (NOT r.proactive_suspended OR EXISTS(SELECT FROM proactive_followups f WHERE f.trigger_event_id=e.id AND f.source_kind='qzone_feed'))
       AND (SELECT enabled FROM proactive_dm_config)
+      AND NOT EXISTS(SELECT FROM proactive_followups f WHERE f.trigger_event_id=e.id AND f.source_kind='qzone_feed' AND NOT (SELECT browse_enabled FROM profile_config))
       AND NOT EXISTS(SELECT FROM proactive_followups f WHERE f.trigger_event_id=e.id AND (f.state='cancelled' OR EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=f.source_event_id)))
       AND NOT EXISTS(SELECT FROM proactive_followups f JOIN events origin ON origin.id=f.source_event_id JOIN qq_group_activity g ON g.thread_id=origin.thread_id WHERE f.trigger_event_id=e.id AND f.source_kind='group_spillover' AND g.score<60)
       AND NOT EXISTS(SELECT 1 FROM events newer WHERE newer.thread_id=e.thread_id AND newer.seq>e.seq AND newer.kind='qq_message')

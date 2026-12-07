@@ -38,6 +38,25 @@ const pullForwardBusy = ref(false)
 const pullForwardOptions = reactive({ max_items: 10, topics: '', dedup_hours: 24 })
 const pullForwardReason = computed(() => !selected.value?.enabled ? '请先启用插件' : !selected.value?.granted_capabilities?.includes('pull_read') ? '请先授予「读取公开素材（pull_read）」能力' : '')
 
+const scheduleBusy=ref(false)
+const schedule=reactive({enabled:false,times:[] as string[],max_items:10,topics:'',dedup_hours:24})
+function syncSchedule(p:any){
+ const opts=p.schedule_options||{}
+ const fallbackTopics=Array.isArray(p.config_values?.topics)?p.config_values.topics:[]
+ const topics=Array.isArray(opts.topics)?opts.topics:fallbackTopics
+ Object.assign(schedule,{enabled:!!p.schedule_enabled,times:[...(p.schedule_times||[])],max_items:opts.max_items||10,topics:topics.join('、'),dedup_hours:opts.dedup_hours||24})
+}
+function addScheduleTime(){if(schedule.times.length<6)schedule.times.push('08:30')}
+async function saveSchedule(){
+ const id=selected.value?.plugin_id;if(!id||scheduleBusy.value)return
+ scheduleBusy.value=true
+ try{
+  await api(`/api/admin/plugins/${encodeURIComponent(id)}/schedule`,{method:'PUT',body:JSON.stringify({schedule_enabled:schedule.enabled,schedule_times:schedule.times,schedule_options:{max_items:Number(schedule.max_items),topics:schedule.topics.split(/[,，、\n]/).map(v=>v.trim()).filter(Boolean),dedup_hours:Number(schedule.dedup_hours)}})})
+  await load();if(selected.value?.plugin_id===id)syncSchedule(selected.value)
+  MessagePlugin.success('定时转发已保存并热生效')
+ }catch(e:any){MessagePlugin.error(e.message)}finally{scheduleBusy.value=false}
+}
+
 async function pullForward() {
   if (!selected.value || pullForwardBusy.value || pullForwardReason.value) return
   const plugin = selected.value
@@ -51,7 +70,7 @@ async function pullForward() {
     if (run.state === 'completed') MessagePlugin.success('素材已总结并推送')
     else MessagePlugin.error(run.error || `推送结果：${run.state}，请查看送达报告`)
     await history(plugin)
-  } catch (e: any) { MessagePlugin.error(e.message) }
+  } catch (e: any) { MessagePlugin.error(e.message);await history(plugin) }
   finally { pullForwardBusy.value = false }
 }
 
@@ -111,6 +130,7 @@ function detail(p: any, tab: 'config' | 'ops' | 'security' | 'delivery' = 'confi
   fieldErrors.value = {}; selected.value = p; detailTab.value = tab
   configValues.value = hydrateConfig(p.config_schema || {}, p.config_values || {})
   syncPullForwardOptions(p, true)
+ syncSchedule(p)
   token.value = ''
   if (tab === 'delivery') void history(p)
 }
@@ -429,6 +449,18 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
         <p v-else class="muted empty-box">该插件尚未声明可配置项（config_schema），升级接入协议 v2 后即可在此动态配置。</p>
       </section>
 
+      <section v-if="selected.mode==='http'" v-show="detailTab==='ops'||detailTab==='delivery'" class="drawer-section plugin-schedule-card">
+        <h3>定时自动拉取并转发（北京时间）</h3>
+        <p class="muted">到点由主程序总结并转发，使用已启用的推送目标；需要插件启用且已授 pull_read。</p>
+        <form @submit.prevent="saveSchedule"><fieldset class="pull-forward-options" :disabled="scheduleBusy">
+          <label>启用定时<t-switch v-model="schedule.enabled" /></label>
+          <label>每日时间点（最多6项）<div v-for="(_,i) in schedule.times" :key="i" class="toolbar"><input v-model="schedule.times[i]" type="time" required /><t-button type="button" size="small" variant="text" @click="schedule.times.splice(i,1)">删除</t-button></div><t-button type="button" size="small" variant="outline" :disabled="schedule.times.length>=6" @click="addScheduleTime">添加时间</t-button></label>
+          <label>默认条数<input v-model.number="schedule.max_items" type="number" min="3" max="20" required /></label>
+          <label class="pull-forward-topics">关注主题<input v-model="schedule.topics" placeholder="动漫, 游戏" /></label>
+          <label>去重策略<select v-model.number="schedule.dedup_hours"><option :value="24">跳过近24小时已推</option><option :value="6">跳过近6小时已推</option><option :value="72">跳过近72小时已推</option><option :value="-1">不去重</option></select></label>
+        </fieldset><p v-if="schedule.enabled && !schedule.times.length" class="muted">已开启定时，请至少添加一个时间点后保存才会自动触发。</p><p class="muted">上次定时执行槽位：{{selected.last_scheduled_slot||'尚无记录'}}</p><t-button type="submit" :loading="scheduleBusy">保存定时设置</t-button></form>
+      </section>
+
       <!-- 分区 2: 运行与操作 -->
       <section v-show="detailTab==='ops'" class="drawer-section">
         <div v-if="selected.mode === 'http'" class="section-intro">
@@ -449,6 +481,7 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
         </div>
         <div class="section-intro">
           <h3>快捷动作</h3>
+          <p v-if="selected.mode==='http'&&selected.granted_capabilities?.includes('pull_read')&&!selected.granted_capabilities?.includes('push_forward')" class="muted">被动采集插件请使用上方「主程序拉取并推送 QQ 合并转发」，插件自身旧式回推动作可能需要额外 Token 或权限。</p>
           <p class="muted">手动触发插件声明的操作（如检测信源连通性、立即执行任务、核对送达状态）。插件需处于「已启用」状态。</p>
         </div>
         <p v-if="!selected.actions?.length" class="muted empty-box">该插件尚未声明可执行动作（actions）。</p>
@@ -866,6 +899,9 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
   .meta-grid { grid-template-columns: 1fr; }
 }
 
+.plugin-schedule-card { padding: 14px; margin-bottom: 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+.plugin-schedule-card h3 { margin: 0; font-size: 15px; }
+.plugin-schedule-card p { margin: 0; font-size: 13px; }
 .pull-forward-options { display: flex; flex-wrap: wrap; gap: 12px; padding: 12px; margin: 0 0 12px; border: 1px solid var(--border); border-radius: 8px; }
 .pull-forward-options label { display: flex; flex-direction: column; gap: 6px; min-width: 120px; }
 .pull-forward-options .pull-forward-topics { flex: 1 1 240px; }

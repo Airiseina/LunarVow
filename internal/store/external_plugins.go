@@ -53,6 +53,8 @@ type ExternalRun struct {
 	FinishedAt     *time.Time       `json:"finished_at"`
 }
 type ExternalPlugin struct {
+	PluginSchedule
+	LastScheduledSlot string `json:"last_scheduled_slot"`
 	ExternalManifest
 	InstallSource       string             `json:"install_source"`
 	RegistryID          *int64             `json:"registry_id"`
@@ -95,14 +97,14 @@ func (s ExternalPlugins) Register(ctx context.Context, m ExternalManifest) (bool
 }
 func (s ExternalPlugins) List(ctx context.Context) ([]ExternalPlugin, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT plugin_id,name,version,description,capabilities,enabled,
- coalesce(last_heartbeat_at>=now()-interval '10 minutes',false),last_heartbeat_at,last_run_at,last_status,last_summary,mode,endpoint_url,repo_url,config_schema,config_values,config_version,actions,fulfills,granted_capabilities,recent_logs,install_source,registry_id,managed_by_runner,installed_runtime FROM external_plugins ORDER BY plugin_id`)
+ coalesce(last_heartbeat_at>=now()-interval '10 minutes',false),last_heartbeat_at,last_run_at,last_status,last_summary,mode,endpoint_url,repo_url,config_schema,config_values,config_version,actions,fulfills,granted_capabilities,recent_logs,install_source,registry_id,managed_by_runner,installed_runtime,schedule_enabled,schedule_times,schedule_options,last_scheduled_slot FROM external_plugins ORDER BY plugin_id`)
 	if err != nil {
 		return nil, err
 	}
 	result := []ExternalPlugin{}
 	for rows.Next() {
 		var p ExternalPlugin
-		if err = rows.Scan(&p.PluginID, &p.Name, &p.Version, &p.Description, &p.Capabilities, &p.Enabled, &p.Online, &p.Heartbeat, &p.LastRun, &p.LastStatus, &p.LastSummary, &p.Mode, &p.EndpointURL, &p.RepoURL, &p.ConfigSchema, &p.ConfigValues, &p.ConfigVersion, &p.Actions, &p.Fulfills, &p.GrantedCapabilities, &p.RecentLogs, &p.InstallSource, &p.RegistryID, &p.ManagedByRunner, &p.InstalledRuntime); err != nil {
+		if err = rows.Scan(&p.PluginID, &p.Name, &p.Version, &p.Description, &p.Capabilities, &p.Enabled, &p.Online, &p.Heartbeat, &p.LastRun, &p.LastStatus, &p.LastSummary, &p.Mode, &p.EndpointURL, &p.RepoURL, &p.ConfigSchema, &p.ConfigValues, &p.ConfigVersion, &p.Actions, &p.Fulfills, &p.GrantedCapabilities, &p.RecentLogs, &p.InstallSource, &p.RegistryID, &p.ManagedByRunner, &p.InstalledRuntime, &p.ScheduleEnabled, &p.ScheduleTimes, &p.ScheduleOptions, &p.LastScheduledSlot); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -261,4 +263,21 @@ func pluginFulfills(m ExternalManifest) []byte {
 	}
 	raw, _ := json.Marshal(m.Fulfills)
 	return raw
+}
+
+// RecordFailedPluginRun records pre-send failures even if a hot switch was changed during remote IO.
+func (s ExternalPlugins) RecordFailedPluginRun(ctx context.Context, id string, r ExternalRun) (ExternalRun, error) {
+	tx, e := s.Pool.Begin(ctx)
+	if e != nil {
+		return r, e
+	}
+	defer tx.Rollback(ctx)
+	e = tx.QueryRow(ctx, `INSERT INTO external_plugin_runs(source_id,plugin_id,trigger_kind,idempotency_key,title,item_count,summary_json,delivery_report,state,error,finished_at) VALUES($1,$2,$3,$4,$5,0,'{}','[]','failed',$6,now()) RETURNING id,state,created_at,finished_at`, s.SourceID, id, r.TriggerKind, r.IdempotencyKey, r.Title, r.Error).Scan(&r.ID, &r.State, &r.CreatedAt, &r.FinishedAt)
+	if e != nil {
+		return r, e
+	}
+	if _, e = tx.Exec(ctx, `UPDATE external_plugins SET last_run_at=now(),last_status='failed',last_summary=$2,updated_at=now() WHERE plugin_id=$1`, id, r.Error); e != nil {
+		return r, e
+	}
+	return r, tx.Commit(ctx)
 }

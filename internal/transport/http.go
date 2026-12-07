@@ -80,8 +80,12 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 		if c.Request.URL.Path == "/api/admin/plugin-store/sync" || c.Request.URL.Path == "/api/admin/plugin-store/prepare" {
 			timeout = 30 * time.Second
 		}
-		if c.Request.URL.Path == "/api/admin/plugin-store/confirm" || (strings.HasPrefix(c.Request.URL.Path, "/api/admin/plugins/") && (strings.HasSuffix(c.Request.URL.Path, "/upgrade") || strings.HasSuffix(c.Request.URL.Path, "/pull-forward"))) {
+		if c.Request.URL.Path == "/api/admin/plugin-store/confirm" || (strings.HasPrefix(c.Request.URL.Path, "/api/admin/plugins/") && strings.HasSuffix(c.Request.URL.Path, "/upgrade")) {
 			timeout = 90 * time.Second
+			_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(timeout))
+		}
+		if strings.HasPrefix(c.Request.URL.Path, "/api/admin/plugins/") && (strings.HasSuffix(c.Request.URL.Path, "/pull-forward") || strings.Contains(c.Request.URL.Path, "/actions/")) {
+			timeout = 180 * time.Second
 			_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(timeout))
 		}
 		ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)

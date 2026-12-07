@@ -24,7 +24,7 @@ const captureAllowed = `m.platform_ref->>'type'='image'
 type stickerTagger func(context.Context, string, func(context.Context) bool) (string, error)
 
 func (s *QQStore) EvaluateAndCaptureSticker(ctx context.Context, download func(context.Context, qq.Segment) ([]byte, error), tagger stickerTagger) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	var id, revision int64
 	var attempt int
@@ -33,7 +33,7 @@ func (s *QQStore) EvaluateAndCaptureSticker(ctx context.Context, download func(c
 	err := s.Pool.QueryRow(ctx, `WITH next AS (
  SELECT m.id FROM qq_media_items m WHERE m.source_id=$1 AND m.capture_after<=now() AND m.capture_attempts<3 AND `+captureAllowed+`
  AND (m.is_manual OR ($2 AND `+dailyAutoStickerCount+`<(SELECT daily_auto_limit FROM sticker_global_config))) ORDER BY m.capture_after,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED)
- UPDATE qq_media_items m SET capture_attempts=m.capture_attempts+1,capture_after=now()+interval '1 minute' FROM next WHERE next.id=m.id
+ UPDATE qq_media_items m SET capture_attempts=m.capture_attempts+1,capture_after=now()+interval '90 seconds' FROM next WHERE next.id=m.id
  RETURNING m.id,m.revision,m.capture_attempts,m.platform_ref,m.is_manual`, s.SourceID, tagger != nil).Scan(&id, &revision, &attempt, &data, &manual)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil

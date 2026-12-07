@@ -74,7 +74,7 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		if !eligible {
 			return nil, nil
 		}
-		if err = s.Pool.QueryRow(ctx, `SELECT coalesce((SELECT '回访主题：'||topic||'。由头：'||context_summary FROM proactive_followups f WHERE f.source_id=$1 AND f.actor_id=$2 AND f.trigger_event_id=$3 AND f.expires_at>now() AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=f.source_event_id)), '')`, s.SourceID, scope.Actor, t.Event).Scan(&followup); err != nil {
+		if err = s.Pool.QueryRow(ctx, `SELECT coalesce((SELECT CASE WHEN source_kind='qzone_feed' THEN '你刚才刷 QQ 空间看到对方不久前发了条动态（'||context_summary||'），顺口自然地发条私聊聊两句，像朋友随手刷到那样轻松，不要像刻意监控或逐字复述原文。' ELSE '回访主题：'||topic||'。由头：'||context_summary END FROM proactive_followups f WHERE f.source_id=$1 AND f.actor_id=$2 AND f.trigger_event_id=$3 AND f.expires_at>now() AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=f.source_event_id)), '')`, s.SourceID, scope.Actor, t.Event).Scan(&followup); err != nil {
 			return nil, err
 		}
 		add("turn_state", "runtime", "system_data", "主动私聊发起。"+followup)

@@ -177,7 +177,7 @@ func (c *Client) serveSession(ctx context.Context, conn *websocket.Conn, handle 
 	s := &session{conn: conn, ctx: sessionCtx, pending: map[string]chan Response{}}
 	conn.SetReadLimit(128 << 10)
 	if c.FriendDiscovery {
-		conn.SetReadLimit(1 << 20)
+		conn.SetReadLimit(4 << 20)
 	}
 	c.mu.Lock()
 	c.current = s
@@ -487,7 +487,7 @@ func (c *Client) requestTimeout(action string) time.Duration {
 	switch action {
 	case "send_private_forward_msg", "send_group_forward_msg":
 		return 30 * time.Second
-	case "set_qq_avatar", "send_qzone_msg", "comment_qzone", "get_qzone_feeds":
+	case "set_qq_avatar", "send_qzone_msg", "comment_qzone", "get_qzone_feeds", "get_qzone_msg_list", "like_qzone", "set_qq_profile", "set_self_longnick", "set_qzone_profile", "set_diy_online_status":
 		return max(c.Timeout, 30*time.Second)
 	}
 	return c.Timeout

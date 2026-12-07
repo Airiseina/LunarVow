@@ -1,10 +1,12 @@
 package napcat
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -105,6 +107,7 @@ type QzoneLikeParams struct {
 	Abstime   int64  `json:"abstime"`
 }
 type QzoneCommentParams struct {
+	Abstime    int64    `json:"abstime"`
 	TID        string   `json:"tid"`
 	TargetUin  string   `json:"target_uin"`
 	Content    string   `json:"content"`
@@ -123,29 +126,188 @@ type QzoneFeed struct {
 }
 
 func (f *QzoneFeed) UnmarshalJSON(raw []byte) error {
-	type feed QzoneFeed
-	var v struct {
-		feed
-		TargetUin qq.ID `json:"target_uin"`
-		Time      int64 `json:"time"`
-	}
-	if err := json.Unmarshal(raw, &v); err != nil {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
 		return err
 	}
-	*f = QzoneFeed(v.feed)
-	if f.Uin == "" {
-		f.Uin = v.TargetUin
+	if fields == nil {
+		return errors.New("invalid qzone feed")
 	}
-	if f.Abstime == 0 {
-		f.Abstime = v.Time
+	*f = QzoneFeed{}
+	value := func(keys ...string) json.RawMessage {
+		for _, k := range keys {
+			if v := fields[k]; len(v) > 0 && string(v) != "null" && string(v) != `""` {
+				return v
+			}
+		}
+		return nil
+	}
+	owner := value("uin", "target_uin", "user_id", "opuin", "hostuin")
+	if owner == nil {
+		var user struct {
+			Uin    json.RawMessage `json:"uin"`
+			UserID json.RawMessage `json:"user_id"`
+		}
+		_ = json.Unmarshal(fields["user"], &user)
+		for _, candidate := range []json.RawMessage{user.Uin, user.UserID} {
+			trimmed := bytes.TrimSpace(candidate)
+			if len(trimmed) > 0 && string(trimmed) != "null" && string(trimmed) != `""` {
+				owner = trimmed
+				break
+			}
+		}
+	}
+	if owner != nil {
+		if err := json.Unmarshal(owner, &f.Uin); err != nil {
+			return err
+		}
+	}
+	if v := value("tid", "cellid", "cell_id", "key", "feed_id"); v != nil {
+		if json.Unmarshal(v, &f.TID) != nil {
+			var n json.Number
+			if err := json.Unmarshal(v, &n); err != nil {
+				return err
+			}
+			f.TID = n.String()
+		}
+	}
+	if v := value("content", "text", "summary"); v != nil {
+		if err := json.Unmarshal(v, &f.Content); err != nil {
+			return err
+		}
+	}
+	for _, key := range []string{"abstime", "created_time", "createtime", "create_time", "createTime", "time"} {
+		if v := value(key); v != nil {
+			if ts := qzoneTimestamp(v); ts > 0 {
+				f.Abstime = ts
+				break
+			}
+		}
+	}
+	if v := value("images", "pics", "pic"); v != nil {
+		var items []json.RawMessage
+		if json.Unmarshal(v, &items) == nil {
+			for _, item := range items {
+				var img string
+				if json.Unmarshal(item, &img) != nil {
+					var obj map[string]json.RawMessage
+					if json.Unmarshal(item, &obj) != nil {
+						continue
+					}
+					for _, key := range []string{"url", "url1", "url2", "smallurl", "pic_url"} {
+						if json.Unmarshal(obj[key], &img) == nil && img != "" {
+							break
+						}
+					}
+				}
+				if img != "" {
+					f.Images = append(f.Images, img)
+				}
+			}
+		}
 	}
 	return nil
+}
+func qzoneTimestamp(raw json.RawMessage) int64 {
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		text = string(raw)
+	}
+	text = strings.TrimSpace(text)
+	if n, e := strconv.ParseInt(text, 10, 64); e == nil {
+		if n > 1e12 {
+			n /= 1000
+		}
+		return n
+	}
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05", "2006-01-02 15:04", "2006/01/02 15:04:05", "2006/01/02 15:04", "2006-01-02"} {
+		if t, e := time.ParseInLocation(layout, text, time.FixedZone("Asia/Shanghai", 8*3600)); e == nil {
+			return t.Unix()
+		}
+	}
+	// Relative or otherwise unknown dates must not be invented from today's date.
+	return 0
 }
 
 type QzoneFeeds struct {
 	Feeds      []QzoneFeed `json:"feeds"`
 	HasMore    bool        `json:"has_more"`
 	NextCursor string      `json:"next_cursor"`
+	Skipped    int         `json:"-"`
+}
+
+func (f *QzoneFeeds) UnmarshalJSON(raw []byte) error {
+	*f = QzoneFeeds{Feeds: []QzoneFeed{}}
+	var items []json.RawMessage
+	found := false
+	for range 2 {
+		raw = bytes.TrimSpace(raw)
+		if len(raw) > 0 && raw[0] == '[' {
+			if json.Unmarshal(raw, &items) == nil {
+				found = true
+			}
+			break
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return err
+		}
+		_ = json.Unmarshal(fields["has_more"], &f.HasMore)
+		_ = json.Unmarshal(fields["next_cursor"], &f.NextCursor)
+		nullList := false
+		for _, key := range []string{"feeds", "items", "list", "msglist"} {
+			v, exists := fields[key]
+			if !exists {
+				continue
+			}
+			trimmed := bytes.TrimSpace(v)
+			if string(trimmed) == "null" {
+				nullList = true
+				continue
+			}
+			if len(trimmed) > 0 && json.Unmarshal(trimmed, &items) == nil {
+				found = true
+				break
+			}
+		}
+		if !found && nullList {
+			found = true
+		}
+		if found {
+			break
+		}
+		raw = fields["data"]
+		if len(raw) == 0 {
+			break
+		}
+	}
+	if !found {
+		return errors.New("qzone_feed_list_missing")
+	}
+	for _, item := range items {
+		var feed QzoneFeed
+		if json.Unmarshal(item, &feed) != nil {
+			f.Skipped++
+			continue
+		}
+		f.Feeds = append(f.Feeds, feed)
+	}
+	return nil
+}
+
+type QzoneMsgListParams struct {
+	TargetUin string `json:"target_uin"`
+	Pos       int    `json:"pos"`
+	Num       int    `json:"num"`
+}
+
+func (c *Client) GetQzoneMsgList(ctx context.Context, p QzoneMsgListParams, echo string) (QzoneFeeds, error) {
+	raw, e := CallAction(ctx, c, "get_qzone_msg_list", p, echo)
+	var out QzoneFeeds
+	if e == nil {
+		e = json.Unmarshal(raw, &out)
+	}
+	return out, e
 }
 
 func (c *Client) SetQQAvatar(ctx context.Context, p AvatarParams, echo string) error {

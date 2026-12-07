@@ -74,7 +74,7 @@ func TestSurfPluginPullAndIngestBudgetsAreIndependent(t *testing.T) {
 				defer cancel()
 				f := &timedSurfPlugins{t: t, firstTimeout: firstTimeout, pullContexts: map[string]context.Context{}}
 				var logs bytes.Buffer
-				_, added, err := collectSurfMaterials(ctx, surf.Worker{}, f, nil, 2, slog.New(slog.NewTextHandler(&logs, nil)))
+				_, added, err := collectSurfMaterials(ctx, surf.Worker{}, f, task.SurfContext{}, 2, slog.New(slog.NewTextHandler(&logs, nil)))
 				want := 2
 				if firstTimeout {
 					want = 1
@@ -113,11 +113,11 @@ func TestSurfPluginOfflineFallsBackWithoutLeakingErrors(t *testing.T) {
 		var logs bytes.Buffer
 		log := slog.New(slog.NewTextHandler(&logs, nil))
 		searches := 0
-		w := surf.Worker{Queries: func(context.Context, []string) ([]string, error) { return []string{"AI"}, nil }, Lookup: surfLookup(func(context.Context, string) ([]task.Hit, error) {
+		w := surf.Worker{Queries: func(context.Context, task.SurfContext) ([]string, error) { return []string{"AI"}, nil }, Lookup: surfLookup(func(context.Context, string) ([]task.Hit, error) {
 			searches++
 			return []task.Hit{{Title: "fallback", URL: "http://127.0.0.1/article", Snippet: "public"}}, nil
 		})}
-		hits, n, err := collectSurfMaterials(t.Context(), w, f, []string{"AI"}, 2, log)
+		hits, n, err := collectSurfMaterials(t.Context(), w, f, task.SurfContext{Interests: []string{"AI"}}, 2, log)
 		want := 1
 		if fail {
 			want = 0

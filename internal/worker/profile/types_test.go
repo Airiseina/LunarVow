@@ -6,7 +6,7 @@ import (
 )
 
 func TestConfigAllowsAdministratorTuningAndReportsField(t *testing.T) {
-	c := Config{AvatarHours: 1, LongNickHours: 1, OnlineHours: 1, QQProfileHours: 1, QzoneProfileHours: 1,
+	c := Config{AvatarPoolMax: 10, AvatarMinScore: 8, AvatarCleanupDays: 30, AvatarHours: 1, LongNickHours: 1, OnlineHours: 1, QQProfileHours: 1, QzoneProfileHours: 1,
 		PostDailyLimit: 10, LikeDailyLimit: 50, CommentDailyLimit: 20, DelayMinMinutes: 0, DelayMaxMinutes: 120,
 		ActiveStartHour: 23, ActiveEndHour: 9}
 	if err := c.Validate(); err != nil {

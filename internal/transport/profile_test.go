@@ -177,3 +177,20 @@ func TestManualSurfRequiresSearchAndQueuesWithoutDatabaseWork(t *testing.T) {
 		t.Fatal(w.Code)
 	}
 }
+
+func (f *profileAdminFixture) ProfileActions(context.Context) ([]profile.Action, error) {
+	return []profile.Action{}, nil
+}
+func (f *profileAdminFixture) RecentQzoneFeeds(context.Context) ([]store.SeenQzoneFeed, error) {
+	return []store.SeenQzoneFeed{{Target: "60", TID: "post", Content: "通关了", Abstime: 1800000000}}, nil
+}
+func TestProfileReadIncludesSeenPublicFeeds(t *testing.T) {
+	f := &profileAdminFixture{}
+	r := gin.New()
+	registerProfileRoutes(r.Group("/api/admin"), func(*gin.Context) profileAdminRepository { return f }, nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest("GET", "/api/admin/profile", nil))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"recent_feeds"`) || !strings.Contains(w.Body.String(), `"abstime":1800000000`) {
+		t.Fatal(w.Code, w.Body.String())
+	}
+}

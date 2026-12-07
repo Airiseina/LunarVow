@@ -67,9 +67,10 @@ func (s *QQStore) saveFollowup(ctx context.Context, tx pgx.Tx, x *Extraction) er
 func (s *QQStore) recordProactiveDelivery(ctx context.Context, tx pgx.Tx, action string) error {
 	var actor string
 	var score int
-	err := tx.QueryRow(ctx, `SELECT r.actor_id,r.score FROM actions a JOIN events e ON e.id=a.event_id JOIN qq_relations r ON r.source_id=e.source_id AND r.actor_id=e.actor_id
+	var qzone bool
+	err := tx.QueryRow(ctx, `SELECT r.actor_id,r.score,EXISTS(SELECT FROM proactive_followups f WHERE f.trigger_event_id=e.id AND f.source_kind='qzone_feed') FROM actions a JOIN events e ON e.id=a.event_id JOIN qq_relations r ON r.source_id=e.source_id AND r.actor_id=e.actor_id
  WHERE a.id=$1 AND a.source_id=$2 AND a.qq_proactive='dm' AND (e.kind='qq_dm_open' OR EXISTS(SELECT FROM bot_schedules b WHERE b.id=e.schedule_id AND b.kind='external_event' AND b.target_kind='dm'))
- AND NOT EXISTS(SELECT FROM events newer WHERE newer.thread_id=e.thread_id AND newer.seq>e.seq AND newer.kind='qq_message') FOR UPDATE OF r`, action, s.SourceID).Scan(&actor, &score)
+ AND NOT EXISTS(SELECT FROM events newer WHERE newer.thread_id=e.thread_id AND newer.seq>e.seq AND newer.kind='qq_message') FOR UPDATE OF r`, action, s.SourceID).Scan(&actor, &score, &qzone)
 	if err == pgx.ErrNoRows {
 		return nil
 	}
@@ -78,6 +79,10 @@ func (s *QQStore) recordProactiveDelivery(ctx context.Context, tx pgx.Tx, action
 	}
 	cfg, err := readDMConfig(ctx, tx)
 	if err != nil {
+		return err
+	}
+	if qzone {
+		_, err = tx.Exec(ctx, `UPDATE qq_relations SET next_proactive_after=$3 WHERE source_id=$1 AND actor_id=$2`, s.SourceID, actor, time.Now().Add(cfg.base(score)+cfg.jitter()))
 		return err
 	}
 	_, err = tx.Exec(ctx, `UPDATE qq_relations SET unanswered_proactive_count=unanswered_proactive_count+1,

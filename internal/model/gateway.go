@@ -136,6 +136,9 @@ type Gateway struct {
 
 // Budgets can be partially specified; zero fields retain the standard defaults.
 type Budgets struct {
+	StickerVisionMaxTokens   int
+	StickerVisionAttempts    int
+	StickerVisionTimeout     time.Duration
 	CriticMaxTokens          int
 	CriticTimeout            time.Duration
 	ChatMaxTokens            int
@@ -146,6 +149,15 @@ type Budgets struct {
 }
 
 func (b Budgets) defaults() Budgets {
+	if b.StickerVisionMaxTokens == 0 {
+		b.StickerVisionMaxTokens = 2048
+	}
+	if b.StickerVisionAttempts == 0 {
+		b.StickerVisionAttempts = 1
+	}
+	if b.StickerVisionTimeout == 0 {
+		b.StickerVisionTimeout = 40 * time.Second
+	}
 	if b.ChatMaxTokens == 0 {
 		b.ChatMaxTokens = 2048
 	}
@@ -347,7 +359,7 @@ func (g *Gateway) StickerTag(ctx context.Context, image string, permitted func(c
 	}
 	prompt += "\n当前公开兴趣：" + string(data)
 	result, err := g.generate(ctx, Call{Revision: r.ID, Role: "vision", Purpose: "vision",
-		Target: target, Personality: persona.Version}, []Message{{Role: "system", Kind: "system", Text: prompt}, {Role: "user", Kind: "context", Text: prompts.VisionUser, ImageData: image}}, 384, 1, 8*time.Second, permitted)
+		Target: target, Personality: persona.Version}, []Message{{Role: "system", Kind: "system", Text: prompt}, {Role: "user", Kind: "context", Text: prompts.VisionUser, ImageData: image}}, g.Budgets.defaults().StickerVisionMaxTokens, g.Budgets.defaults().StickerVisionAttempts, g.Budgets.defaults().StickerVisionTimeout, permitted)
 	return result.Text, err
 }
 func (g *Gateway) ExtractNote(ctx context.Context, event, source string, permitted func(context.Context) bool) (memory.Note, bool, error) {

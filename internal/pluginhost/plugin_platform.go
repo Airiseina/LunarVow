@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -244,12 +246,19 @@ func (s *ExternalService) PluginAction(ctx context.Context, id, action string, p
 			Result string `json:"result"`
 		}
 		callErr := s.httpPlugin(ctx, p.EndpointURL, p.EndpointToken, http.MethodPost, "actions/"+url.PathEscape(action), map[string]any{"command_id": cid, "payload": payload}, &reply)
-		state, result := "completed", reply.Result
+		state, result := "completed", pluginDiagnostic(reply.Result)
 		if callErr != nil {
-			state, result = "failed", "HTTP 插件调用失败"
+			state, result = "failed", pluginDiagnostic(callErr.Error())
 		}
 		if reply.State == "failed" {
 			state = "failed"
+			if callErr == nil {
+				message := result
+				if message == "" {
+					message = "插件动作执行失败"
+				}
+				callErr = &PluginHTTPError{Message: message}
+			}
 		}
 		save, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer stop()
@@ -283,7 +292,11 @@ func (s *ExternalService) httpPlugin(ctx context.Context, base, token, method, p
 			return err
 		}
 	}
-	work, stop := context.WithTimeout(ctx, 20*time.Second)
+	timeout := 20 * time.Second
+	if path == "pull" || strings.HasPrefix(path, "actions/") {
+		timeout = 55 * time.Second
+	}
+	work, stop := context.WithTimeout(ctx, timeout)
 	defer stop()
 	req, err := http.NewRequestWithContext(work, method, endpoint, bytes.NewReader(body))
 	if err != nil {
@@ -297,20 +310,54 @@ func (s *ExternalService) httpPlugin(ctx context.Context, base, token, method, p
 	}
 	client := s.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = &http.Client{}
+	}
+	if token != "" {
+		trace.RegisterSecret(token)
 	}
 	response, err := client.Do(req)
 	if err != nil {
-		return errors.New("无法连接插件服务")
+		return pluginNetworkError(work, err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return errors.New("插件服务返回 HTTP " + strconv.Itoa(response.StatusCode))
+		raw, e := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+		if e != nil {
+			return pluginNetworkError(work, e)
+		}
+		message := "插件服务返回 HTTP " + strconv.Itoa(response.StatusCode)
+		detail := ""
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(raw, &fields) == nil {
+			for _, key := range []string{"error", "message", "result"} {
+				var value string
+				if json.Unmarshal(fields[key], &value) != nil {
+					var nested struct {
+						Message string `json:"message"`
+					}
+					_ = json.Unmarshal(fields[key], &nested)
+					value = nested.Message
+				}
+				if strings.TrimSpace(value) != "" {
+					detail = pluginDiagnostic(value)
+					break
+				}
+			}
+		} else if trimmed := strings.TrimSpace(string(raw)); trimmed != "" && !strings.HasPrefix(trimmed, "<") {
+			detail = pluginDiagnostic(trimmed)
+		}
+		if detail != "" {
+			message += "：" + detail
+		}
+		return &PluginHTTPError{Message: message}
 	}
 	if output != nil {
 		raw, err := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
-		if err != nil || len(raw) > 1<<20 || json.Unmarshal(raw, output) != nil {
-			return errors.New("插件响应不是有效 JSON 或超过 1 MiB")
+		if err != nil {
+			return pluginNetworkError(work, err)
+		}
+		if len(raw) > 1<<20 || json.Unmarshal(raw, output) != nil {
+			return &PluginHTTPError{Message: "插件响应不是有效 JSON 或超过 1 MiB"}
 		}
 	}
 	return nil
@@ -368,4 +415,28 @@ func registerConfigSecrets(schema map[string]store.PluginField, values map[strin
 			}
 		}
 	}
+}
+
+type PluginHTTPError struct {
+	Message string
+	Cause   error
+}
+
+func (e *PluginHTTPError) Error() string { return e.Message }
+func (e *PluginHTTPError) Unwrap() error { return e.Cause }
+func pluginNetworkError(ctx context.Context, cause error) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || os.IsTimeout(cause) {
+		return &PluginHTTPError{Message: "插件响应超时", Cause: cause}
+	}
+	return &PluginHTTPError{Message: "无法连接插件服务", Cause: cause}
+}
+
+var pluginCookieHeader = regexp.MustCompile(`(?i)(\b(?:cookie|set-cookie|authorization)\s*[:=]\s*)[^\r\n]+`)
+var pluginCredentialValue = regexp.MustCompile(`(?i)(\b(?:cookie|set-cookie|authorization|api_key|access_token|token|password|secret)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)`)
+
+func pluginDiagnostic(text string) string {
+	text = trace.Redact(text)
+	text = pluginCookieHeader.ReplaceAllString(text, "${1}[凭据已隐藏]")
+	text = pluginCredentialValue.ReplaceAllString(text, "${1}[凭据已隐藏]")
+	return pullText(text, 300)
 }

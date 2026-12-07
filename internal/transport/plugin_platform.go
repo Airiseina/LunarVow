@@ -90,6 +90,13 @@ func registerPluginPlatformAdmin(admin *gin.RouterGroup, s *pluginhost.ExternalS
 		}
 		pluginResult(c, gin.H{"config_version": version}, err)
 	})
+	admin.PUT("/plugins/:id/schedule", func(c *gin.Context) {
+		var in store.PluginSchedule
+		if !apiInput(c, &in) {
+			return
+		}
+		pluginResult(c, gin.H{"saved": true}, s.SavePluginSchedule(c.Request.Context(), c.Param("id"), in))
+	})
 	admin.POST("/plugins/:id/pull-forward", func(c *gin.Context) {
 		var opts pluginhost.PullForwardOptions
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)

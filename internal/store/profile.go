@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -25,17 +26,23 @@ func (s *QQStore) AddProfileAsset(ctx context.Context, data []byte) (int64, erro
 		return 0, InputError(err.Error())
 	}
 	var id int64
-	err := s.Pool.QueryRow(ctx, `INSERT INTO bot_profile_assets(source_id,data) VALUES($1,$2) RETURNING id`, s.SourceID, data).Scan(&id)
+	err := s.Pool.QueryRow(ctx, `INSERT INTO bot_profile_assets(source_id,data,content_sha) VALUES($1,$2,$3) ON CONFLICT(source_id,content_sha) WHERE content_sha<>'' DO UPDATE SET origin='admin' RETURNING id`, s.SourceID, data, fmt.Sprintf("%x", sha256.Sum256(data))).Scan(&id)
 	return id, err
 }
 
 type ProfileAsset struct {
-	ID        int64     `json:"id"`
-	CreatedAt time.Time `json:"created_at"`
+	Origin         string     `json:"origin"`
+	Score          int        `json:"taste_score"`
+	Description    string     `json:"description"`
+	SourceURL      string     `json:"source_url"`
+	UsedAt         *time.Time `json:"used_at"`
+	LastReviewedAt *time.Time `json:"last_reviewed_at"`
+	ID             int64      `json:"id"`
+	CreatedAt      time.Time  `json:"created_at"`
 }
 
 func (s *QQStore) ProfileAssets(ctx context.Context) ([]ProfileAsset, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT id,created_at FROM bot_profile_assets WHERE source_id=$1 ORDER BY id DESC LIMIT 100`, s.SourceID)
+	rows, err := s.Pool.Query(ctx, `SELECT origin,taste_score,description,source_url,used_at,last_reviewed_at,id,created_at FROM bot_profile_assets WHERE source_id=$1 ORDER BY id DESC LIMIT 100`, s.SourceID)
 	if err != nil {
 		return nil, err
 	}
@@ -47,26 +54,42 @@ func (s *QQStore) ProfileAssetImage(ctx context.Context, id int64) ([]byte, erro
 	return data, err
 }
 func (s *QQStore) TestProfile(ctx context.Context, r profile.Request) (int64, error) {
-	params := strings.TrimSpace(string(r.Params))
-	var object map[string]json.RawMessage
-	empty := params == "" || params == "null" || json.Unmarshal([]byte(params), &object) == nil && len(object) == 0 && object != nil
-	if !empty {
-		r, err := normalizeProfileTest(r)
+
+	if profile.Module(r.Action) == "" {
+		return 0, InputError("测试动作无效")
+	}
+	if r.Mode != "" && r.Mode != "ai" && r.Mode != "direct" {
+		return 0, InputError("测试模式无效")
+	}
+	if len(r.Params) == 0 || string(r.Params) == "null" {
+		r.Params = json.RawMessage(`{}`)
+	}
+	if r.Mode == "direct" {
+		if r.Action == "qzone_interact" {
+			return 0, InputError("自主互动请使用AI模式")
+		}
+		normalized, err := profile.Normalize(r)
 		if err != nil {
 			return 0, InputError(err.Error())
 		}
+		return s.enqueueProfile(ctx, normalized, "admin", "")
+	}
+	// An explicit AI mode preserves action-specific options but leaves generation to the worker.
+	if r.Mode == "ai" || r.Action == "qzone_interact" {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(r.Params, &obj) != nil || obj == nil {
+			return 0, InputError("Action参数无效")
+		}
 		return s.enqueueProfile(ctx, r, "admin", "")
 	}
-	switch r.Action {
-	case "set_qq_avatar", "set_self_longnick", "set_diy_online_status", "set_qzone_profile", "send_qzone_msg", "get_qzone_feeds":
-	default:
-		return 0, InputError("该动作需提供参数")
+	if string(r.Params) != "{}" {
+		normalized, err := normalizeProfileTest(r)
+		if err != nil {
+			return 0, InputError(err.Error())
+		}
+		return s.enqueueProfile(ctx, normalized, "admin", "")
 	}
-	var id int64
-	err := s.Pool.QueryRow(ctx, `WITH b AS(SELECT EXISTS(SELECT FROM bot_circuit_breakers WHERE source_id=$1 AND module=$2 AND state='open') AS open)
- INSERT INTO bot_profile_actions(source_id,module,action,origin,payload,dedup_key,state,error_code,done_at)
- SELECT $1,$2,$3,'admin','{}',$4,CASE WHEN open THEN 'skipped' ELSE 'planned' END,CASE WHEN open THEN 'circuit_open' ELSE '' END,CASE WHEN open THEN now() END FROM b RETURNING id`, s.SourceID, profile.Module(r.Action), r.Action, "admin:test:"+rand.Text()).Scan(&id)
-	return id, err
+	return s.enqueueProfile(ctx, r, "admin", "")
 }
 
 // Admin tests may provide post visibility and images while leaving the text to
@@ -101,21 +124,36 @@ func (s *QQStore) SaveProfileConfig(ctx context.Context, c profile.Config) error
 	if err := c.Validate(); err != nil {
 		return InputError(err.Error())
 	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,741))`, s.SourceID); err != nil {
+		return err
+	}
 	raw, _ := json.Marshal(c)
-	_, err := s.Pool.Exec(ctx, `UPDATE profile_config c SET
+	_, err = tx.Exec(ctx, `UPDATE profile_config c SET
  avatar_enabled=v.avatar_enabled,longnick_enabled=v.longnick_enabled,online_enabled=v.online_enabled,qq_profile_enabled=v.qq_profile_enabled,
  qzone_profile_enabled=v.qzone_profile_enabled,post_enabled=v.post_enabled,browse_enabled=v.browse_enabled,like_enabled=v.like_enabled,comment_enabled=v.comment_enabled,
  avatar_hours=v.avatar_hours,longnick_hours=v.longnick_hours,online_hours=v.online_hours,qq_profile_hours=v.qq_profile_hours,qzone_profile_hours=v.qzone_profile_hours,
  post_daily_limit=v.post_daily_limit,like_daily_limit=v.like_daily_limit,comment_daily_limit=v.comment_daily_limit,
- delay_min_minutes=v.delay_min_minutes,delay_max_minutes=v.delay_max_minutes,active_start_hour=v.active_start_hour,active_end_hour=v.active_end_hour
+ delay_min_minutes=v.delay_min_minutes,delay_max_minutes=v.delay_max_minutes,active_start_hour=v.active_start_hour,active_end_hour=v.active_end_hour,
+ avatar_pool_max=v.avatar_pool_max,avatar_min_score=v.avatar_min_score,avatar_cleanup_enabled=v.avatar_cleanup_enabled,avatar_cleanup_days=v.avatar_cleanup_days
  FROM jsonb_populate_record(NULL::profile_config,$1::jsonb) v`, raw)
-	return err
+	if err != nil {
+		return err
+	}
+	if err = s.evictProfileAssets(ctx, tx, c.AvatarPoolMax); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
-const profileColumns = `id,module,action,origin,plugin_id,target_uin,ref_tid,payload_summary,payload,state,error_code,error_text,planned_at,done_at`
+const profileColumns = `mode,id,module,action,origin,plugin_id,target_uin,ref_tid,payload_summary,payload,state,error_code,error_text,planned_at,done_at`
 
 func scanProfile(row pgx.Row) (a profile.Action, err error) {
-	err = row.Scan(&a.ID, &a.Module, &a.Action, &a.Origin, &a.PluginID, &a.TargetUin, &a.RefTID, &a.Summary, &a.Params, &a.State, &a.ErrorCode, &a.ErrorText, &a.PlannedAt, &a.DoneAt)
+	err = row.Scan(&a.Mode, &a.ID, &a.Module, &a.Action, &a.Origin, &a.PluginID, &a.TargetUin, &a.RefTID, &a.Summary, &a.Params, &a.State, &a.ErrorCode, &a.ErrorText, &a.PlannedAt, &a.DoneAt)
 	return
 }
 func (s *QQStore) ProfileActions(ctx context.Context) ([]profile.Action, error) {
@@ -213,11 +251,11 @@ func (s *QQStore) enqueueProfile(ctx context.Context, r profile.Request, origin,
 	}
 	_ = json.Unmarshal(params, &p)
 	at := time.Now()
-	if r.Action == "like_qzone" || r.Action == "comment_qzone" {
+	if origin != "admin" && (r.Action == "like_qzone" || r.Action == "comment_qzone") {
 		at = at.Add(delayProfile(c))
 	}
-	err = tx.QueryRow(ctx, `INSERT INTO bot_profile_actions(source_id,module,action,origin,plugin_id,target_uin,ref_tid,payload_summary,payload,dedup_key,planned_at)
- VALUES($1,$2,$3,$4,NULLIF($5,''),$6,$7,$8,$9,$10,$11) ON CONFLICT(source_id,dedup_key) DO UPDATE SET dedup_key=excluded.dedup_key RETURNING id`, s.SourceID, profile.Module(r.Action), r.Action, origin, plugin, p.Target, p.TID, profileSummary(r.Action, params), params, key, at).Scan(&id)
+	err = tx.QueryRow(ctx, `INSERT INTO bot_profile_actions(source_id,module,action,origin,plugin_id,target_uin,ref_tid,payload_summary,payload,dedup_key,planned_at,mode)
+ VALUES($1,$2,$3,$4,NULLIF($5,''),$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(source_id,dedup_key) DO UPDATE SET dedup_key=excluded.dedup_key RETURNING id`, s.SourceID, profile.Module(r.Action), r.Action, origin, plugin, p.Target, p.TID, profileSummary(r.Action, params), params, key, at, r.Mode).Scan(&id)
 	if err != nil {
 		return 0, err
 	}
@@ -262,7 +300,7 @@ func (s *QQStore) storeProfileImages(ctx context.Context, tx pgx.Tx, raw json.Ra
 			return "", e
 		}
 		var id int64
-		e = tx.QueryRow(ctx, `INSERT INTO bot_profile_assets(source_id,data) VALUES($1,$2) RETURNING id`, s.SourceID, data).Scan(&id)
+		e = tx.QueryRow(ctx, `INSERT INTO bot_profile_assets(source_id,data,content_sha) VALUES($1,$2,$3) ON CONFLICT(source_id,content_sha) WHERE content_sha<>'' DO UPDATE SET origin='admin' RETURNING id`, s.SourceID, data, fmt.Sprintf("%x", sha256.Sum256(data))).Scan(&id)
 		return fmt.Sprintf("profile-asset:%d", id), e
 	}
 	if img, ok := p["file"].(string); ok {
@@ -335,7 +373,7 @@ func (s *QQStore) PlanProfile(ctx context.Context, module string, now time.Time)
 	if !c.InWindow(now) {
 		return nil
 	}
-	for _, action := range []string{"set_qq_avatar", "set_self_longnick", "set_diy_online_status", "set_qzone_profile", "send_qzone_msg", "get_qzone_feeds"} {
+	for _, action := range []string{"set_qq_avatar", "set_self_longnick", "set_qq_profile", "set_diy_online_status", "set_qzone_profile", "send_qzone_msg", "get_qzone_feeds"} {
 		if profile.Module(action) != module {
 			continue
 		}
@@ -394,22 +432,33 @@ func (s *QQStore) ClaimProfile(ctx context.Context, module string, now time.Time
 // ProfileMaterial reads public inspiration and only the target friend's public
 // memory. No chat history or private_only branch exists in this query.
 func (s *QQStore) ProfileMaterial(ctx context.Context, target string) (m profile.Material, err error) {
+	m.ImageHints = map[string]string{}
+	m.AvatarReviews = map[string]profile.Review{}
 	m.Self = []string{}
 	m.Friend = []string{}
 	m.Images = []string{}
-	rows, err := s.Pool.Query(ctx, `SELECT p.id FROM bot_profile_assets p WHERE p.source_id=$1
- AND NOT EXISTS(SELECT FROM bot_profile_actions a WHERE a.source_id=$1 AND a.action='set_qq_avatar' AND a.state='done' AND a.payload->>'file'='profile-asset:'||p.id::text)
- ORDER BY p.id DESC LIMIT 5`, s.SourceID)
+	m.AvatarCandidates = []string{}
+	rows, err := s.Pool.Query(ctx, `SELECT p.id,p.taste_score,p.description,p.origin,(p.used_at IS NULL AND NOT EXISTS(SELECT FROM bot_profile_actions a WHERE a.source_id=$1 AND a.action='set_qq_avatar' AND a.state='done' AND a.payload->>'file'='profile-asset:'||p.id::text)) FROM bot_profile_assets p WHERE p.source_id=$1 ORDER BY p.taste_score DESC,p.id DESC LIMIT 100`, s.SourceID)
 	if err != nil {
 		return m, err
 	}
 	for rows.Next() {
 		var id int64
-		if err = rows.Scan(&id); err != nil {
+		var score int
+		var description, origin string
+		var unused bool
+		if err = rows.Scan(&id, &score, &description, &origin, &unused); err != nil {
 			rows.Close()
 			return m, err
 		}
-		m.Images = append(m.Images, fmt.Sprintf("profile-asset:%d", id))
+		ref := fmt.Sprintf("profile-asset:%d", id)
+		if unused && len(m.AvatarCandidates) < 10 {
+			m.AvatarCandidates = append(m.AvatarCandidates, ref)
+		}
+		m.ImageHints[ref] = description
+		if origin == "surf" {
+			m.AvatarReviews[ref] = profile.Review{Score: score, Description: description}
+		}
 	}
 	err = rows.Err()
 	rows.Close()
@@ -417,8 +466,7 @@ func (s *QQStore) ProfileMaterial(ctx context.Context, target string) (m profile
 		return m, err
 	}
 	rows, err = s.Pool.Query(ctx, `SELECT left(f.summary||' '||f.impression,600),
- ARRAY(SELECT image FROM jsonb_array_elements_text(f.images) AS images(image)
- WHERE NOT EXISTS(SELECT FROM bot_profile_actions a WHERE a.source_id=$1 AND a.action='set_qq_avatar' AND a.state='done' AND a.payload->>'file'=image))
+ ARRAY(SELECT image FROM jsonb_array_elements_text(f.images) AS images(image))
  FROM bot_life_feeds f WHERE f.source_id=$1 AND f.state='ready' AND f.interest_score>=7 ORDER BY f.summarized_at DESC LIMIT (SELECT profile_context_limit FROM life_feed_config)`, s.SourceID)
 	if err != nil {
 		return m, err
@@ -431,6 +479,9 @@ func (s *QQStore) ProfileMaterial(ctx context.Context, target string) (m profile
 			return m, err
 		}
 		m.Self = append(m.Self, text)
+		for _, img := range imgs {
+			m.ImageHints[img] = text
+		}
 		m.Images = append(m.Images, imgs...)
 	}
 	err = rows.Err()
@@ -464,6 +515,36 @@ func (s *QQStore) ProfileMaterial(ctx context.Context, target string) (m profile
 	if err != nil {
 		return m, err
 	}
+
+	m.CurrentProfile = map[string]json.RawMessage{}
+	history, e := s.Pool.Query(ctx, `SELECT action,payload FROM (SELECT action,payload,row_number() OVER(PARTITION BY action ORDER BY done_at DESC,id DESC) AS n FROM bot_profile_actions WHERE source_id=$1 AND state='done') h WHERE n<=5 ORDER BY action,n`, s.SourceID)
+	if e != nil {
+		return m, e
+	}
+	for history.Next() {
+		var action string
+		var payload json.RawMessage
+		if e = history.Scan(&action, &payload); e != nil {
+			break
+		}
+		switch action {
+		case "send_qzone_msg":
+			m.RecentPosts = append(m.RecentPosts, payload)
+		case "set_self_longnick":
+			m.RecentLongnicks = append(m.RecentLongnicks, payload)
+		case "set_qq_profile", "set_qzone_profile", "set_diy_online_status":
+			if m.CurrentProfile[action] == nil {
+				m.CurrentProfile[action] = payload
+			}
+		}
+	}
+	if e == nil {
+		e = history.Err()
+	}
+	history.Close()
+	if e != nil {
+		return m, e
+	}
 	return m, nil
 }
 func (s *QQStore) ProfileMaterialCurrent(ctx context.Context, versions []profile.FactVersion) (bool, error) {
@@ -485,31 +566,50 @@ func (s *QQStore) ProfileFriend(ctx context.Context, target string) (ok bool, er
 	err = s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM qq_relations WHERE source_id=$1 AND actor_id=$2 AND score>=60)`, s.SourceID, target).Scan(&ok)
 	return
 }
-func (s *QQStore) PlanQzoneFeed(ctx context.Context, f napcat.QzoneFeed, now time.Time) error {
-	c, err := s.ProfileConfig(ctx)
-	if err != nil {
-		return err
-	}
+func (s *QQStore) PlanQzoneFeed(ctx context.Context, f napcat.QzoneFeed, now time.Time, immediate bool) (bool, error) {
+	return s.saveQzoneFeed(ctx, f, now, immediate, true)
+}
+
+// RecordQzoneFeed keeps public material for an immediate test without scheduling a second interaction.
+func (s *QQStore) RecordQzoneFeed(ctx context.Context, f napcat.QzoneFeed, now time.Time) (bool, error) {
+	return s.saveQzoneFeed(ctx, f, now, false, false)
+}
+func (s *QQStore) saveQzoneFeed(ctx context.Context, f napcat.QzoneFeed, now time.Time, immediate, plan bool) (bool, error) {
 	if f.TID == "" || !f.Uin.Positive() {
-		return nil
+		return false, nil
+	}
+	at := now
+	if plan && !immediate {
+		c, e := s.ProfileConfig(ctx)
+		if e != nil {
+			return false, e
+		}
+		at = now.Add(delayProfile(c))
 	}
 	raw, _ := json.Marshal(f)
 	target := string(f.Uin)
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback(ctx)
-	tag, err := tx.Exec(ctx, `INSERT INTO qzone_seen(source_id,target_uin,tid,seen_at) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, s.SourceID, target, f.TID, now)
+	tag, err := tx.Exec(ctx, `INSERT INTO qzone_seen(source_id,target_uin,tid,seen_at,content_excerpt,abstime,images_count,images) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING`, s.SourceID, target, f.TID, now, f.Content, f.Abstime, len(f.Images), mustJSONImages(f.Images))
 	if err != nil || tag.RowsAffected() == 0 {
-		return err
+		return false, err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO bot_profile_actions(source_id,module,action,origin,target_uin,ref_tid,payload,payload_summary,planned_at,dedup_key)
- VALUES($1,'qzone','qzone_interact','bot',$2,$3,$4,'好友公开动态',$5,$6) ON CONFLICT DO NOTHING`, s.SourceID, target, f.TID, raw, now.Add(delayProfile(c)), "feed:"+target+":"+f.TID)
+	if !plan {
+		return true, tx.Commit(ctx)
+	}
+	origin, mode := "bot", ""
+	if immediate {
+		origin = "admin"
+		mode = "ai"
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO bot_profile_actions(source_id,module,action,origin,mode,target_uin,ref_tid,payload,payload_summary,planned_at,dedup_key) VALUES($1,'qzone','qzone_interact',$2,$3,$4,$5,$6,'好友公开动态',$7,$8) ON CONFLICT DO NOTHING`, s.SourceID, origin, mode, target, f.TID, raw, at, "feed:"+target+":"+f.TID)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return tx.Commit(ctx)
+	return true, tx.Commit(ctx)
 }
 
 // ReserveProfile rechecks hot switches, grants, the breaker and frequency after
@@ -604,7 +704,7 @@ func (s *QQStore) ReserveProfile(ctx context.Context, a profile.Action, now time
 	if a.Action == "set_qq_avatar" && a.Summary != "" {
 		summary = a.Summary
 	}
-	_, err = tx.Exec(ctx, `UPDATE bot_profile_actions SET action=$2,payload=$3,payload_summary=$4,started_at=$5,error_code='' WHERE id=$1 AND source_id=$6 AND state='running'`, a.ID, a.Action, params, summary, now, s.SourceID)
+	_, err = tx.Exec(ctx, `UPDATE bot_profile_actions SET action=$2,payload=$3,payload_summary=$4,started_at=$5,error_code='',target_uin=coalesce(nullif($7,''),target_uin),ref_tid=coalesce(nullif($8,''),ref_tid) WHERE id=$1 AND source_id=$6 AND state='running'`, a.ID, a.Action, params, summary, now, s.SourceID, a.TargetUin, a.RefTID)
 	if err != nil {
 		return false, err
 	}
@@ -619,7 +719,7 @@ func (s *QQStore) FinishProfile(ctx context.Context, a profile.Action, state, co
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,738))`, s.SourceID+":"+a.Module); err != nil {
 		return false, err
 	}
-	tag, err := tx.Exec(ctx, `UPDATE bot_profile_actions SET state=$3,error_code=$4,error_text=$4,done_at=$5 WHERE id=$1 AND source_id=$2 AND state='running'`, a.ID, s.SourceID, state, code, now)
+	tag, err := tx.Exec(ctx, `UPDATE bot_profile_actions SET state=$3,error_code=$4,error_text=$4,done_at=$5,payload_summary=CASE WHEN $6<>'' AND action IN ('get_qzone_feeds','set_qq_avatar') THEN $6 ELSE payload_summary END WHERE id=$1 AND source_id=$2 AND state='running'`, a.ID, s.SourceID, state, code, now, a.Summary)
 	if err != nil || tag.RowsAffected() == 0 {
 		return false, err
 	}
@@ -650,12 +750,27 @@ func (s *QQStore) FinishProfile(ctx context.Context, a profile.Action, state, co
 			return false, err
 		}
 	}
-	if state == "done" && (a.Action == "set_qq_avatar" || a.Action == "set_self_longnick" || a.Action == "send_qzone_msg") {
+	if state == "done" && (a.Action == "set_qq_avatar" || a.Action == "set_self_longnick" || a.Action == "send_qzone_msg" || a.Action == "set_qq_profile" || a.Action == "set_qzone_profile") {
 		body := profileMemoryBody(a)
 		_, err = tx.Exec(ctx, `INSERT INTO user_memories(source_id,subject,fact_key,body,visibility,visibility_level,thread_id,admin_curated,external_allowed,source_event_id,revision,memory_type)
  VALUES($1,'bot_self',$2,$3,'BOT_PUBLIC','chat_shareable',NULL,false,true,NULL,nextval('memory_version_seq'),'episodic')`, s.SourceID, fmt.Sprintf("形象与空间:%d:%s", a.ID, rand.Text()), body)
 		if err != nil {
 			return false, err
+		}
+	}
+
+	if (state == "done" || state == "skipped" && code == "chose_silence") && a.DMFollowup != nil {
+		if err = s.saveQzoneFollowup(ctx, tx, a, now); err != nil {
+			return false, err
+		}
+	}
+	if state == "done" && a.Action == "set_qq_avatar" {
+		var p napcat.AvatarParams
+		_ = json.Unmarshal(a.Params, &p)
+		if id, e := profile.AssetID(p.File); e == nil {
+			if _, err = tx.Exec(ctx, `UPDATE bot_profile_assets SET used_at=$3 WHERE source_id=$1 AND id=$2`, s.SourceID, id, now); err != nil {
+				return false, err
+			}
 		}
 	}
 	return opened, tx.Commit(ctx)
@@ -675,6 +790,29 @@ func profileMemoryBody(a profile.Action) string {
 			body += "（带了配图）"
 		}
 		return body
+
+	case "set_qq_profile":
+		var p napcat.QQProfileParams
+		_ = json.Unmarshal(a.Params, &p)
+		body := "我更新了QQ个人资料，昵称：" + p.Nickname
+		if p.PersonalNote != nil {
+			body += "，个人说明：" + *p.PersonalNote
+		}
+		if p.Sex != nil {
+			body += "，性别：" + map[int]string{0: "保密", 1: "男", 2: "女"}[*p.Sex]
+		}
+		return body
+	case "set_qzone_profile":
+		var p napcat.QzoneProfileParams
+		_ = json.Unmarshal(a.Params, &p)
+		parts := []string{}
+		if p.Name != nil {
+			parts = append(parts, "名称："+*p.Name)
+		}
+		if p.Description != nil {
+			parts = append(parts, "说明："+*p.Description)
+		}
+		return "我更新了QQ空间资料，" + strings.Join(parts, "，")
 	case "set_qq_avatar":
 		if a.Summary != "" {
 			return a.Summary

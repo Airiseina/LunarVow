@@ -49,9 +49,9 @@ flowchart LR
 | **Chat Worker（主对话生成）** | `internal/worker/chat/`、`internal/store/context.go` | 实时事件 + 主动/日程合成事件 | 负责单 `Thread` 串行回复生成：组装稳定人设 `system` + 真实历史 + 隔离标注的 `turn_context`（L0–L3 记忆、知识库、搜索摘录、图片视觉、当轮文本附件、动态状态栏），输出 1–3 条自然短气泡或纯表情 | 每 300ms 监听租约、记忆纪元与权限变化；主动发言可接入可选 RSI 在线快评并支持输出「保持沉默」 |
 | **Memory Extraction Worker（记忆与日程提炼）** | `internal/qqruntime/`（`extractLoop`）、`internal/store/memory_extraction.go` | 对话前同步提取 + 后台异步队列 | 调用 `memory_extract` 角色，在单次调用中同步输出：个人事实增改/遗忘/保密（`upsert`/`forget`/`set_visibility`）、对话约定提醒与微定时（`schedules`）、本人公历/农历纪念日（`anniversaries`）及语义回访（`proactive_followups`） | 严格受 ≥ 60 分双门槛约束；取消提醒与遗忘历史记忆对降分用户同样生效；凭据/隐私由代码兜底锁定 `private_only` |
 | **Sticker Worker（表情采集与巡视）** | `internal/worker/sticker/`、`internal/scheduler/sticker_patrol.go` | 后台常驻采集 + 凌晨低频巡视 | 采集端做 `origin_asset_key` + `content_sha` 双重去重、内存下载与保留动图帧清洗、单次 `vision` 鉴图达标才落盘 PG/SeaweedFS；聊天端按标签/描述智能选图；巡视端在 `03:00–05:00` 用单次纯文本 `summary` 淘汰低质与同质重复 | 未绑定 `vision` 时绝不盲目下载落盘；30 天拒收指纹防复读刷鉴图；手工收藏豁免自动淘汰 |
-| **Surf Worker（自主上网探索）** | `internal/worker/surf/`、`internal/scheduler/surf.go` | 后台自驱（每日随机槽位） | 仅根据激活人设与公开 `bot_self` 标签生成搜索词，复用 Brave → OpenSERP 检索并严格校验公网 IP 读取前 256 KiB 正文（最多抽取 700 字），按管理员配置的「每次上网见闻条数」写入见闻池 | 严禁读取任何用户聊天记录或 `private_only` 记忆；关闭开关时远程调用严格为 0；入库后即时唤醒见闻总结 |
+| **Surf Worker（自主上网探索）** | `internal/worker/surf/`、`internal/scheduler/surf.go` | 后台自驱（每日随机槽位） | 支持面板热调兴趣模式（`mixed`/`custom_only`/`persona_auto`）、自定义兴趣与排除话题，结合北京时间年份/季度与避重标签生成搜索词；优先拉取已授 `pull_read` 的 HTTP 插件并按需经 Brave → OpenSERP 校验公网 IP 读取前 256 KiB 正文、公网配图与发布时间，入库见闻池并高门槛筛选头像候选 | 严禁读取任何用户聊天记录或 `private_only` 记忆；关闭开关时远程调用严格为 0；入库后即时唤醒见闻总结 |
 | **Life Feed Summary Worker（见闻大脑总结）** | `internal/scheduler/life_feed.go`、`internal/model/life_feed.go` | 后台单并发（30s 轮询 + 即时唤醒） | 统一消化外部插件上报与自主上网采集的原始公开素材（外部插件免配 LLM Key），调用可选 `vision` + `summary` 结合激活人设打分（1–10）并生成摘要与第一人称感受 | 单并发 3 分钟租约、每小时总结配额与最多 3 次重试；高价值条目沉淀至 `bot_self` 公开记忆，高优 `trigger_event` 匹配公开记忆生成分享日程，不污染管理员全局知识库 |
-| **Profile & QZone Worker（形象与 QQ 空间）** | `internal/worker/profile/`、`internal/scheduler/profile.go` | 后台双独立协程（10 分钟周期 + 手动唤醒） | 直连 NapCat 4.18.42 原生 9 项 Action：换头像（`vision` 审美 ≥ 7）、改个签、自定义在线状态、发说说、拉取并延迟赞评 ≥ 60 分 QQ 好友动态，成功动作回写 `bot_self` 情景记忆 | 资料与空间分协程、分锁、分模型槽、**双独立风控熔断器**（明确风控或连续失败 2 次立刻暂停并私聊告警管理员，绝不波及主聊天）；SQL 层彻底无 `private_only` 分支 |
+| **Profile & QZone Worker（形象与 QQ 空间）** | `internal/worker/profile/`、`internal/scheduler/profile.go` | 后台双独立协程（10 分钟周期 + 手动唤醒） | 直连 NapCat 4.18.42 原生 Action：换头像（独立候选池 + `vision` 审美默认 ≥ 8）、改个签、自定义在线状态、改个人/空间资料、发说说、拉取（含 `get_qzone_msg_list` 高分好友定点补拉）并延迟赞评 ≥ 60 分 QQ 好友动态，新鲜动态可触发主动私聊回访，成功动作回写 `bot_self` 情景记忆 | 资料与空间分协程、分锁、分模型槽、**双独立风控熔断器**（明确风控或连续失败 2 次立刻暂停并私聊告警管理员，绝不波及主聊天）；SQL 层彻底无 `private_only` 分支 |
 | **Memory Compression & RSI Workers（夜间压缩与自进化）** | `internal/scheduler/memory.go`、`internal/store/memory_night.go`、`internal/store/rsi.go` | 北京时间 `03:00–05:00` 夜间 + 日间脏计数维护 | 夜间先执行 RSI 抽样评判（沉淀个体 `procedural` 习惯与去敏全局风格规则），再执行四维显著性筛选、余弦聚类、冷表归档、L3 画像刷新与可选 L2 RAPTOR/图谱构建；日间按脏计数执行轻量维护 | 按权限域（`scope_key`）细粒度隔离，不锁全局；RSI 与压缩均带每晚预算与独立超时，单步失败不阻断其余维护 |
 
 ---
@@ -133,15 +133,15 @@ LunarVow 将长期记忆完全收口在单一 **PostgreSQL 17** 实例内（结�
 - 自动候选经来源键 + 内容哈希双重去重、内存保留动图帧清洗、单次 Vision 鉴图打分达标后才落盘 PG 或 SeaweedFS 公共池；支持面板热调品味门槛、最大容量、每日/单消息入池上限；管理员上传或私聊引用收藏豁免自动淘汰；凌晨低频纯文本巡视自动清理低质与同质重复。
 
 ### 6. 纯 NapCat 4.18.42 个人形象与 QQ 空间
-- 无需 `onebot-qzone` 等第三方桥接，直连 NapCat 4.18.42 原生 9 项 Action 完成换头像（支持素材库上传与 Vision 审美审核）、改个签、改在线状态、改个人/空间资料、发说说及逛 ≥ 60 分好友空间随机延迟点赞/评论。
-- 全部子开关默认关闭，支持面板热调频率/作息与即时结构化测试；资料与空间配备**双独立风控熔断器**，遇风控立即暂停对应子模块并私聊告警管理员，绝不影响主聊天。
+- 无需 `onebot-qzone` 等第三方桥接，直连 NapCat 4.18.42 原生 Action 完成换头像（独立候选库上限/定期清理 + Vision 审美审核）、改个签、改在线状态、改个人/空间资料、发说说及逛 ≥ 60 分好友空间（全局流零命中时自动定点补拉高分好友 `get_qzone_msg_list`）随机延迟点赞/评论，近 24 小时新动态可复用主动私聊触发事件回访。
+- 全部子开关默认关闭，支持面板热调频率/作息与 `direct`/`ai` 双模式即时测试；资料与空间配备**双独立风控熔断器**，遇风控立即暂停对应子模块并私聊告警管理员，绝不影响主聊天。
 
 ### 7. RSI 回复质量评判与风格进化
 - 默认关闭，开启并绑定 `critic` 后于每日凌晨抽样评判过观察期的已送达回复，将个体习惯沉淀为 `procedural` 记忆，并将多源共性问题经去敏归纳为最多 5 条 / 300 字全局风格规则（支持版本发布、回滚与可选在线主动快评）。
 
-### 8. 外部容器插件平台 v2.1 与纯标准库 Go SDK
-- 独立容器/进程通过 `pull`（30 秒反向心跳，本地 NAT 免 FRP）或 `http` 双模接入，使用单插件 Scoped Bearer Token；数据库严格分离插件声明 `capabilities` 与管理员实授 `granted_capabilities`（`push_forward` / `life_feed` / `profile_write` / `chat_tool`）。
-- 支持动态 Schema 表单（分组折叠、排序与嵌套 `field_errors` 标红）、心跳上报 15 行脱敏日志与 16 MiB 图文合并转发（按 3200 字符 / 9000 UTF-8 字节 / 14 节点 / 6 图自动分包且间隔 500ms，遇协议拒绝递归二分拆包至单节点才降级纯文本）；提供零第三方依赖的嵌套 Go 模块 [sdk/external](sdk/external/README.md) 供独立插件开发。
+### 8. 外部容器插件平台 v2.2、插件商店与纯标准库 Go SDK
+- 独立容器/进程通过 `pull`（30 秒反向心跳，本地 NAT 免 FRP）或 `http` 双模接入，内置插件商店与可选伴生 `plugin-runner` 云端托管运行；使用单插件 Scoped Bearer Token，数据库严格分离插件声明 `capabilities` 与管理员实授 `granted_capabilities`（`pull_read` / `push_forward` / `life_feed` / `profile_write` / `chat_tool`）。
+- 支持动态 Schema 表单（分组折叠、多选芯片组、排序与嵌套 `field_errors` 标红）、心跳上报 15 行脱敏日志、16 MiB 图文合并转发（按 3200 字符 / 9000 UTF-8 字节 / 14 节点 / 6 图自动分包且间隔 500ms，遇协议拒绝递归二分拆包至单节点才降级纯文本）；HTTP 插件支持主程序手动与每日最多 6 个北京时间定时自动拉取总结并合并转发；提供零第三方依赖的嵌套 Go 模块 [sdk/external](sdk/external/README.md) 供独立插件开发。
 
 ### 9. 17 页单二进制 Vue 3 管理面板与管理员命令
 内置 Cookie/Basic Auth + CSRF 保护的 17 页管理台（`//go:embed all:dist`）：
@@ -163,7 +163,7 @@ LunarVow 将长期记忆完全收口在单一 **PostgreSQL 17** 实例内（结�
 | **前端管理台** | **Vue 3**、TypeScript、Vite、Pinia、Vue Router、TDesign Vue Next、Lucide、ECharts、Vitest | 17 页单页管理控制台，经 `//go:embed all:dist` 编译内嵌至 Go 单二进制，运行期无需 Node |
 | **数据库与检索** | **PostgreSQL 17**、`pgvector`、`pg_jieba`、`pg_textsearch` | 统一承载事件账本、好感度、L0–L3 记忆、中文 BM25、向量 HNSW、RAPTOR 树与图谱边表 |
 | **对象存储与搜索** | **SeaweedFS 3.79**（可选）、Brave Search API、**OpenSERP `--raw`**（可选） | SeaweedFS 托管表情与插件图片（留空自动回退 PG）；搜索采用 Brave → OpenSERP 纯 HTTP 无浏览器降级链 |
-| **QQ 协议层** | **NapCatQQ v4.18.42**（OneBot 11） | 反向 WebSocket `/onebot/v11/ws` 优先（兼容正向 WS），并直连 9 项原生个人形象与 QQ 空间 Action |
+| **QQ 协议层** | **NapCatQQ v4.18.42**（OneBot 11） | 反向 WebSocket `/onebot/v11/ws` 优先（兼容正向 WS），并直连原生个人形象与 QQ 空间 Action |
 | **AI 模型策略** | 全远程 API Key 调用（OpenAI 兼容接口 + Cohere 兼容 `/rerank`） | 支持多 Provider 与 8 角色独立热绑定（`chat`/`router`/`summary`/`memory_extract`/`vision`/`critic` + `embedding`/`reranker`）；内置 `internal/jsonobject` 宽容结构化输出解析（兼容思考链、Markdown 围栏与标量偏差），云端零本地模型推理进程 |
 | **外部插件 SDK** | `lunarvow/sdk/external`（纯 Go 标准库） | 独立嵌套 Go 模块、零第三方依赖，内置 `pull`/`http` 双模 Runner、脱敏环形日志与强类型客户端 |
 | **容器与交付** | Docker 多阶段构建（Node 22 → Go 1.26 → `scratch` 非 root 镜像）+ Docker Compose | 面向 4 核 4G 云服务器：Core Bot（≤ 512 MiB）+ PostgreSQL 17（≤ 1200 MiB）+ NapCat（≤ 1 GiB）+ 可选 SeaweedFS（256 MiB）+ 可选 OpenSERP（128 MiB） |
@@ -232,13 +232,13 @@ docker compose up -d
 | `internal/scheduler/`、`internal/transport/`、`internal/pluginhost/` | 后台自驱调度器、HTTP API/探针/反连端点与内外置插件宿主 |
 | `sdk/`、`sdk/external/` | 内置编译期插件接口与零依赖纯标准库外部 Go 插件 SDK |
 | `web/`、`web/admin/` | Vue 3 管理面板源码与 `//go:embed all:dist` 静态资源嵌入包 |
-| `migrations/`、`deployment/` | `goose` 显式基线 SQL 迁移（`00001_init.sql`）与 PostgreSQL 17 扩展镜像构建文件 |
+| `migrations/`、`deployment/` | `goose` 显式 SQL 迁移（当前版本 4：`00001_init.sql`–`00004_plugin_forward_schedule.sql`）与 PostgreSQL 17 扩展镜像构建文件 |
 
 ### 文档导航
 
 - [技术架构设计方案](docs/architecture.md) — SuperAgent 双驱动引擎、好感度与社交规则、四层记忆隔离、统一自驱唤醒、见闻池与外部插件协同架构
 - [管理面板与运维入口](docs/admin-console.md) — 17 个管理页面、认证与 CSRF、HTTP API 接口及管理员私聊 `/管理` 命令完整参考
-- [外部插件协议 v2.1 与纯 Go SDK 规范](docs/plugin-protocol.md) — `pull`/`http` 协议、Scoped Token 权限、动态 Schema、图文转发与见闻上报接口
+- [外部插件协议 v2.2 与纯 Go SDK 规范](docs/plugin-protocol.md) — `pull`/`http` 协议、插件商店与伴生 Runner、Scoped Token 权限、动态 Schema、主程序定时拉取转发与见闻上报接口
 - [Go 外部插件 SDK](sdk/external/README.md) — 零第三方依赖嵌套模块 `lunarvow/sdk/external` 使用指南
 - [RSI 回复质量与相处习惯](docs/rsi.md) — 夜间评判、个体习惯沉淀、全局风格归纳与在线主动快评机制
 - [分阶段实施计划](docs/implementation-plan.md) — 项目阶段总览、目录职责与验证底线

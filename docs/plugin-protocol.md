@@ -155,10 +155,10 @@ LUNARVOW_PLUGIN_TOKEN=<面板生成的一次性 Token>
 | --- | --- |
 | `GET /manifest` | 返回 Manifest JSON |
 | `PUT /config` | 接收 `enabled, config_version, config_values`，更新本地配置快照 |
-| `POST /pull` | 可选 PullRequest，返回原始 PullResponse；限 15 秒 / 1 MiB，需管理员实授 pull_read |
-| `POST /actions/:actionId` | 接收 `command_id, payload`，返回 `{"state":"completed"\|"failed","result":"简要结果"}` |
+| `POST /pull` | 可选 PullRequest，返回原始 PullResponse；Bot 调用上限 55 秒 / 1 MiB，需管理员实授 pull_read |
+| `POST /actions/:actionId` | 接收 `command_id, payload`，返回 `{"state":"completed"\|"failed","result":"简要结果"}`（Bot 调用上限 55 秒） |
 
-所有出站 HTTP 调用均在数据库事务外执行，单次超时 15 秒。
+所有出站 HTTP 调用均在数据库事务外执行，普通控制面单次超时 20 秒，`POST /pull` 与 `POST /actions/:actionId` 上限 55 秒；非 2xx 响应支持提取脱敏后的 JSON（`error`/`message`/`result`）或非 HTML 纯文本诊断信息。
 
 ---
 
@@ -173,7 +173,9 @@ LUNARVOW_PLUGIN_TOKEN=<面板生成的一次性 Token>
 | `PUT /api/admin/plugins/:id/capabilities` | 更新实授能力列表并写审计 |
 | `POST /api/admin/plugins/:id/token` | 轮换插件 Token |
 | `PUT /api/admin/plugins/:id/config` | 校验并保存动态配置，失败返回 `field_errors` |
-| `POST /api/admin/plugins/:id/actions/:actionId` | 下发动作并返回 `command_id` |
+| `PUT /api/admin/plugins/:id/schedule` | 保存 HTTP 插件北京时间定时自动拉取转发配置（`schedule_enabled`、`schedule_times` 最多 6 项、`schedule_options`），热生效 |
+| `POST /api/admin/plugins/:id/pull-forward` | 管理员手动触发主程序拉取公开素材、总结并推送 QQ 合并转发（超时与 WriteDeadline 180 秒） |
+| `POST /api/admin/plugins/:id/actions/:actionId` | 下发动作并返回 `command_id`（超时与 WriteDeadline 180 秒） |
 | `GET /api/admin/plugins/:id/commands` | 查看最近命令与回执 |
 | `GET /api/admin/life-feeds` | 返回见闻配置及最近 100 条见闻详情 |
 | `PUT /api/admin/life-feeds/config` | 热调 `enabled`、`promote_threshold`、`hourly_summary_limit`、`raw_retention_days`、`chat_context_limit`、`profile_context_limit`、`external_event_daily_limit` |
@@ -210,13 +212,15 @@ Bot 调用 POST /pull，请求字段均可选，{} 表示最新资讯：
 {"items":[{"idempotency_key":"hot-briefing:sha256","kind":"article","title":"标题","url":"https://example.com/news","source":"来源","section":"科技","text":"精简摘录","images":[],"published_at":"2026-12-07T08:00:00Z"}],"summary":"采集说明"}
 ```
 
-单次响应≤1MiB，Bot超时15秒；daily-briefing 内部总预算14秒，抓正文时先为列表采集分配7秒，余下时间并发抓取正文和缺失配图。请求 `fetch_article=true` 或面板 `fetch_article` 开启均会抓取。默认8条、最多30条候选，text≤2000字符，最多6个有效HTTP(S)图片链接，不下载配图、不调用插件LLM。SDK使用现有Bearer鉴权、4MiB请求上限，停用409，未实现回调404。HandlePull 在 Runner 锁外执行，回调自行获取一份业务配置快照，不阻塞配置更新。
+单次响应≤1MiB，Bot调用上限55秒；daily-briefing 内部总预算14秒，抓正文时先为列表采集分配7秒，余下时间并发抓取正文和缺失配图。请求 `fetch_article=true` 或面板 `fetch_article` 开启均会抓取。默认8条、最多30条候选，text≤2000字符，最多6个有效HTTP(S)图片链接，不下载配图、不调用插件LLM。SDK使用现有Bearer鉴权、4MiB请求上限，停用409，未实现回调404。HandlePull 在 Runner 锁外执行，回调自行获取一份业务配置快照，不阻塞配置更新。
 
 Bot 在已有自主上网窗口（含管理员“立即上网”）读取 SurfTags，先调用获授的 HTTP 插件，发现/拉取累计预算25秒，各插件独立限时并为后续插件保留份额；入库从外层上下文另取最多15秒，不消耗拉取预算；按现有本轮条数设置补足其他来源。HTTP请求均在数据库短状态读写完成之后发起。离线、超时、错误只记录安全码并降级。
 
-原始条目复用 ReportLifeFeed 的验证、图片准备与 AddLifeFeed 的幂等写入，再唤醒 RunLifeFeed；元数据保存 source/section，设置 trigger_event=true，按既有高分分享规则处理。pull_read 不需要额外授予 life_feed，也不让插件调用该上报接口。没有新增总控 Router、数据库迁移或独立总开关。
+原始条目复用 ReportLifeFeed 的验证、图片准备与 AddLifeFeed 的幂等写入，再唤醒 RunLifeFeed；元数据保存 source/section，设置 trigger_event=true，按既有高分分享规则处理。pull_read 不需要额外授予 life_feed，也不让插件调用该上报接口。
 
-管理员可调用 `POST /api/admin/plugins/:id/pull-forward`（会话与 CSRF 鉴权，请求及 WriteDeadline 均为90秒）或点击详情中的“主程序拉取并推送 QQ 合并转发”：主程序拉取最多30条候选素材，复用面板的 summary 模型按关注主题语义精选，生成“概览 → 分板块目录 → 全局连续编号详情”三段式节点，再按素材编号附上真实平台名、原文链接与配图（每条最多2张、总计最多15张），通过现有 QQ 转发链路发送给管理员及启用目标，返回 `{ "run": ... }` 并写入现有 `external_plugin_runs` 历史。仅需插件为 HTTP 模式、已启用且实授 `pull_read`，不需要插件出站 Token、插件模型密钥或 `push_forward`；空素材或模型失败/非JSON会明确报错，不发送空卡片。
+管理员可调用 `POST /api/admin/plugins/:id/pull-forward`（会话与 CSRF 鉴权，请求及 WriteDeadline 均为 180 秒）或点击详情中的“主程序拉取并推送 QQ 合并转发”：主程序拉取最多30条候选素材，复用面板的 summary 模型按关注主题语义精选，生成“概览 → 分板块目录 → 全局连续编号详情”三段式节点，再按素材编号附上真实平台名、原文链接与配图（每条最多2张、总计最多15张），通过现有 QQ 转发链路发送给管理员及启用目标，返回 `{ "run": ... }` 并写入现有 `external_plugin_runs` 历史。仅需插件为 HTTP 模式、已启用且实授 `pull_read`，不需要插件出站 Token、插件模型密钥或 `push_forward`；发送前的拉取失败、去重后无新热点或模型总结失败均会持久化为 `failed` 记录写入推送历史并返回明确诊断，不发送空卡片。
+
+迁移 `00004_plugin_forward_schedule.sql`（版本 4）新增 HTTP 插件定时自动转发配置：管理员可通过 `PUT /api/admin/plugins/:id/schedule` 或面板「运行与操作 / 推送与历史」热调 `schedule_enabled`、`schedule_times`（北京时间 `HH:MM`，每日最多 6 项，自动去重排序）及 `schedule_options`（`max_items` 3–20、`topics`、`dedup_hours` 正整数或 `-1` 不去重）。后台独立协程每 30 秒在短事务内按 `last_scheduled_slot` 原子占位当分钟槽位后提交事务，在事务外调用 `PullAndForward(..., "scheduled", opts)`（单次限时 180 秒），停用插件或撤销 `pull_read` 后自动跳过，同分钟不重复触发。
 
 推送请求 body 可省略或使用 `{}`，也可传 `{ "max_items": 12, "topics": ["动漫", "游戏"], "dedup_hours": 24 }`。目标条数限制为3–20，未指定时沿用插件 `config_values.max_items`、缺省10；未传 `topics`（或传 `null`）沿用 `config_values.topics`，显式 `topics: []` 则按综合热榜精选。模型收到 `target_count`、`focus_topics` 与编号 `items`（含标题、来源、板块、正文），按语义优先选择主题相关资讯并归类置顶，不做字面关键词硬过滤。`dedup_hours` 缺省24，负数表示强制重推；按现有最近20次历史读取窗口内 completed 记录的 `cards[*].urls`（兼容旧 `items[*].links`），无新内容时明确提示并停止推送。Summary 保存每条的 `section/title/lead/facts/sources/source_names/urls`，运行条数记录实际精选数。
 

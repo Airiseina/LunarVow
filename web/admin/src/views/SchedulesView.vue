@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { MessagePlugin } from 'tdesign-vue-next'
 import { api, post } from '../api'
 import DataTable from '../components/DataTable.vue'
 const rows = ref<any[]>([]), config = ref<any>({ festivals: [] }), group = ref<any>({}), error = ref(''), busy = ref(false)
+const interests=computed({get:()=>(config.value.surf_interests||[]).join('，'),set:(s:string)=>{config.value.surf_interests=s.split(/[,，\n]/).map(v=>v.trim()).filter(Boolean)}})
+const excluded=computed({get:()=>(config.value.surf_exclude_topics||[]).join('，'),set:(s:string)=>{config.value.surf_exclude_topics=s.split(/[,，\n]/).map(v=>v.trim()).filter(Boolean)}})
 const filter = reactive({ kind: '', state: '' })
 const create = reactive({ kind: 'reminder', target_kind: 'dm', target_id: '', creator_actor_id: '', context_summary: '', fire_at: '' })
 const kinds: Record<string, string> = { reminder: '约定提醒', festival: '节日', birthday: '生日/纪念日', self_timer: '自主微定时', external_event: '见闻分享' }
@@ -44,6 +46,7 @@ onMounted(() => load(true))
   <section class="card"><h2>节日与自主上网</h2><form @submit.prevent="perform('/api/admin/schedules/config', config)">
     <div class="feature-strip"><div class="switch-label"><span>节日与生日问候</span><t-switch v-model="config.festival_enabled" /></div><div class="switch-label"><span>自主上网</span><t-switch v-model="config.surf_enabled" /></div><t-button variant="outline" :loading="busy" @click="perform('/api/admin/schedules/surf-now', {}, '已唤醒自主上网，结果将进入星奈见闻')">立即上网一次</t-button></div>
     <div class="form-grid"><label v-for="[key, label, min, max] in scheduleFields" :key="key">{{ label }}<input v-model.number="config[key]" type="number" :min="min" :max="max" required /></label></div>
+    <div class="form-grid"><label>上网兴趣模式<select v-model="config.surf_interest_mode"><option value="mixed">优先自定义 + 结合人设</option><option value="custom_only">仅按自定义兴趣</option><option value="persona_auto">人设自主探索</option></select></label><label>自定义上网兴趣<textarea v-model="interests" placeholder="逗号或换行分隔，最多30项，每项40字" /></label><label>少搜 / 排除话题<textarea v-model="excluded" placeholder="逗号或换行分隔，最多20项" /></label></div>
     <div class="festival-list"><div v-for="f in config.festivals" :key="f.id" class="festival-card"><div class="switch-label"><strong>{{ f.name }}</strong><t-switch v-model="f.enabled" /></div><div class="switch-label muted"><small>零点至 00:30 问候</small><t-switch v-model="f.allow_midnight" size="small" /></div></div></div>
     <p class="muted">约定提醒独立发送，不占主动日上限。生日与纪念日只在本人私聊问候。</p><t-button type="submit" :loading="busy">保存日程设置</t-button>
   </form></section>

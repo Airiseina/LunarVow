@@ -12,13 +12,10 @@ import (
 	"lunarvow/internal/jsonobject"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
+	"lunarvow/internal/trace"
 )
 
-type PullForwardOptions struct {
-	MaxItems   int      `json:"max_items,omitempty"`
-	Topics     []string `json:"topics"` // nil inherits configuration; [] requests general selection.
-	DedupHours int      `json:"dedup_hours,omitempty"`
-}
+type PullForwardOptions = store.PluginForwardOptions
 
 func resolvePullForwardOptions(p store.ExternalPlugin, opts PullForwardOptions) PullForwardOptions {
 	if opts.MaxItems <= 0 {
@@ -46,8 +43,8 @@ func resolvePullForwardOptions(p store.ExternalPlugin, opts PullForwardOptions) 
 
 // PullAndForward is a bot-owned operation: it needs pull_read, not the plugin's
 // push_forward grant or scoped token. Push reuses the existing run ledger.
-func (s *ExternalService) PullAndForward(ctx context.Context, id, triggerKind string, options ...PullForwardOptions) (store.ExternalRun, error) {
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+func (s *ExternalService) PullAndForward(ctx context.Context, id, triggerKind string, options ...PullForwardOptions) (run store.ExternalRun, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
 	if triggerKind != "manual" && triggerKind != "scheduled" {
 		return store.ExternalRun{}, store.InputError("trigger_kind 须为 scheduled/manual")
@@ -56,6 +53,21 @@ func (s *ExternalService) PullAndForward(ctx context.Context, id, triggerKind st
 	if err != nil {
 		return store.ExternalRun{}, err
 	}
+	registerConfigSecrets(p.ConfigSchema, p.ConfigValues)
+	if p.EndpointToken != "" {
+		trace.RegisterSecret(p.EndpointToken)
+	}
+	defer func() {
+		if err == nil || run.ID != 0 {
+			return
+		}
+		var saveErr error
+		run, saveErr = s.recordPullForwardFailure(ctx, id, triggerKind, err)
+		if saveErr != nil {
+			err = store.InputError(pluginDiagnostic(err.Error()) + "；失败历史保存失败")
+			return
+		}
+	}()
 	var opts PullForwardOptions
 	if len(options) > 0 {
 		opts = options[0]
@@ -100,7 +112,7 @@ func (s *ExternalService) PullAndForward(ctx context.Context, id, triggerKind st
 		return store.ExternalRun{}, store.InputError("主程序素材总结模型不可用，请检查面板模型配置")
 	}
 	if err != nil {
-		return store.ExternalRun{}, store.InputError(fmt.Sprintf("主程序素材总结失败：%v", err))
+		return store.ExternalRun{}, store.InputError("主程序素材总结失败：" + pluginDiagnostic(err.Error()))
 	}
 	if len(nodes) == 0 || !json.Valid(summary) {
 		return store.ExternalRun{}, store.InputError("主程序素材总结未返回有效 JSON 图文节点")
@@ -118,7 +130,7 @@ func (s *ExternalService) PullAndForward(ctx context.Context, id, triggerKind st
 		count = len(nodes)
 	} // Original injected callbacks may use another summary shape.
 	title := time.Now().In(time.FixedZone("Asia/Shanghai", 8*60*60)).Format("01月02日 资讯简报")
-	run, _, err := s.push(ctx, id, PluginPush{IdempotencyKey: "pull-forward:" + rand.Text(), TriggerKind: triggerKind, Title: title, ItemCount: count, Nodes: nodes, FallbackText: fallback, Summary: summary})
+	run, _, err = s.push(ctx, id, PluginPush{IdempotencyKey: "pull-forward:" + rand.Text(), TriggerKind: triggerKind, Title: title, ItemCount: count, Nodes: nodes, FallbackText: fallback, Summary: summary})
 	return run, err
 }
 
@@ -295,4 +307,27 @@ func BriefingSummarizerWithOptions(generate func(context.Context, string) (strin
 		}{cards})
 		return nodes, summary, strings.Join(texts, "\n\n"), nil
 	}
+}
+
+func (s *ExternalService) recordPullForwardFailure(ctx context.Context, id, kind string, cause error) (store.ExternalRun, error) {
+	save, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer stop()
+	repo, e := s.Open(save)
+	if e != nil {
+		return store.ExternalRun{}, e
+	}
+	failed := store.ExternalRun{TriggerKind: kind, IdempotencyKey: "pull-forward:" + rand.Text(), Title: time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600)).Format("01月02日 资讯简报"), Summary: json.RawMessage(`{}`), Report: []store.PluginDelivery{}, State: "failed", Error: pluginDiagnostic(cause.Error())}
+	if recorder, ok := repo.(interface {
+		RecordFailedPluginRun(context.Context, string, store.ExternalRun) (store.ExternalRun, error)
+	}); ok {
+		return recorder.RecordFailedPluginRun(save, id, failed)
+	}
+	run, _, e := repo.Begin(save, id, failed)
+	if e != nil {
+		return run, e
+	}
+	run.State = "failed"
+	run.Error = pluginDiagnostic(cause.Error())
+	run.Report = []store.PluginDelivery{}
+	return run, repo.Finish(save, id, run)
 }

@@ -4,7 +4,6 @@ package surf
 import (
 	"context"
 	"errors"
-	"golang.org/x/net/html"
 	"io"
 	"log/slog"
 	"lunarvow/internal/task"
@@ -18,10 +17,10 @@ import (
 
 type Worker struct {
 	Lookup  task.Lookup
-	Queries func(context.Context, []string) ([]string, error)
+	Queries func(context.Context, task.SurfContext) ([]string, error)
 }
 
-func (w Worker) Run(ctx context.Context, enabled bool, tags []string, maxItems ...int) ([]task.Hit, error) {
+func (w Worker) Run(ctx context.Context, enabled bool, tags task.SurfContext, maxItems ...int) ([]task.Hit, error) {
 	if !enabled || w.Lookup == nil || w.Queries == nil {
 		return nil, nil
 	}
@@ -58,8 +57,12 @@ func (w Worker) Run(ctx context.Context, enabled bool, tags []string, maxItems .
 				continue
 			}
 			seen[h.URL] = true
-			if body, e := Fetch(ctx, h.URL); e == nil && body != "" {
-				h.Snippet = body
+			if page, e := FetchPage(ctx, h.URL); e == nil {
+				if page.Text != "" {
+					h.Snippet = page.Text
+				}
+				h.Images = page.Images
+				h.PublishedAt = page.PublishedAt
 			}
 			hits = append(hits, h)
 			if len(hits) == limit {
@@ -81,11 +84,10 @@ func publicURL(raw string) bool {
 	return e == nil && u.User == nil && u.Hostname() != "" && (u.Scheme == "http" || u.Scheme == "https")
 }
 func Fetch(ctx context.Context, raw string) (string, error) {
-	if !publicURL(raw) {
-		return "", errors.New("not a public HTTP URL")
-	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+	p, e := FetchPage(ctx, raw)
+	return p.Text, e
+}
+func publicClient() (*http.Client, *http.Transport) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
 	tr.DialContext = func(c context.Context, network, address string) (net.Conn, error) {
@@ -116,60 +118,38 @@ func Fetch(ctx context.Context, raw string) (string, error) {
 		}
 		return nil, last
 	}
-	defer tr.CloseIdleConnections()
-	client := http.Client{Transport: tr, Timeout: 5 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	client := http.Client{Transport: tr, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) > 3 || !publicURL(req.URL.String()) {
 			return errors.New("invalid redirect")
 		}
 		return nil
 	}}
+
+	return &client, tr
+}
+func FetchPage(ctx context.Context, raw string) (Page, error) {
+	if !publicURL(raw) {
+		return Page{}, errors.New("not a public HTTP URL")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	client, tr := publicClient()
+	defer tr.CloseIdleConnections()
 	req, e := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if e != nil {
-		return "", e
+		return Page{}, e
 	}
 	response, e := client.Do(req)
 	if e != nil {
-		return "", e
+		return Page{}, e
 	}
 	defer response.Body.Close()
 	if response.StatusCode != 200 {
-		return "", errors.New("page unavailable")
+		return Page{}, errors.New("page unavailable")
 	}
-	rawBody, e := io.ReadAll(io.LimitReader(response.Body, 256<<10))
+	body, e := io.ReadAll(io.LimitReader(response.Body, 256<<10))
 	if e != nil {
-		return "", e
+		return Page{}, e
 	}
-	return Extract(rawBody), nil
-}
-func Extract(raw []byte) string {
-	z := html.NewTokenizer(strings.NewReader(string(raw)))
-	var b strings.Builder
-	skip := 0
-	for {
-		kind := z.Next()
-		if kind == html.ErrorToken {
-			break
-		}
-		token := z.Token()
-		switch kind {
-		case html.StartTagToken:
-			if token.Data == "script" || token.Data == "style" || token.Data == "noscript" {
-				skip++
-			}
-		case html.EndTagToken:
-			if (token.Data == "script" || token.Data == "style" || token.Data == "noscript") && skip > 0 {
-				skip--
-			}
-		case html.TextToken:
-			if skip == 0 {
-				b.WriteString(token.Data)
-				b.WriteByte(' ')
-			}
-		}
-		if b.Len() > 16000 {
-			break
-		}
-	}
-	text := []rune(strings.Join(strings.Fields(b.String()), " "))
-	return string(text[:min(700, len(text))])
+	return ExtractPage(body, response.Request.URL.String()), nil
 }

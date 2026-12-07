@@ -15,30 +15,38 @@ import (
 )
 
 type Config struct {
-	AvatarEnabled       bool `json:"avatar_enabled"`
-	LongNickEnabled     bool `json:"longnick_enabled"`
-	OnlineEnabled       bool `json:"online_enabled"`
-	QQProfileEnabled    bool `json:"qq_profile_enabled"`
-	QzoneProfileEnabled bool `json:"qzone_profile_enabled"`
-	PostEnabled         bool `json:"post_enabled"`
-	BrowseEnabled       bool `json:"browse_enabled"`
-	LikeEnabled         bool `json:"like_enabled"`
-	CommentEnabled      bool `json:"comment_enabled"`
-	AvatarHours         int  `json:"avatar_hours"`
-	LongNickHours       int  `json:"longnick_hours"`
-	OnlineHours         int  `json:"online_hours"`
-	QQProfileHours      int  `json:"qq_profile_hours"`
-	QzoneProfileHours   int  `json:"qzone_profile_hours"`
-	PostDailyLimit      int  `json:"post_daily_limit"`
-	LikeDailyLimit      int  `json:"like_daily_limit"`
-	CommentDailyLimit   int  `json:"comment_daily_limit"`
-	DelayMinMinutes     int  `json:"delay_min_minutes"`
-	DelayMaxMinutes     int  `json:"delay_max_minutes"`
-	ActiveStartHour     int  `json:"active_start_hour"`
-	ActiveEndHour       int  `json:"active_end_hour"`
+	AvatarPoolMax        int        `json:"avatar_pool_max"`
+	AvatarMinScore       int        `json:"avatar_min_score"`
+	AvatarCleanupEnabled bool       `json:"avatar_cleanup_enabled"`
+	AvatarCleanupDays    int        `json:"avatar_cleanup_days"`
+	AvatarLastCleanupAt  *time.Time `json:"avatar_last_cleanup_at"`
+	AvatarEnabled        bool       `json:"avatar_enabled"`
+	LongNickEnabled      bool       `json:"longnick_enabled"`
+	OnlineEnabled        bool       `json:"online_enabled"`
+	QQProfileEnabled     bool       `json:"qq_profile_enabled"`
+	QzoneProfileEnabled  bool       `json:"qzone_profile_enabled"`
+	PostEnabled          bool       `json:"post_enabled"`
+	BrowseEnabled        bool       `json:"browse_enabled"`
+	LikeEnabled          bool       `json:"like_enabled"`
+	CommentEnabled       bool       `json:"comment_enabled"`
+	AvatarHours          int        `json:"avatar_hours"`
+	LongNickHours        int        `json:"longnick_hours"`
+	OnlineHours          int        `json:"online_hours"`
+	QQProfileHours       int        `json:"qq_profile_hours"`
+	QzoneProfileHours    int        `json:"qzone_profile_hours"`
+	PostDailyLimit       int        `json:"post_daily_limit"`
+	LikeDailyLimit       int        `json:"like_daily_limit"`
+	CommentDailyLimit    int        `json:"comment_daily_limit"`
+	DelayMinMinutes      int        `json:"delay_min_minutes"`
+	DelayMaxMinutes      int        `json:"delay_max_minutes"`
+	ActiveStartHour      int        `json:"active_start_hour"`
+	ActiveEndHour        int        `json:"active_end_hour"`
 }
 
 func (c Config) Validate() error {
+	if c.AvatarPoolMax < 1 || c.AvatarPoolMax > 10 || c.AvatarMinScore < 7 || c.AvatarMinScore > 10 || c.AvatarCleanupDays < 7 || c.AvatarCleanupDays > 180 {
+		return errors.New("头像候选上限须为1–10，门槛7–10分，清理周期7–180天")
+	}
 	// time.Duration stores nanoseconds; keep operator-supplied hours representable.
 	for _, field := range []struct {
 		name  string
@@ -112,31 +120,35 @@ func (c Config) Limits(action string) (enabled bool, interval time.Duration, dai
 	case "comment_qzone":
 		enabled, daily = c.CommentEnabled, c.CommentDailyLimit
 	case "qzone_interact":
-		enabled = c.BrowseEnabled && (c.LikeEnabled || c.CommentEnabled)
+		enabled = c.BrowseEnabled
 	}
 	return enabled, time.Duration(hours) * time.Hour, daily
 }
 
 type Request struct {
+	Mode     string          `json:"mode,omitempty"`
 	Action   string          `json:"action"`
 	Params   json.RawMessage `json:"params"`
 	DedupKey string          `json:"dedup_key,omitempty"`
 }
 type Action struct {
-	ID        int64           `json:"id"`
-	Module    string          `json:"module"`
-	Action    string          `json:"action"`
-	Origin    string          `json:"origin"`
-	PluginID  *string         `json:"plugin_id"`
-	TargetUin string          `json:"target_uin"`
-	RefTID    string          `json:"ref_tid"`
-	Summary   string          `json:"payload_summary"`
-	Params    json.RawMessage `json:"-"`
-	State     string          `json:"state"`
-	ErrorCode string          `json:"error_code"`
-	ErrorText string          `json:"error_text"`
-	PlannedAt time.Time       `json:"planned_at"`
-	DoneAt    *time.Time      `json:"done_at"`
+	Mode       string          `json:"mode"`
+	DMFollowup *DMFollowup     `json:"-"`
+	FeedTime   int64           `json:"-"`
+	ID         int64           `json:"id"`
+	Module     string          `json:"module"`
+	Action     string          `json:"action"`
+	Origin     string          `json:"origin"`
+	PluginID   *string         `json:"plugin_id"`
+	TargetUin  string          `json:"target_uin"`
+	RefTID     string          `json:"ref_tid"`
+	Summary    string          `json:"payload_summary"`
+	Params     json.RawMessage `json:"-"`
+	State      string          `json:"state"`
+	ErrorCode  string          `json:"error_code"`
+	ErrorText  string          `json:"error_text"`
+	PlannedAt  time.Time       `json:"planned_at"`
+	DoneAt     *time.Time      `json:"done_at"`
 }
 type Breaker struct {
 	Module   string     `json:"module"`
@@ -146,16 +158,28 @@ type Breaker struct {
 	Reason   string     `json:"reason"`
 }
 type Material struct {
-	AllowedActions []string      `json:"allowed_actions,omitempty"`
-	Versions       []FactVersion `json:"-"`
-	Self           []string      `json:"bot_public"`
-	Friend         []string      `json:"friend_chat_shareable"`
-	Images         []string      `json:"images"`
+	AvatarCandidates []string                   `json:"-"`
+	ImageHints       map[string]string          `json:"-"`
+	AvatarReviews    map[string]Review          `json:"-"`
+	RecentPosts      []json.RawMessage          `json:"recent_posts,omitempty"`
+	RecentLongnicks  []json.RawMessage          `json:"recent_longnicks,omitempty"`
+	CurrentProfile   map[string]json.RawMessage `json:"current_profile,omitempty"`
+	AllowedActions   []string                   `json:"allowed_actions"`
+	Versions         []FactVersion              `json:"-"`
+	Self             []string                   `json:"bot_public"`
+	Friend           []string                   `json:"friend_chat_shareable"`
+	Images           []string                   `json:"images"`
 }
 type FactVersion struct{ ID, Revision int64 }
+type DMFollowup struct {
+	Trigger bool   `json:"trigger"`
+	Topic   string `json:"topic"`
+	Summary string `json:"summary"`
+}
 type Decision struct {
-	Action string          `json:"action"`
-	Params json.RawMessage `json:"params"`
+	DMFollowup *DMFollowup     `json:"dm_followup,omitempty"`
+	Action     string          `json:"action"`
+	Params     json.RawMessage `json:"params"`
 }
 type Repository interface {
 	ProfileConfig(context.Context) (Config, error)
@@ -164,7 +188,10 @@ type Repository interface {
 	ProfileMaterial(context.Context, string) (Material, error)
 	ProfileMaterialCurrent(context.Context, []FactVersion) (bool, error)
 	ProfileFriend(context.Context, string) (bool, error)
-	PlanQzoneFeed(context.Context, napcat.QzoneFeed, time.Time) error
+	ProfileFamiliarFriends(context.Context, int) ([]string, error)
+	RecentQzoneFeed(context.Context, string, string) (napcat.QzoneFeed, bool, error)
+	PlanQzoneFeed(context.Context, napcat.QzoneFeed, time.Time, bool) (bool, error)
+	RecordQzoneFeed(context.Context, napcat.QzoneFeed, time.Time) (bool, error)
 	ReserveProfile(context.Context, Action, time.Time) (bool, error)
 	ResolveProfileImages(context.Context, json.RawMessage) (json.RawMessage, error)
 	FinishProfile(context.Context, Action, string, string, bool, time.Time) (bool, error)
