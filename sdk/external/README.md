@@ -15,3 +15,10 @@ RingLogHandler 包装 slog 下游，仅保留 INFO+ 最近15行/每行300字符�
 验证：`go test -race -count=1 ./...`、`go vet ./...`。testdata/protocol JSON 同时供服务端测试对拍。
 
 OnSync(ctx, Sync) 在每次成功注册/心跳后调用（锁外），可用于送达核对；OnConfigChange 仍仅在配置/启用状态变化时调用。HTTP 命令结果持久化标记 origin=http，不会进入 pull 回执队列；业务调用前先落防重状态，崩溃后须发新命令。
+
+
+协议 v2.2：CapPullRead 声明 Bot 主动读取能力，和 pull 模式的心跳方向不同。管理员需明确授权 pull_read；Manifest声明不会自提权。HTTP插件可不创建 Client、不运行 Runner.Run，只挂载 Runner.Handler并实现 HandlePull(ctx, PullRequest)(PullResponse,error)。业务配置快照在回调中取得，SDK释放锁后才调用，配置更新不会等待外网采集。
+
+POST /pull 接受 {} 或 topic/keywords/limit/fetch_article，沿用 BearerToken鉴权、4MiB请求上限、停用409、无回调404；上下文15秒超时，响应JSON≤1MiB，失败只返回安全错误。PullItem携带稳定idempotency_key、kind/title/url/source/section/text/images/published_at。建议业务采集≤12秒、最多20条、文字≤2000字符，避免插件侧调用模型或主动推送；Bot统一总结并沉淀见闻。
+
+HTTP被动服务无需插件Scoped Token与模型Key。仅手动完整卡片推送需要Client.Push和出站Token；NAT pull兼容方式继续使用Runner.Run。

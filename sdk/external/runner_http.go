@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 )
 
 type commandOriginKey struct{}
@@ -34,6 +35,36 @@ func (r *Runner) Handler() http.Handler {
 			r.apply(v)
 			r.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]bool{"saved": true})
+		case q.Method == "POST" && q.URL.Path == "/pull":
+			var in PullRequest
+			if json.NewDecoder(http.MaxBytesReader(w, q.Body, 4<<20)).Decode(&in) != nil {
+				runnerError(w, 400, "invalid pull request")
+				return
+			}
+			r.mu.Lock()
+			disabled, handle := r.configured && !r.enabled, r.HandlePull
+			r.mu.Unlock()
+			if handle == nil {
+				runnerError(w, 404, "not found")
+				return
+			}
+			if disabled {
+				runnerError(w, 409, "disabled")
+				return
+			}
+			ctx, cancel := context.WithTimeout(q.Context(), 15*time.Second)
+			defer cancel()
+			v, err := handle(ctx, in)
+			if err != nil {
+				runnerError(w, 502, "pull failed")
+				return
+			}
+			raw, err := json.Marshal(v)
+			if err != nil || len(raw) > 1<<20 {
+				runnerError(w, 502, "pull response exceeds 1 MiB")
+				return
+			}
+			_, _ = w.Write(raw)
 		case q.Method == "POST" && strings.HasPrefix(q.URL.Path, "/actions/"):
 			var in struct {
 				ID      int64           `json:"command_id"`

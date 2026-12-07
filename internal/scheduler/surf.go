@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"log/slog"
+	"lunarvow/internal/pluginhost"
 	"lunarvow/internal/store"
 	"lunarvow/internal/task"
 	"lunarvow/internal/worker/surf"
@@ -12,6 +13,7 @@ import (
 type SurfSignals struct {
 	Manual   <-chan struct{}
 	LifeFeed func()
+	Plugins  SurfPlugins
 }
 
 func RunSurf(ctx context.Context, s *store.QQStore, w surf.Worker, log *slog.Logger, signals ...SurfSignals) {
@@ -20,7 +22,7 @@ func RunSurf(ctx context.Context, s *store.QQStore, w surf.Worker, log *slog.Log
 		signal = signals[0]
 	}
 	repeatWake(ctx, 30*time.Second, signal.Manual, func(manual bool) {
-		if w.Lookup == nil {
+		if w.Lookup == nil && signal.Plugins == nil {
 			if manual {
 				log.Warn("自主上网未执行", "code", "surf_unavailable", "reason", "search_unconfigured")
 			}
@@ -56,9 +58,10 @@ func RunSurf(ctx context.Context, s *store.QQStore, w surf.Worker, log *slog.Log
 		tags, err := s.SurfTags(work)
 		stage := "material"
 		var hits []task.Hit
+		added := 0
 		if err == nil {
 			stage = "explore"
-			hits, err = w.Run(work, true, tags, items)
+			hits, added, err = collectSurfMaterials(work, w, signal.Plugins, tags, items, log)
 		}
 		cancel()
 		save, finish := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
@@ -72,9 +75,63 @@ func RunSurf(ctx context.Context, s *store.QQStore, w surf.Worker, log *slog.Log
 			log.Warn("自主上网本轮结束", "code", "surf_failed", "stage", stage, "reason", failureReason(err))
 			return
 		}
-		log.Info("自主上网完成", "manual", manual, "hits", len(hits))
-		if len(hits) > 0 && signal.LifeFeed != nil {
+		log.Info("自主上网完成", "manual", manual, "hits", len(hits), "plugin_items", added)
+		if (len(hits) > 0 || added > 0) && signal.LifeFeed != nil {
 			signal.LifeFeed()
 		}
 	})
+}
+
+// SurfPlugins is supplied by the same plugin platform service used by the admin API.
+type SurfPlugins interface {
+	ActivePullPlugins(context.Context) ([]store.ExternalPlugin, error)
+	PullPlugin(context.Context, string, pluginhost.PullRequest) (pluginhost.PullResponse, error)
+	ImportPulledItems(context.Context, string, []pluginhost.PullItem) (int, error)
+}
+
+func collectSurfMaterials(ctx context.Context, w surf.Worker, plugins SurfPlugins, tags []string, limit int, log *slog.Logger) ([]task.Hit, int, error) {
+	added := 0
+	if plugins != nil {
+		// Charge only discovery/pull IO to this budget; media ingestion has its own timeout.
+		remaining := 25 * time.Second
+		started := time.Now()
+		discovery, cancel := context.WithTimeout(ctx, 3*time.Second)
+		list, err := plugins.ActivePullPlugins(discovery)
+		cancel()
+		remaining -= time.Since(started)
+		if err != nil {
+			log.Warn("插件资讯发现延后", "code", "plugin_pull_list_failed")
+		}
+		for i, p := range list {
+			if added >= limit || ctx.Err() != nil || remaining <= 0 {
+				break
+			}
+			// Reserve a fair share for later plugins if this one is slow or offline.
+			pull, stopPull := context.WithTimeout(ctx, min(15*time.Second, remaining/time.Duration(len(list)-i)))
+			started = time.Now()
+			result, e := plugins.PullPlugin(pull, p.PluginID, pluginhost.PullRequest{Keywords: tags, Limit: limit - added})
+			stopPull()
+			remaining -= time.Since(started)
+			if e != nil {
+				log.Warn("插件资讯拉取跳过", "code", "plugin_pull_failed", "plugin_id", p.PluginID)
+				continue
+			}
+			ingest, stopIngest := context.WithTimeout(ctx, 15*time.Second)
+			n, e := plugins.ImportPulledItems(ingest, p.PluginID, result.Items)
+			stopIngest()
+			added += n
+			if e != nil {
+				log.Warn("插件资讯入库延后", "code", "plugin_pull_ingest_failed", "plugin_id", p.PluginID)
+			}
+		}
+	}
+	if added >= limit {
+		return nil, added, nil
+	}
+	hits, err := w.Run(ctx, true, tags, limit-added)
+	if err != nil && added > 0 {
+		log.Warn("网页资讯暂不可用", "code", "surf_web_failed")
+		err = nil
+	}
+	return hits, added, err
 }

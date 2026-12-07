@@ -300,7 +300,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 			defer close(qqDone)
 			qqruntime.Runtime{
 				Client: qqClient, Pool: pool, Policy: policy, Log: log, Chat: gateway, Lookup: lookup, Memory: mem,
-				AdminID: cfg.QQ.AdminID, RSI: rsiService, Blobs: blobs, Signals: background,
+				AdminID: cfg.QQ.AdminID, RSI: rsiService, Blobs: blobs, Signals: background, ExternalPlugins: options.ExternalPlugins,
 			}.Run(qqCtx)
 		}()
 		defer func() { stopQQ(); <-qqDone }()

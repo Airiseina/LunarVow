@@ -1,4 +1,4 @@
-# 外部插件协议 v2.1 与纯 Go SDK 规范
+# 外部插件协议 v2.2 与纯 Go SDK 规范
 
 外部插件部署在独立仓库与独立进程/容器中。云端主程序仅提供注册、热配置、动作队列、目标策略、图文合并转发、见闻大脑总结、形象请求队列与回执查询，不执行外部插件代码或宿主机命令。内置编译期插件继续使用 [sdk/plugin.go](../sdk/plugin.go)。
 
@@ -29,7 +29,7 @@ LUNARVOW_PLUGIN_TOKEN=<面板生成的一次性 Token>
 {
   "plugin_id": "daily-report",
   "name": "每日资讯",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "在独立容器收集和整理公开资讯",
   "repo_url": "https://example.com/plugins/daily-report",
   "capabilities": ["push_forward"],
@@ -87,6 +87,7 @@ LUNARVOW_PLUGIN_TOKEN=<面板生成的一次性 Token>
 | `push_forward` | `POST /api/plugins/v1/push` | 简报类图文合并转发卡片（不写聊天轨迹、好感度、记忆与 RSI） |
 | `life_feed` | `POST /api/plugins/v1/life-feed` | 上报原始公开素材（视频/字幕/番剧/听歌/文章/高优事件），**插件免配模型 Key**，由云端大脑统一总结入 `bot_life_feeds`、按门槛沉淀至 `bot_self` 记忆，并在 `trigger_event=true` 且高分时触发私聊/群聊见闻分享 |
 | `profile_write` | `POST /api/plugins/v1/profile-actions` | 提交 9 项 NapCat 原生形象/空间动作请求，统一收口到云端频控账本、隐私过滤与双独立熔断器 |
+| `pull_read` | Bot → HTTP 插件 `POST /pull` | Bot 按自身调度读取公开素材；复用见闻入库与云端模型总结，插件无需模型 Key，也不获得 `/life-feed` 主动上报权限 |
 | `chat_tool` | *(预留常量)* | 远期预留只读聊天查询工具能力 |
 
 ---
@@ -153,6 +154,7 @@ LUNARVOW_PLUGIN_TOKEN=<面板生成的一次性 Token>
 | --- | --- |
 | `GET /manifest` | 返回 Manifest JSON |
 | `PUT /config` | 接收 `enabled, config_version, config_values`，更新本地配置快照 |
+| `POST /pull` | 可选 PullRequest，返回原始 PullResponse；限 15 秒 / 1 MiB，需管理员实授 pull_read |
 | `POST /actions/:actionId` | 接收 `command_id, payload`，返回 `{"state":"completed"\|"failed","result":"简要结果"}` |
 
 所有出站 HTTP 调用均在数据库事务外执行，单次超时 15 秒。
@@ -182,9 +184,33 @@ LUNARVOW_PLUGIN_TOKEN=<面板生成的一次性 Token>
 ## 10. 纯标准库 Go 插件 SDK（`sdk/external`）
 
 `github.com/Airiseina/LunarVow/sdk/external` 为独立嵌套 Go 模块，**零第三方依赖**，开箱提供：
-- 强类型 Manifest / Schema Builder 与四项能力常量（`CapPushForward`、`CapLifeFeed`、`CapProfileWrite`、`CapChatTool`）；
+- 强类型 Manifest / Schema Builder 与五项能力常量（`CapPushForward`、`CapLifeFeed`、`CapProfileWrite`、`CapChatTool`、`CapPullRead`）；
 - `pull` / `http` 双模 `Runner`（30 秒心跳、配置热回调、原子命令持久化防重、指数退避与优雅停机）；
 - 对接 `log/slog` 的脱敏环形日志处理器 `RingLogHandler`（保留最近 15 行，自动脱敏 Token 与 secret 字段）；
 - 强类型客户端（`Push`、`ReportLifeFeed`、`RequestProfileAction`、`HasCapability`）。
 
 详细用法与示例见 [sdk/external/README.md](../sdk/external/README.md)。
+
+## 11. Bot 主动拉取（v2.2）
+
+同服务器 HTTP 插件默认是被动服务，不需要主动注册、心跳、本地定时或出站 Token。Bot 发现 Manifest 后同步 PUT /config；后续配置、启停仍由 Bot 下发。HTTP 拉取资格只取决于 mode=http、enabled=true、管理员已授 pull_read，不以 pull 心跳在线标记为门槛。默认实授仍为 push_forward，声明或更新 Manifest 永不自提权。
+
+Bot 调用 POST /pull，请求字段均可选，{} 表示最新资讯：
+
+```json
+{"topic":"","keywords":["AI","开源"],"limit":8,"fetch_article":false}
+```
+
+响应示例：
+
+```json
+{"items":[{"idempotency_key":"hot-briefing:sha256","kind":"article","title":"标题","url":"https://example.com/news","source":"来源","section":"科技","text":"精简摘录","images":[],"published_at":"2026-12-07T08:00:00Z"}],"summary":"采集说明"}
+```
+
+单次响应≤1MiB，Bot超时15秒；简报插件内部采集预算12秒，默认8条、最多20条，text≤2000字符，最多6个有效HTTP(S)图片链接，不下载配图、不调用插件LLM。SDK使用现有Bearer鉴权、4MiB请求上限，停用409，未实现回调404。HandlePull 在 Runner 锁外执行，回调自行获取一份业务配置快照，不阻塞配置更新。
+
+Bot 在已有自主上网窗口（含管理员“立即上网”）读取 SurfTags，先调用获授的 HTTP 插件，发现/拉取累计预算25秒，各插件独立限时并为后续插件保留份额；入库从外层上下文另取最多15秒，不消耗拉取预算；按现有本轮条数设置补足其他来源。HTTP请求均在数据库短状态读写完成之后发起。离线、超时、错误只记录安全码并降级。
+
+原始条目复用 ReportLifeFeed 的验证、图片准备与 AddLifeFeed 的幂等写入，再唤醒 RunLifeFeed；元数据保存 source/section，设置 trigger_event=true，按既有高分分享规则处理。pull_read 不需要额外授予 life_feed，也不让插件调用该上报接口。没有新增总控 Router、数据库迁移或独立总开关。
+
+需要完整简报卡片时，管理员仍可 PluginAction(run_now)，此时插件按需配置出站 Scoped Token与自己的模型，push_forward 独立授权。本地/NAT插件继续使用原 pull 模式注册、30秒心跳和自定时，不受 HTTP 被动服务调整影响。

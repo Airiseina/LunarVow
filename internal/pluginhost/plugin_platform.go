@@ -166,6 +166,9 @@ func (s *ExternalService) Connect(ctx context.Context, in PluginConnect, reserve
 	}
 	if in.Mode == "http" {
 		sync, err := s.RegisterManifest(ctx, in.PluginID, in.ExternalManifest)
+		if err == nil {
+			err = s.SyncControl(ctx, in.PluginID)
+		}
 		return token, sync, err
 	}
 	p, err := repo.Plugin(ctx, in.PluginID)
@@ -313,7 +316,7 @@ func (s *ExternalService) httpPlugin(ctx context.Context, base, token, method, p
 func ValidateCapabilities(caps []string) error {
 	for _, v := range caps {
 		switch v {
-		case "push_forward", "life_feed", "profile_write", "chat_tool":
+		case "push_forward", "life_feed", "profile_write", "chat_tool", "pull_read":
 		default:
 			return store.InputError("未知能力：" + v)
 		}

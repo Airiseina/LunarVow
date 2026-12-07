@@ -11,7 +11,31 @@ const (
 	CapLifeFeed     = "life_feed"
 	CapProfileWrite = "profile_write"
 	CapChatTool     = "chat_tool"
+	CapPullRead     = "pull_read"
 )
+
+// PullRequest asks an HTTP plugin for raw public material, without plugin-side LLM work.
+type PullRequest struct {
+	Topic        string   `json:"topic,omitempty"`
+	Keywords     []string `json:"keywords,omitempty"`
+	Limit        int      `json:"limit,omitempty"`
+	FetchArticle bool     `json:"fetch_article,omitempty"`
+}
+type PullItem struct {
+	IdempotencyKey string     `json:"idempotency_key"`
+	Kind           string     `json:"kind"`
+	Title          string     `json:"title"`
+	URL            string     `json:"url"`
+	Source         string     `json:"source"`
+	Section        string     `json:"section"`
+	Text           string     `json:"text"`
+	Images         []string   `json:"images"`
+	PublishedAt    *time.Time `json:"published_at,omitempty"`
+}
+type PullResponse struct {
+	Items   []PullItem `json:"items"`
+	Summary string     `json:"summary"`
+}
 
 type Field struct {
 	Type     string           `json:"type"`

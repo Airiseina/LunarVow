@@ -7,7 +7,7 @@ import SchemaForm from '../components/SchemaForm.vue'
 const builtin = ref<any[]>([]), external = ref<any[]>([]), error = ref(''), busy = ref(false)
 const connecting=ref(false), selected=ref<any>(null), token=ref(''), configValues=ref<Record<string,any>>({})
 const connection=reactive({plugin_id:'',name:'',mode:'pull',repo_url:'',endpoint_url:'',bearer_token:'',granted_capabilities:['push_forward']})
-const caps=['push_forward','life_feed','profile_write','chat_tool']
+const caps=['push_forward','life_feed','profile_write','chat_tool','pull_read']
 const fieldErrors=ref<Record<string,string>>({})
 async function saveCaps(){if(!await action(`/api/admin/plugins/${selected.value.plugin_id}/capabilities`,{granted:selected.value.granted_capabilities},'PUT'))await load()}
 async function connect(){try{const data=await post('/api/admin/plugins',connection);token.value=data.plugin_token;connection.plugin_id=data.plugin_id;await load();MessagePlugin.success('插件已接入，请保存一次性 Token')}catch(e:any){MessagePlugin.error(e.message)}}

@@ -19,6 +19,7 @@ import (
 	"lunarvow/internal/diagnostics"
 	"lunarvow/internal/model"
 	"lunarvow/internal/napcat"
+	"lunarvow/internal/pluginhost"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/redline"
 	"lunarvow/internal/router"
@@ -34,18 +35,19 @@ import (
 )
 
 type Runtime struct {
-	Signals    *BackgroundSignals
-	Client     *napcat.Client
-	Pool       *pgxpool.Pool
-	Policy     qq.Policy
-	Log        *slog.Logger
-	Chat       *model.Gateway
-	Lookup     task.Lookup
-	AdminID    string
-	Memory     store.MemoryServices
-	Blobs      storage.BlobStore
-	RSI        *store.RSI
-	searchFlow *search.Flow
+	ExternalPlugins *pluginhost.ExternalService
+	Signals         *BackgroundSignals
+	Client          *napcat.Client
+	Pool            *pgxpool.Pool
+	Policy          qq.Policy
+	Log             *slog.Logger
+	Chat            *model.Gateway
+	Lookup          task.Lookup
+	AdminID         string
+	Memory          store.MemoryServices
+	Blobs           storage.BlobStore
+	RSI             *store.RSI
+	searchFlow      *search.Flow
 }
 
 func (r Runtime) Run(ctx context.Context) {
@@ -189,7 +191,11 @@ func (r Runtime) Run(ctx context.Context) {
 		}()
 		participation := scheduler.Participation{Ledger: ledger, Policy: r.Policy, Client: r.Client, Log: r.Log}
 		for _, run := range []func(context.Context){participation.Schedules, participation.GroupOpen, participation.CalendarScan, func(c context.Context) {
-			scheduler.RunSurf(c, ledger, surf.Worker{Lookup: r.Lookup, Queries: r.Chat.SurfQueries}, r.Log, scheduler.SurfSignals{Manual: r.Signals.Surf, LifeFeed: r.Signals.WakeLifeFeed})
+			var pullSources scheduler.SurfPlugins
+			if r.ExternalPlugins != nil {
+				pullSources = r.ExternalPlugins
+			}
+			scheduler.RunSurf(c, ledger, surf.Worker{Lookup: r.Lookup, Queries: r.Chat.SurfQueries}, r.Log, scheduler.SurfSignals{Manual: r.Signals.Surf, LifeFeed: r.Signals.WakeLifeFeed, Plugins: pullSources})
 		}} {
 			done := make(chan struct{})
 			chatDone = append(chatDone, done)
