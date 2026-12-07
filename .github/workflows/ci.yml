@@ -47,11 +47,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: false
+          cache: true
       - name: Go vet (including integration tag)
-        run: go vet -mod=vendor -tags=integration ./...
+        run: go vet -mod=readonly -tags=integration ./...
       - name: Go unit tests with race detector
-        run: go test -mod=vendor -race -count=1 ./...
+        run: go test -mod=readonly -race -count=1 ./...
       - name: External SDK vet and race tests
         working-directory: sdk/external
         run: |
@@ -61,8 +61,8 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: |
-          go build -mod=vendor -trimpath -o "$RUNNER_TEMP/bot" ./cmd/bot
-          go build -mod=vendor -trimpath -o "$RUNNER_TEMP/plugin-runner" ./cmd/plugin-runner
+          go build -mod=readonly -trimpath -o "$RUNNER_TEMP/bot" ./cmd/bot
+          go build -mod=readonly -trimpath -o "$RUNNER_TEMP/plugin-runner" ./cmd/plugin-runner
 
   docker-smoke:
     needs: [frontend, backend]

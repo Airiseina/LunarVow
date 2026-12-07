@@ -2,12 +2,11 @@ FROM --platform=$BUILDPLATFORM golang:1.26.10-bookworm AS build
 WORKDIR /src
 ENV GOTOOLCHAIN=local
 COPY go.mod go.sum ./
-COPY vendor ./vendor
 COPY internal/pluginrunner ./internal/pluginrunner
 COPY cmd/plugin-runner ./cmd/plugin-runner
 ARG TARGETOS
 ARG TARGETARCH
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -mod=vendor -trimpath -ldflags="-s -w" -o /out/plugin-runner ./cmd/plugin-runner
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -mod=readonly -trimpath -ldflags="-s -w" -o /out/plugin-runner ./cmd/plugin-runner
 
 FROM alpine:3.23
 RUN apk add --no-cache ca-certificates tzdata \
