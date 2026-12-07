@@ -18,7 +18,7 @@ import (
 // PullRequest asks an HTTP plugin for raw public material, without plugin-side LLM work.
 type PullRequest struct {
 	Topic        string   `json:"topic,omitempty"`
-	Keywords     []string `json:"keywords,omitempty"`
+	Keywords     []string `json:"keywords"` // Preserve [] so plugins can bypass configured topic hints.
 	Limit        int      `json:"limit,omitempty"`
 	FetchArticle bool     `json:"fetch_article,omitempty"`
 }
@@ -147,12 +147,18 @@ func (s *ExternalService) PullPlugin(ctx context.Context, id string, req PullReq
 	if req.Limit <= 0 {
 		req.Limit = 8
 	}
-	req.Limit = min(req.Limit, 20)
+	req.Limit = min(req.Limit, 30)
 	var out PullResponse
 	if err = s.httpPlugin(ctx, p.EndpointURL, p.EndpointToken, http.MethodPost, "pull", req, &out); err != nil {
 		return PullResponse{}, err
 	}
-	return cleanPullResponse(id, out, req.Limit), nil
+	cleaned := cleanPullResponse(id, out, req.Limit)
+	if repo, repoErr := s.Platform(ctx); repoErr == nil {
+		save, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		_ = repo.HeartbeatPlugin(save, id, "已拉取", fmt.Sprintf("最近拉取 %d 条素材", len(cleaned.Items)), nil)
+		stop()
+	}
+	return cleaned, nil
 }
 
 // ImportPulledItems reuses the life-feed validator, image preparation and persistent deduplication.

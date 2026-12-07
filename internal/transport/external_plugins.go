@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -14,6 +15,8 @@ import (
 
 func pluginResult(c *gin.Context, value any, err error) {
 	switch {
+	case errors.Is(err, pluginhost.ErrPullReadDenied):
+		c.JSON(403, gin.H{"error": err.Error()})
 	case errors.Is(err, pluginhost.ErrRunnerUnavailable):
 		c.JSON(503, gin.H{"error": err.Error()})
 	case errors.Is(err, pluginhost.ErrLifeFeedDisabled), errors.Is(err, store.ErrPluginDisabled), errors.Is(err, store.ErrPluginOnline), errors.Is(err, store.ErrPluginConflict), errors.Is(err, store.ErrPluginBuiltin):
@@ -64,6 +67,22 @@ func registerPluginAPI(admin *gin.RouterGroup, o Options, username string) {
 				return
 			}
 			external = v
+			if o.PluginStore != nil && o.PluginStore.Runner.Configured() {
+				healthCtx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+				h, err := o.PluginStore.Runner.Health(healthCtx)
+				cancel()
+				if err == nil && h.OK {
+					running := map[string]bool{}
+					for _, rp := range h.Plugins {
+						running[rp.PluginID] = rp.Status == "running"
+					}
+					for i := range external {
+						if external[i].ManagedByRunner {
+							external[i].Online = running[external[i].PluginID]
+						}
+					}
+				}
+			}
 		}
 		c.JSON(200, gin.H{"builtin": builtin, "external": external})
 	})

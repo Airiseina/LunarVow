@@ -34,8 +34,20 @@ interface Installed { plugin_id: string; version: string; granted_capabilities?:
 interface Prepare { registry_id?: number; plugin_id?: string; repo_url?: string }
 
 export const runtimeLabels: Record<Runtime, string> = { managed_binary: '云端托管', docker_compose: '容器插件', local_pull: '本地电脑' }
+export const runtimeDescriptions: Record<Runtime, string> = {
+  managed_binary: '由云端 plugin-runner 自动下载、校验并托管运行，无需额外启动容器',
+  docker_compose: '以独立容器运行，生成 Compose 片段启动后通过 HTTP 直连',
+  local_pull: '运行在本地电脑或家庭内网，通过反向心跳接入，无需公网 IP 或 FRP',
+}
 export const capabilityLabels: Record<string, string> = {
   push_forward: '推送图文卡片', pull_read: '读取公开素材', life_feed: '上报公开见闻', profile_write: '个人形象与空间', chat_tool: '聊天查询工具（预留）',
+}
+export const capabilityDescriptions: Record<string, string> = {
+  pull_read: '允许星奈拉取该插件的公开素材，同时用于「自主上网 / 见闻流」以及「主程序总结并推送 QQ 图文转发卡片」（无需插件 Token 或模型密钥）',
+  push_forward: '仅用于外部独立脚本或本地插件自行主动推回 Bot；云端托管插件已由主程序通过「读取公开素材」代为总结并推送，无需勾选此项',
+  life_feed: '允许插件主动上报公开见闻动态，进入「见闻流」供星奈在闲聊中自然提及',
+  profile_write: '允许插件更新星奈头像、个性签名、在线状态或 QQ 空间动态（受风控熔断保护）',
+  chat_tool: '预留能力：允许星奈在实时对话中按需调用插件工具查询公开信息',
 }
 export function httpLink(value?: string) {
   try { const url = new URL(value || ''); return ['http:', 'https:'].includes(url.protocol) ? url.href : '' } catch { return '' }

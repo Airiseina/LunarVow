@@ -256,6 +256,9 @@ func (s *ExternalService) PluginAction(ctx context.Context, id, action string, p
 		if err = repo.FinishPluginCommand(save, id, cid, state, result); err != nil {
 			return cid, err
 		}
+		if state == "completed" {
+			_ = repo.HeartbeatPlugin(save, id, "动作完成", pullText(result, 120), nil)
+		}
 		return cid, callErr
 	}
 	return cid, nil
@@ -280,7 +283,7 @@ func (s *ExternalService) httpPlugin(ctx context.Context, base, token, method, p
 			return err
 		}
 	}
-	work, stop := context.WithTimeout(ctx, 15*time.Second)
+	work, stop := context.WithTimeout(ctx, 20*time.Second)
 	defer stop()
 	req, err := http.NewRequestWithContext(work, method, endpoint, bytes.NewReader(body))
 	if err != nil {
@@ -294,7 +297,7 @@ func (s *ExternalService) httpPlugin(ctx context.Context, base, token, method, p
 	}
 	client := s.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = &http.Client{Timeout: 20 * time.Second}
 	}
 	response, err := client.Do(req)
 	if err != nil {

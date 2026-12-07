@@ -23,11 +23,14 @@ type ExternalRepository interface {
 	Finish(context.Context, string, store.ExternalRun) error
 }
 type ExternalService struct {
-	HTTPClient *http.Client
-	Open       func(context.Context) (ExternalRepository, error)
-	AdminID    string
-	Send       func(context.Context, qq.ForwardRequest) qq.ForwardResult
-	Prepare    func(context.Context, []qq.ForwardNode) ([]qq.ForwardNode, error)
+	HTTPClient        *http.Client
+	Open              func(context.Context) (ExternalRepository, error)
+	AdminID           string
+	Send              func(context.Context, qq.ForwardRequest) qq.ForwardResult
+	Prepare           func(context.Context, []qq.ForwardNode) ([]qq.ForwardNode, error)
+	SummarizeBriefing func(context.Context, []PullItem) ([]qq.ForwardNode, json.RawMessage, string, error)
+	// The original callback remains available to existing integrations.
+	SummarizeBriefingWithOptions func(context.Context, []PullItem, PullForwardOptions) ([]qq.ForwardNode, json.RawMessage, string, error)
 }
 type PluginPush struct {
 	IdempotencyKey string           `json:"idempotency_key"`
@@ -92,23 +95,27 @@ func textSummary(value any) bool {
 	return true
 }
 func (s *ExternalService) Push(ctx context.Context, id string, p PluginPush) (PluginPushResult, error) {
+	run, duplicate, err := s.push(ctx, id, p)
+	return PluginPushResult{RunID: run.ID, State: run.State, Duplicate: duplicate, Report: run.Report}, err
+}
+
+func (s *ExternalService) push(ctx context.Context, id string, p PluginPush) (store.ExternalRun, bool, error) {
 	if err := p.Validate(); err != nil {
-		return PluginPushResult{}, err
+		return store.ExternalRun{}, false, err
 	}
 	if !qq.ID(s.AdminID).Positive() {
-		return PluginPushResult{}, store.InputError("需先配置管理员 QQ")
+		return store.ExternalRun{}, false, store.InputError("需先配置管理员 QQ")
 	}
 	repo, err := s.Open(ctx)
 	if err != nil {
-		return PluginPushResult{}, err
+		return store.ExternalRun{}, false, err
 	}
 	if len(p.Summary) == 0 {
 		p.Summary = json.RawMessage(`{}`)
 	}
 	run, duplicate, err := repo.Begin(ctx, id, store.ExternalRun{TriggerKind: p.TriggerKind, IdempotencyKey: p.IdempotencyKey, Title: p.Title, ItemCount: p.ItemCount, Summary: p.Summary})
-	result := PluginPushResult{RunID: run.ID, State: run.State, Duplicate: duplicate}
 	if err != nil || duplicate {
-		return result, err
+		return run, duplicate, err
 	}
 	run.Report = []store.PluginDelivery{}
 	run.State = "failed"
@@ -152,10 +159,9 @@ func (s *ExternalService) Push(ctx context.Context, id string, p PluginPush) (Pl
 	save, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer stop()
 	if err = repo.Finish(save, id, run); err != nil {
-		return result, err
+		return run, false, err
 	}
-	result.State, result.Report = run.State, run.Report
-	return result, nil
+	return run, false, nil
 }
 
 func ValidPluginID(id string) bool {

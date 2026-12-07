@@ -202,19 +202,25 @@ Bot 调用 POST /pull，请求字段均可选，{} 表示最新资讯：
 {"topic":"","keywords":["AI","开源"],"limit":8,"fetch_article":false}
 ```
 
+`keywords` 省略或为 `null` 时保留插件已有的面板主题提示；显式 `keywords: []` 表示本次按综合热榜召回，不叠加面板主题。
+
 响应示例：
 
 ```json
 {"items":[{"idempotency_key":"hot-briefing:sha256","kind":"article","title":"标题","url":"https://example.com/news","source":"来源","section":"科技","text":"精简摘录","images":[],"published_at":"2026-12-07T08:00:00Z"}],"summary":"采集说明"}
 ```
 
-单次响应≤1MiB，Bot超时15秒；简报插件内部采集预算12秒，默认8条、最多20条，text≤2000字符，最多6个有效HTTP(S)图片链接，不下载配图、不调用插件LLM。SDK使用现有Bearer鉴权、4MiB请求上限，停用409，未实现回调404。HandlePull 在 Runner 锁外执行，回调自行获取一份业务配置快照，不阻塞配置更新。
+单次响应≤1MiB，Bot超时15秒；daily-briefing 内部总预算14秒，抓正文时先为列表采集分配7秒，余下时间并发抓取正文和缺失配图。请求 `fetch_article=true` 或面板 `fetch_article` 开启均会抓取。默认8条、最多30条候选，text≤2000字符，最多6个有效HTTP(S)图片链接，不下载配图、不调用插件LLM。SDK使用现有Bearer鉴权、4MiB请求上限，停用409，未实现回调404。HandlePull 在 Runner 锁外执行，回调自行获取一份业务配置快照，不阻塞配置更新。
 
 Bot 在已有自主上网窗口（含管理员“立即上网”）读取 SurfTags，先调用获授的 HTTP 插件，发现/拉取累计预算25秒，各插件独立限时并为后续插件保留份额；入库从外层上下文另取最多15秒，不消耗拉取预算；按现有本轮条数设置补足其他来源。HTTP请求均在数据库短状态读写完成之后发起。离线、超时、错误只记录安全码并降级。
 
 原始条目复用 ReportLifeFeed 的验证、图片准备与 AddLifeFeed 的幂等写入，再唤醒 RunLifeFeed；元数据保存 source/section，设置 trigger_event=true，按既有高分分享规则处理。pull_read 不需要额外授予 life_feed，也不让插件调用该上报接口。没有新增总控 Router、数据库迁移或独立总开关。
 
-需要完整简报卡片时，管理员仍可 PluginAction(run_now)，此时插件按需配置出站 Scoped Token与自己的模型，push_forward 独立授权。本地/NAT插件继续使用原 pull 模式注册、30秒心跳和自定时，不受 HTTP 被动服务调整影响。
+管理员可调用 `POST /api/admin/plugins/:id/pull-forward`（会话与 CSRF 鉴权，请求及 WriteDeadline 均为90秒）或点击详情中的“主程序拉取并推送 QQ 合并转发”：主程序拉取最多30条候选素材，复用面板的 summary 模型按关注主题语义精选，生成“概览 → 分板块目录 → 全局连续编号详情”三段式节点，再按素材编号附上真实平台名、原文链接与配图（每条最多2张、总计最多15张），通过现有 QQ 转发链路发送给管理员及启用目标，返回 `{ "run": ... }` 并写入现有 `external_plugin_runs` 历史。仅需插件为 HTTP 模式、已启用且实授 `pull_read`，不需要插件出站 Token、插件模型密钥或 `push_forward`；空素材或模型失败/非JSON会明确报错，不发送空卡片。
+
+推送请求 body 可省略或使用 `{}`，也可传 `{ "max_items": 12, "topics": ["动漫", "游戏"], "dedup_hours": 24 }`。目标条数限制为3–20，未指定时沿用插件 `config_values.max_items`、缺省10；未传 `topics`（或传 `null`）沿用 `config_values.topics`，显式 `topics: []` 则按综合热榜精选。模型收到 `target_count`、`focus_topics` 与编号 `items`（含标题、来源、板块、正文），按语义优先选择主题相关资讯并归类置顶，不做字面关键词硬过滤。`dedup_hours` 缺省24，负数表示强制重推；按现有最近20次历史读取窗口内 completed 记录的 `cards[*].urls`（兼容旧 `items[*].links`），无新内容时明确提示并停止推送。Summary 保存每条的 `section/title/lead/facts/sources/source_names/urls`，运行条数记录实际精选数。
+
+daily-briefing 3.1.0 在 `PLUGIN_MODE=http` 且 `PLUGIN_AUTO_SCHEDULE=false` 时仅声明 `pull_read` 和 `test_sources` 动作，隐藏旧独立推送的定时、模型和图片预算字段，保留全部采集配置。非被动模式仍可使用 `run_now`、插件出站 Scoped Token 与自己的模型（需独立授予 `push_forward`）；本地/NAT注册、30秒心跳、自定时及 CLI 保持兼容。
 
 ## 12. 插件商店与伴生 Runner
 

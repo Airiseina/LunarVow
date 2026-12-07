@@ -1,6 +1,7 @@
 package pluginhost
 
 import (
+	"encoding/json"
 	"lunarvow/internal/store"
 	"lunarvow/internal/trace"
 	"strings"
@@ -119,6 +120,36 @@ func TestPluginConfigAllPathsAndExplicitNull(t *testing.T) {
 		if v[key] != nil {
 			t.Fatal("null replaced", key)
 		}
+	}
+}
+
+func TestPluginSchemaEmptyObjectListSerializesAsJSONArray(t *testing.T) {
+	schema := map[string]store.PluginField{
+		"custom_sources": {
+			Type:     "list",
+			ItemType: "object",
+			Default:  []any{},
+			Items: map[string]store.PluginField{
+				"name":    {Type: "string"},
+				"url":     {Type: "string"},
+				"enabled": {Type: "bool", Default: true},
+			},
+		},
+	}
+	merged := MergePluginDefaults(schema, nil)
+	raw, err := json.Marshal(merged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"custom_sources":[]`) {
+		t.Fatalf("expected empty JSON array, got %s", raw)
+	}
+	var roundTripped map[string]any
+	if err := json.Unmarshal(raw, &roundTripped); err != nil {
+		t.Fatal(err)
+	}
+	if errs := ValidatePluginConfigAll(schema, roundTripped); len(errs) != 0 {
+		t.Fatalf("unexpected validation errors after JSON round-trip: %v", errs)
 	}
 }
 func TestPluginLogsMaskBeforeRuneTruncation(t *testing.T) {

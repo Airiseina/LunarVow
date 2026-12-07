@@ -490,6 +490,9 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 		}
 		if err == nil {
 			outputLimit := 1200
+			if c.Purpose == "plugin" {
+				outputLimit = 12000
+			}
 			res.Text = truncate(strings.TrimSpace(res.Text), outputLimit)
 			if res.Text == "" && !(c.Purpose == "probe" && res.Usage != nil && res.Usage.Total > 0) {
 				err = Failure{Code: "empty_response"}

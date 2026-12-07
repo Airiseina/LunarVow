@@ -107,9 +107,9 @@ func collectSurfMaterials(ctx context.Context, w surf.Worker, plugins SurfPlugin
 				break
 			}
 			// Reserve a fair share for later plugins if this one is slow or offline.
-			pull, stopPull := context.WithTimeout(ctx, min(15*time.Second, remaining/time.Duration(len(list)-i)))
+			pull, stopPull := context.WithTimeout(ctx, min(18*time.Second, remaining/time.Duration(len(list)-i)))
 			started = time.Now()
-			result, e := plugins.PullPlugin(pull, p.PluginID, pluginhost.PullRequest{Keywords: tags, Limit: limit - added})
+			result, e := plugins.PullPlugin(pull, p.PluginID, pluginhost.PullRequest{Keywords: tags, Limit: limit - added, FetchArticle: true})
 			stopPull()
 			remaining -= time.Since(started)
 			if e != nil {

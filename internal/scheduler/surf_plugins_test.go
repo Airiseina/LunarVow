@@ -18,6 +18,7 @@ type surfPluginFake struct {
 	pulls, imports int
 	fail           bool
 	limits         []int
+	fetchArticles  []bool
 }
 
 type timedSurfPlugins struct {
@@ -92,6 +93,7 @@ func (f *surfPluginFake) ActivePullPlugins(context.Context) ([]store.ExternalPlu
 func (f *surfPluginFake) PullPlugin(_ context.Context, id string, r pluginhost.PullRequest) (pluginhost.PullResponse, error) {
 	f.pulls++
 	f.limits = append(f.limits, r.Limit)
+	f.fetchArticles = append(f.fetchArticles, r.FetchArticle)
 	if f.fail || id == "offline" {
 		return pluginhost.PullResponse{}, errors.New("private_fixture_token")
 	}
@@ -122,6 +124,11 @@ func TestSurfPluginOfflineFallsBackWithoutLeakingErrors(t *testing.T) {
 		}
 		if err != nil || n != want || len(hits) != 1 || searches != 1 || f.pulls != 2 {
 			t.Fatal(n, hits, searches, err)
+		}
+		for _, fetch := range f.fetchArticles {
+			if !fetch {
+				t.Fatal("plugin pull did not request article text and images")
+			}
 		}
 		if bytes.Contains(logs.Bytes(), []byte("private_fixture_token")) {
 			t.Fatal("raw failure leaked")

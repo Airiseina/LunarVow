@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"lunarvow/internal/store"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +32,9 @@ func (r *pullRepo) List(context.Context) ([]store.ExternalPlugin, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return []store.ExternalPlugin{r.p}, nil
+}
+func (r *pullRepo) HeartbeatPlugin(context.Context, string, string, string, *[]string) error {
+	return nil
 }
 func (r *pullRepo) LifeConfig(context.Context) (store.LifeFeedConfig, error) {
 	return store.LifeFeedConfig{Enabled: true}, nil
@@ -115,5 +119,28 @@ func TestPullPluginResponseLimitAndSafeOfflineErrors(t *testing.T) {
 	server.Close()
 	if _, err := svc.PullPlugin(t.Context(), "test", PullRequest{}); err == nil || strings.Contains(err.Error(), server.URL) {
 		t.Fatal("offline error", err)
+	}
+}
+
+func TestPullPluginCandidatePoolDefaultAndThirtyLimit(t *testing.T) {
+	var requested atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req PullRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		requested.Store(int32(req.Limit))
+		out := PullResponse{}
+		for i := 0; i < 35; i++ {
+			out.Items = append(out.Items, PullItem{Title: fmt.Sprintf("素材%d", i), URL: fmt.Sprintf("https://source.test/%d", i)})
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer server.Close()
+	repo := &pullRepo{p: store.ExternalPlugin{ExternalManifest: store.ExternalManifest{Mode: "http", EndpointURL: server.URL}, Enabled: true, GrantedCapabilities: []string{"pull_read"}}}
+	svc := ExternalService{HTTPClient: server.Client(), Open: func(context.Context) (ExternalRepository, error) { return repo, nil }}
+	for _, tc := range []struct{ input, want int }{{0, 8}, {24, 24}, {100, 30}} {
+		out, err := svc.PullPlugin(t.Context(), "news", PullRequest{Limit: tc.input})
+		if err != nil || int(requested.Load()) != tc.want || len(out.Items) != tc.want {
+			t.Fatal(tc, len(out.Items), requested.Load(), err)
+		}
 	}
 }

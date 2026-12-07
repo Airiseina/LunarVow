@@ -129,7 +129,7 @@ func (s ExternalPlugins) SavePluginConfig(ctx context.Context, id string, values
 	return version, err
 }
 func (s ExternalPlugins) HeartbeatPlugin(ctx context.Context, id, status, summary string, logs *[]string) error {
-	tag, err := s.Pool.Exec(ctx, `UPDATE external_plugins SET last_heartbeat_at=now(),last_status=CASE WHEN $2='' THEN last_status ELSE $2 END,last_summary=CASE WHEN $3='' THEN last_summary ELSE $3 END ,recent_logs=COALESCE($4::jsonb,recent_logs) WHERE plugin_id=$1`, id, status, summary, logs)
+	tag, err := s.Pool.Exec(ctx, `UPDATE external_plugins SET last_heartbeat_at=now(),last_run_at=CASE WHEN $2='' THEN last_run_at ELSE now() END,last_status=CASE WHEN $2='' THEN last_status ELSE $2 END,last_summary=CASE WHEN $3='' THEN last_summary ELSE $3 END,recent_logs=COALESCE($4::jsonb,recent_logs) WHERE plugin_id=$1`, id, status, summary, logs)
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrPluginMissing
 	}

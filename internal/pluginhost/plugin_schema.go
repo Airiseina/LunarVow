@@ -60,13 +60,14 @@ func MergePluginDefaults(schema map[string]store.PluginField, values map[string]
 		}
 		if field.Type == "list" && field.ItemType == "object" {
 			if list, yes := v.([]any); yes {
-				copy := append([]any(nil), list...)
-				for i, item := range copy {
+				copied := make([]any, len(list))
+				copy(copied, list)
+				for i, item := range copied {
 					if object, yes := item.(map[string]any); yes {
-						copy[i] = MergePluginDefaults(field.Items, object)
+						copied[i] = MergePluginDefaults(field.Items, object)
 					}
 				}
-				v = copy
+				v = copied
 			}
 		}
 		result[k] = v

@@ -20,6 +20,18 @@ export function listOptions(field: Field): any[] {
 export function selectedListOptions(field: Field, values: any): any[] {
  return listOptions(field).map(optionValue).filter(value => Array.isArray(values) && values.some(item => sameOptionValue(item, value)))
 }
+export function hydrateConfig(schema: Record<string, Field>, values: Record<string, any> | null | undefined): Record<string, any> {
+ const out: Record<string, any> = JSON.parse(JSON.stringify(values || {}))
+ for (const [key, field] of Object.entries(schema || {})) {
+  if (field.type === 'list') {
+   if (out[key] == null) out[key] = []
+   else if (field.item_type === 'object' && Array.isArray(out[key])) out[key] = out[key].map((item: any) => hydrateConfig(field.items || {}, item))
+  } else if (field.type === 'object') {
+   out[key] = hydrateConfig(field.items || {}, out[key])
+  }
+ }
+ return out
+}
 export function submitConfig(schema: Record<string, Field>, values: Record<string,any>): Record<string,any> {
  return Object.fromEntries(Object.entries(values).map(([key,value])=>{const field=schema[key]; if (!field) return [key,value]; if (['int','float'].includes(field.type)) return [key,value===''?null:value]; if (field.type==='object' && value) return [key,submitConfig(field.items||{},value)]; if (field.type==='list' && Array.isArray(value)) return [key,value.map(item=> field.item_type==='object'?submitConfig(field.items||{},item):['int','float'].includes(field.item_type||'')&&item===''?null:item)]; return [key,value] }))
 }

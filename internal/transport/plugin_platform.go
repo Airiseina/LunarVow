@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -88,6 +89,16 @@ func registerPluginPlatformAdmin(admin *gin.RouterGroup, s *pluginhost.ExternalS
 			return
 		}
 		pluginResult(c, gin.H{"config_version": version}, err)
+	})
+	admin.POST("/plugins/:id/pull-forward", func(c *gin.Context) {
+		var opts pluginhost.PullForwardOptions
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)
+		if err := json.NewDecoder(c.Request.Body).Decode(&opts); err != nil && !errors.Is(err, io.EOF) {
+			c.JSON(400, gin.H{"error": "推送参数无效"})
+			return
+		}
+		run, err := s.PullAndForward(c.Request.Context(), c.Param("id"), "manual", opts)
+		pluginResult(c, gin.H{"run": run}, err)
 	})
 	admin.POST("/plugins/:id/actions/:actionId", func(c *gin.Context) {
 		var payload json.RawMessage

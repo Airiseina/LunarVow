@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { createSSRApp, reactive } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import SchemaForm from './components/SchemaForm.vue'
-import { orderedGroups, numberInput, submitConfig, type Field } from './components/pluginSchema'
+import { orderedGroups, numberInput, hydrateConfig, submitConfig, type Field } from './components/pluginSchema'
 vi.mock('vue', async original=>({...await original<typeof import('vue')>(),onMounted:vi.fn(),useSSRContext:()=>({modules:new Set()})}))
 
 // Exercise SchemaForm's checkbox/toolbar handlers with a parent v-model, then
@@ -21,7 +21,7 @@ function formHarness(field: Field, values: any[], fieldErrors: Record<string,str
 }
 describe('插件 v2.1 表单',()=>{
  it('分组内按 order 排序，无组在前，缺省按键排序',()=>{const got=orderedGroups({z:{type:'text'},b:{type:'int',order:1,group:'基础'},a:{type:'text',order:1,group:'基础'},y:{type:'string',order:0}});expect(got.map(g=>g.name)).toEqual(['','基础']);expect(got[0]?.fields.map(([k])=>k)).toEqual(['y','z']);expect(got[1]?.fields.map(([k])=>k)).toEqual(['a','b'])})
- it('编辑保持空串，递归提交 null 且保留零值',()=>{expect(numberInput('')).toBe('');expect(numberInput('0')).toBe(0);expect(submitConfig({n:{type:'int'},sources:{type:'list',item_type:'object',items:{n:{type:'float'}}}},{n:'',sources:[{n:''}]})).toEqual({n:null,sources:[{n:null}]})})
+ it('编辑保持空串，递归提交 null 且保留零值；hydrateConfig 自动修复遗留 null 列表与对象',()=>{expect(numberInput('')).toBe('');expect(numberInput('0')).toBe(0);expect(submitConfig({n:{type:'int'},sources:{type:'list',item_type:'object',items:{n:{type:'float'}}}},{n:'',sources:[{n:''}]})).toEqual({n:null,sources:[{n:null}]});expect(hydrateConfig({custom_sources:{type:'list',item_type:'object',items:{url:{type:'string'}}},meta:{type:'object',items:{a:{type:'string'}}}},{custom_sources:null,meta:null})).toEqual({custom_sources:[],meta:{}})})
  it('嵌套字段错误标红，报错项与分组自动展开，多行文本渲染',async()=>{const app=createSSRApp(SchemaForm,{schema:{sources:{type:'list',item_type:'object',group:'信源',items:{url:{type:'text'}}}},modelValue:{sources:[{name:'公开新闻',url:3}]},fieldErrors:{'sources[0].url':'无效'}});app.component('t-button',{template:'<button><slot /></button>'});app.component('t-switch',{template:'<input type="checkbox" />'});const html=await renderToString(app);expect(html).toContain('公开新闻');expect(html).toContain('<textarea');expect(html).toContain('invalid');expect(html).toContain('无效');expect(html.match(/ open/g)?.length).toBeGreaterThanOrEqual(2)})
  it('list + options 渲染多选芯片、标签、计数与选中高亮',async()=>{
   const h=formHarness({type:'list',item_type:'string',title:'信源',options:['rss',{value:'hot',label:'热榜'},{value:'anime',title:'番剧'}]},['hot'])
