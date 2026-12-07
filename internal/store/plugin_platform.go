@@ -49,7 +49,7 @@ func PluginTokenHash(token string) string {
 
 func (s ExternalPlugins) Plugin(ctx context.Context, id string) (ExternalPlugin, error) {
 	p := ExternalPlugin{}
-	err := s.Pool.QueryRow(ctx, `SELECT plugin_id,name,version,description,capabilities,enabled,mode,endpoint_url,repo_url,endpoint_token,config_schema,config_values,config_version,actions,fulfills,granted_capabilities,recent_logs FROM external_plugins WHERE plugin_id=$1`, id).Scan(&p.PluginID, &p.Name, &p.Version, &p.Description, &p.Capabilities, &p.Enabled, &p.Mode, &p.EndpointURL, &p.RepoURL, &p.EndpointToken, &p.ConfigSchema, &p.ConfigValues, &p.ConfigVersion, &p.Actions, &p.Fulfills, &p.GrantedCapabilities, &p.RecentLogs)
+	err := s.Pool.QueryRow(ctx, `SELECT plugin_id,name,version,description,capabilities,enabled,mode,endpoint_url,repo_url,endpoint_token,config_schema,config_values,config_version,actions,fulfills,granted_capabilities,recent_logs,install_source,registry_id,managed_by_runner,installed_runtime FROM external_plugins WHERE plugin_id=$1`, id).Scan(&p.PluginID, &p.Name, &p.Version, &p.Description, &p.Capabilities, &p.Enabled, &p.Mode, &p.EndpointURL, &p.RepoURL, &p.EndpointToken, &p.ConfigSchema, &p.ConfigValues, &p.ConfigVersion, &p.Actions, &p.Fulfills, &p.GrantedCapabilities, &p.RecentLogs, &p.InstallSource, &p.RegistryID, &p.ManagedByRunner, &p.InstalledRuntime)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrPluginMissing
 	}

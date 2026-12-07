@@ -16,6 +16,8 @@ services:
     environment:
       LUNARVOW_HTTP_LISTEN: 0.0.0.0:8080
       LUNARVOW_DB_HOST: postgres
+      LUNARVOW_PLUGIN_RUNNER_URL: "${LUNARVOW_PLUGIN_RUNNER_URL:-http://plugin-runner:8099}"
+      LUNARVOW_PLUGIN_RUNNER_TOKEN: "${LUNARVOW_PLUGIN_RUNNER_TOKEN:-}"
       # 这两个值只给对应的服务使用。
       LUNARVOW_POSTGRES_ADMIN_PASSWORD: ""
       LUNARVOW_NAPCAT_WEBUI_TOKEN: ""
@@ -35,6 +37,28 @@ services:
       interval: 10s
       timeout: 3s
       retries: 3
+    logging: *log
+
+  plugin-runner:
+    image: lunarvow/plugin-runner:local
+    build:
+      context: .
+      dockerfile: deployment/runner.Dockerfile
+    environment:
+      LUNARVOW_PLUGIN_RUNNER_TOKEN: "${LUNARVOW_PLUGIN_RUNNER_TOKEN:-}"
+      TZ: Asia/Shanghai
+    volumes:
+      - plugin_runner_data:/data/plugins
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    networks: [qq]
+    mem_limit: 256m
+    pids_limit: 128
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 15s
     logging: *log
 
   postgres:
@@ -110,6 +134,7 @@ networks:
   qq:
 
 volumes:
+  plugin_runner_data:
   seaweedfs_data:
   postgres_data:
   napcat_qq:

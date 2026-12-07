@@ -54,6 +54,10 @@ type ExternalRun struct {
 }
 type ExternalPlugin struct {
 	ExternalManifest
+	InstallSource       string             `json:"install_source"`
+	RegistryID          *int64             `json:"registry_id"`
+	ManagedByRunner     bool               `json:"managed_by_runner"`
+	InstalledRuntime    string             `json:"installed_runtime"`
 	GrantedCapabilities []string           `json:"granted_capabilities"`
 	RecentLogs          []string           `json:"recent_logs"`
 	ConfigValues        map[string]any     `json:"config_values"`
@@ -91,14 +95,14 @@ func (s ExternalPlugins) Register(ctx context.Context, m ExternalManifest) (bool
 }
 func (s ExternalPlugins) List(ctx context.Context) ([]ExternalPlugin, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT plugin_id,name,version,description,capabilities,enabled,
- coalesce(last_heartbeat_at>=now()-interval '10 minutes',false),last_heartbeat_at,last_run_at,last_status,last_summary,mode,endpoint_url,repo_url,config_schema,config_values,config_version,actions,fulfills,granted_capabilities,recent_logs FROM external_plugins ORDER BY plugin_id`)
+ coalesce(last_heartbeat_at>=now()-interval '10 minutes',false),last_heartbeat_at,last_run_at,last_status,last_summary,mode,endpoint_url,repo_url,config_schema,config_values,config_version,actions,fulfills,granted_capabilities,recent_logs,install_source,registry_id,managed_by_runner,installed_runtime FROM external_plugins ORDER BY plugin_id`)
 	if err != nil {
 		return nil, err
 	}
 	result := []ExternalPlugin{}
 	for rows.Next() {
 		var p ExternalPlugin
-		if err = rows.Scan(&p.PluginID, &p.Name, &p.Version, &p.Description, &p.Capabilities, &p.Enabled, &p.Online, &p.Heartbeat, &p.LastRun, &p.LastStatus, &p.LastSummary, &p.Mode, &p.EndpointURL, &p.RepoURL, &p.ConfigSchema, &p.ConfigValues, &p.ConfigVersion, &p.Actions, &p.Fulfills, &p.GrantedCapabilities, &p.RecentLogs); err != nil {
+		if err = rows.Scan(&p.PluginID, &p.Name, &p.Version, &p.Description, &p.Capabilities, &p.Enabled, &p.Online, &p.Heartbeat, &p.LastRun, &p.LastStatus, &p.LastSummary, &p.Mode, &p.EndpointURL, &p.RepoURL, &p.ConfigSchema, &p.ConfigValues, &p.ConfigVersion, &p.Actions, &p.Fulfills, &p.GrantedCapabilities, &p.RecentLogs, &p.InstallSource, &p.RegistryID, &p.ManagedByRunner, &p.InstalledRuntime); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -135,7 +139,7 @@ func (s ExternalPlugins) Operate(ctx context.Context, id, op, actor string) erro
 	var found string
 	if op == "delete" {
 		var online bool
-		err = tx.QueryRow(ctx, `SELECT coalesce(last_heartbeat_at>=now()-interval '10 minutes',false) FROM external_plugins WHERE plugin_id=$1 FOR UPDATE`, id).Scan(&online)
+		err = tx.QueryRow(ctx, `SELECT NOT managed_by_runner AND coalesce(last_heartbeat_at>=now()-interval '10 minutes',false) FROM external_plugins WHERE plugin_id=$1 FOR UPDATE`, id).Scan(&online)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrPluginMissing
 		}

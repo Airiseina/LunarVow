@@ -20,18 +20,19 @@ import (
 )
 
 type Config struct {
-	HTTP     HTTP          `json:"http"`
-	Admin    Admin         `json:"admin"`
-	Database Database      `json:"database"`
-	QQ       QQ            `json:"qq"`
-	Model    Model         `json:"model"`
-	Storage  Storage       `json:"storage"`
-	Search   Search        `json:"search"`
-	Memory   Memory        `json:"memory"`
-	RSI      RSI           `json:"rsi"`
-	Log      Log           `json:"log"`
-	Redline  redline.Terms `json:"redline"`
-	dir      string
+	PluginRunnerURL string        `json:"plugin_runner_url"`
+	HTTP            HTTP          `json:"http"`
+	Admin           Admin         `json:"admin"`
+	Database        Database      `json:"database"`
+	QQ              QQ            `json:"qq"`
+	Model           Model         `json:"model"`
+	Storage         Storage       `json:"storage"`
+	Search          Search        `json:"search"`
+	Memory          Memory        `json:"memory"`
+	RSI             RSI           `json:"rsi"`
+	Log             Log           `json:"log"`
+	Redline         redline.Terms `json:"redline"`
+	dir             string
 }
 type Search struct {
 	BraveBaseURL    string `json:"brave_base_url"`
@@ -155,6 +156,7 @@ func Load(path string) (Config, error) {
 		c.dir = filepath.Dir(path)
 	}
 	for name, target := range map[string]*string{
+		"PLUGIN_RUNNER_URL":            &c.PluginRunnerURL,
 		"STORAGE_SEAWEEDFS_FILER_URL":  &c.Storage.SeaweedFS.FilerURL,
 		"SEARCH_BRAVE_BASE_URL":        &c.Search.BraveBaseURL,
 		"SEARCH_OPENSERP_URL":          &c.Search.OpenSERPURL,
@@ -269,7 +271,7 @@ func Load(path string) (Config, error) {
 	if (c.RSI.CriticProvider != "" && c.RSI.CriticProvider != "disabled" && c.RSI.CriticModel == "") || len(c.RSI.CriticModel) > 128 {
 		return c, invalid("rsi.critic_model is required for a configured critic provider (maximum 128 bytes)")
 	}
-	for name, value := range map[string]string{"storage.seaweedfs.filer_url": c.Storage.SeaweedFS.FilerURL, "storage.seaweedfs.napcat_url": c.Storage.SeaweedFS.NapCatURL, "search.brave_base_url": c.Search.BraveBaseURL, "search.openserp_url": c.Search.OpenSERPURL} {
+	for name, value := range map[string]string{"plugin_runner_url": c.PluginRunnerURL, "storage.seaweedfs.filer_url": c.Storage.SeaweedFS.FilerURL, "storage.seaweedfs.napcat_url": c.Storage.SeaweedFS.NapCatURL, "search.brave_base_url": c.Search.BraveBaseURL, "search.openserp_url": c.Search.OpenSERPURL} {
 		if value != "" && !endpoint(value) {
 			return c, invalid(name + " requires an HTTP(S) URL")
 		}

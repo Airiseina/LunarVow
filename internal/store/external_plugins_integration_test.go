@@ -246,6 +246,38 @@ func TestExternalPluginMigrationAndLifecycle(t *testing.T) {
 	if _, err := s.AuthenticatePlugin(ctx, token); err == nil {
 		t.Fatal("rotated token still authenticates")
 	}
+	registries := store.PluginRegistries{Pool: pool}
+	registry, err := registries.CreateRegistry(ctx, store.PluginRegistry{Name: "Test source", IndexURL: "http://registry.local/index?channel=test", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = registries.SaveRegistryCache(ctx, registry.ID, json.RawMessage(`{"plugins":{}}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.UpdatePluginInstallMeta(ctx, "pull-demo", "registry", &registry.ID, true, "managed_binary"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.Plugin(ctx, "pull-demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.UpdateEndpoint(ctx, "pull-demo", "http://runner.local/p/pull-demo?route=a", "test-outbound", "2.0.0", "registry"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := s.Plugin(ctx, "pull-demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.ConfigValues["clock"] != before.ConfigValues["clock"] || len(after.GrantedCapabilities) != len(before.GrantedCapabilities) || !after.ManagedByRunner || after.InstalledRuntime != "managed_binary" || after.RegistryID == nil || *after.RegistryID != registry.ID {
+		t.Fatal("installation overwrote config/grants or lost metadata", after)
+	}
+	if err = registries.DeleteRegistry(ctx, registry.ID); err != nil {
+		t.Fatal(err)
+	}
+	after, err = s.Plugin(ctx, "pull-demo")
+	if err != nil || after.RegistryID != nil {
+		t.Fatal("registry deletion must retain plugin", err)
+	}
 	if _, err = provider.Down(ctx); err != nil {
 		t.Fatal("down migration", err)
 	}

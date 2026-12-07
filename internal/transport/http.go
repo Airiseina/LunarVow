@@ -32,6 +32,7 @@ type Options struct {
 	Library         *store.Library
 	Relations       *store.Relations
 	ExternalPlugins *pluginhost.ExternalService
+	PluginStore     *pluginhost.StoreService
 	Plugins         *pluginhost.Service
 	RSI             *store.RSI
 	Personas        *store.Personas
@@ -76,6 +77,13 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 		if c.Request.URL.Path == "/api/admin/library/upload" {
 			timeout = 28 * time.Second
 		}
+		if c.Request.URL.Path == "/api/admin/plugin-store/sync" || c.Request.URL.Path == "/api/admin/plugin-store/prepare" {
+			timeout = 30 * time.Second
+		}
+		if c.Request.URL.Path == "/api/admin/plugin-store/confirm" || (strings.HasPrefix(c.Request.URL.Path, "/api/admin/plugins/") && strings.HasSuffix(c.Request.URL.Path, "/upgrade")) {
+			timeout = 90 * time.Second
+			_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(timeout))
+		}
 		ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 		defer cancel()
 		c.Request = c.Request.WithContext(ctx)
@@ -87,6 +95,7 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 			registerScopedPluginAPI(router, options[0].ExternalPlugins, options[0].WakeLifeFeed)
 		}
 		registerConsoleAPI(api, options[0], username)
+		registerPluginStoreAPI(api, options[0].PluginStore, username)
 		registerForwardPush(api, options[0].Push)
 	} else {
 		registerForwardPush(api, nil)

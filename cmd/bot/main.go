@@ -250,6 +250,21 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		}
 		return store.ExternalPlugins{Pool: pool, SourceID: ledger.SourceID, AdminID: cfg.QQ.AdminID}, nil
 	}}
+	options.PluginStore = &pluginhost.StoreService{
+		Registries: store.PluginRegistries{Pool: pool}, External: options.ExternalPlugins, HTTPClient: client,
+		Runner: &pluginhost.RunnerClient{BaseURL: cfg.PluginRunnerURL, Token: os.Getenv("LUNARVOW_PLUGIN_RUNNER_TOKEN"), Client: client},
+		BuiltinIDs: func(c context.Context) ([]string, error) {
+			list, err := plugins.List(c)
+			if err != nil {
+				return nil, err
+			}
+			ids := make([]string, 0, len(list))
+			for _, p := range list {
+				ids = append(ids, p.ID)
+			}
+			return ids, nil
+		},
+	}
 	srv := &http.Server{
 		ReadHeaderTimeout: 3 * time.Second,
 		WriteTimeout:      30 * time.Second,

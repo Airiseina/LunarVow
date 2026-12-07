@@ -214,3 +214,101 @@ Bot 在已有自主上网窗口（含管理员“立即上网”）读取 SurfTa
 原始条目复用 ReportLifeFeed 的验证、图片准备与 AddLifeFeed 的幂等写入，再唤醒 RunLifeFeed；元数据保存 source/section，设置 trigger_event=true，按既有高分分享规则处理。pull_read 不需要额外授予 life_feed，也不让插件调用该上报接口。没有新增总控 Router、数据库迁移或独立总开关。
 
 需要完整简报卡片时，管理员仍可 PluginAction(run_now)，此时插件按需配置出站 Scoped Token与自己的模型，push_forward 独立授权。本地/NAT插件继续使用原 pull 模式注册、30秒心跳和自定时，不受 HTTP 被动服务调整影响。
+
+## 12. 插件商店与伴生 Runner
+
+先执行 `bot migrate up` 应用显式迁移 `00002_plugin_store.sql`。默认源指向
+`https://raw.githubusercontent.com/Airiseina/local-plugins/main/plugins.json`，兼容独立插件仓库 `local-plugins` 的 schema v1；源中 `artifacts: {}` 表示尚未发布可下载产物。
+
+商店后端不会执行插件二进制。可选服务 `cmd/plugin-runner` 单独运行，纯标准库、静态编译；bot 的 scratch 镜像、只读文件系统和 `cap_drop: [ALL]` 保持不变。启用时在部署环境设置以下变量，再启动伴生服务并重建 bot：
+
+```text
+LUNARVOW_PLUGIN_RUNNER_URL=http://plugin-runner:8099
+LUNARVOW_PLUGIN_RUNNER_TOKEN=<bot 和 Runner 共用的随机密钥>
+```
+
+```sh
+docker compose up -d --build plugin-runner bot
+```
+
+Runner 仅加入 `lunarvow_qq` 网络，不暴露宿主机端口、不挂载 Docker socket、不读取 bot 的环境文件。插件与 Runner 使用独立的 256 MiB 容器资源配额，版本与数据持久化到 `plugin_runner_data` 卷。独立部署可设置 `LUNARVOW_RUNNER_LISTEN`（默认 `0.0.0.0:8099`）及 `LUNARVOW_RUNNER_DATA_DIR`（默认 `/data/plugins`）。未配置 Runner 时，目录同步、预览、local_pull 槽位和 Compose 生成仍然可用，托管安装返回明确的不可用状态。
+
+`deployment/runner.Dockerfile` 使用 Go 1.26.10 静态构建，再装入 Alpine 3.23，包含 CA 证书和时区数据，以 `10001:10001` 运行。Compose 传入 `TZ=Asia/Shanghai`，bot 默认连接 `http://plugin-runner:8099` 并透传同一控制面 Token；Runner 离线不阻断主聊天或管理台浏览。bot 的 Dockerfile 仍以 scratch 为最终镜像，`read_only`、`cap_drop` 和 `no-new-privileges` 保持原值。
+
+管理员接口均继承 Cookie/Basic + CSRF：
+
+| 方法 / 路径（前缀 `/api/admin`） | 用途 / 超时 |
+| --- | --- |
+| `GET, POST /plugin-store/registries` | 列表、新增源；20 秒 |
+| `PUT, DELETE /plugin-store/registries/:rid` | 修改、删除源；20 秒 |
+| `POST /plugin-store/sync` | `{registry_id}`，省略/0 同步全部启用源；30 秒 |
+| `GET /plugin-store/catalog` | 聚合缓存、安装/更新/来源冲突/平台兼容状态与 Runner 状态；20 秒 |
+| `POST /plugin-store/prepare` | `{registry_id, plugin_id}` 或 `{repo_url, plugin_id?}`；30 秒 |
+| `POST /plugin-store/confirm` | `{stage_token, granted_capabilities: [...]}`；90 秒 |
+| `POST /plugins/:id/upgrade` | 同源最新版本，保留配置与仍被声明的旧授权；90 秒 |
+| `GET /plugins/:id/runner-logs` | Runner 最近 100 行脱敏日志；20 秒 |
+| `POST /plugins/:id` | `operation=enable/disable/delete`；删除可传 `purge_data=true` |
+
+源写入字段为 `name, index_url, download_proxy, enabled`，允许内网 HTTP 与 Query 参数，拒绝内嵌凭据和非 HTTP 协议。每源请求最多 15 秒 / 2 MiB；同步失败保留上次成功缓存与错误说明。下载代理按前缀拼接原 URL；前缀不以 `/`、`?` 或 `=` 结尾时自动补 `/`，目录同步和产物下载使用相同规则。
+
+预览返回条目、能力增减、现有授权、推荐授权及十分钟有效的一次性 `stage_token`（最多 16 条）。确认时只接受能力白名单及插件已声明的能力，新安装未勾选的权限不授予；升级/重装在同一次 confirm 内保存本次勾选的实授能力并审计操作者，再同步 HTTP 插件配置。一键升级仅保留新版本仍声明的旧能力，不按推荐列表自动增权。不能覆盖内置 ID、跨源覆盖或降级。GitHub 直装读取默认分支 `plugin.yaml` 与最新正式 Release 的 `<plugin_id>_<version>_<os>_<arch>.tar.gz`，将资产文件名的平台部分转换为 `os/arch`；SHA-256 来自资产 digest 或同名 `.sha256`。多插件仓库可发布 Release `plugins.json` 并指定 `plugin_id`，也可使用 `tree/<branch>/<subdir>` 地址。
+
+- `managed_binary`：优先选择与 Runner `os/arch` 对应的产物，未命中时兼容旧自定义源的 `os_arch` 键。下载校验后的新包先保留在临时目录，停进程后再替换版本目录；同版本重装也会应用新包，启动失败时恢复旧包与旧进程，并清理失败版本目录。通过固定 `<runner_url>/p/<id>` 复用 v2.2 HTTP Manifest/Config。新装失败且没有有效数据库槽位时，使用独立五秒上下文清理 Runner 孤儿进程并保留业务数据。
+- `local_pull`：创建槽位并返回一次性 Scoped Token、各平台下载链接和启动命令。命令中的 bot 地址取当前管理请求的源站；通过反向代理访问时核对地址即可。升级该槽位会轮换一次性 Token，配置保留，授权按本次 confirm 保存。
+- `docker_compose`：条目需包含 `docker_image`；返回随机出站 Bearer、唯一服务名、`lunarvow_qq` 外部网络及 Compose override 片段。管理员启动后用返回的 endpoint/Bearer 通过既有 HTTP 接入接口连接。
+
+Runner 的 `/runner/v1/health`、`/runner/v1/plugins/:id/install|start|stop|logs` 和 `DELETE /runner/v1/plugins/:id?purge_data=false` 需要控制面 Bearer；`/p/:id/*` 透传插件自身的 Authorization，不复用控制面密钥。安装请求包含 `version, artifact_url, download_proxy, sha256, max_bytes, entrypoint`，默认下载上限 64 MiB，拒绝路径穿越、链接和特殊文件。`entrypoint` 使用 `binary, args, env`，`{data_dir}` 展开为跨版本数据目录。Runner 强制覆盖 HTTP 模式、关闭插件自定时，并注入随机回环端口和独立 32 字节 hex Bearer；不继承 bot 或 Runner 控制面密钥。
+
+`state.json` 原子替换并记录期望启停状态；重启恢复运行，SIGTERM/SIGINT 给子进程十秒退出时间。异常退出指数退避，十分钟内五次崩溃停止重试并标记 `crashed`；管理员可重新启用。日志每行最多 512 字符，脱敏 Bearer 和 PRIVATE KEY 块。卸载默认保留业务数据，Runner 离线时允许清理数据库记录并返回残留清理提示。所有下载、Runner 请求、Manifest/Config 同步均在数据库事务之外。
+
+### 商店索引格式
+
+插件仓库用 `plugin.yaml` 声明条目，发布工具将条目和各平台 Release 资产汇总为 `plugins.json`。版本使用语义化版本，当前最小协议写作 `2.2`；运行形态支持 `managed_binary`、`local_pull`、`docker_compose`，后者额外提供 `docker_image`。
+
+```yaml
+schema_version: 1
+plugin_id: cloud-briefing
+name: 云端公开简报
+author: Airiseina
+version: "2.2.0"
+description: 采集公开 RSS 供 Bot 阅读
+repo_url: https://github.com/Airiseina/local-plugins
+min_protocol: "2.2"
+runtime: managed_binary
+default_mode: http
+tags: [news, rss]
+capabilities: [pull_read, push_forward]
+recommended_grants: [pull_read]
+resources:
+  memory_mb: 64
+  requires_external_services: []
+entrypoint:
+  binary: cloud-briefing
+  args: ["--data-dir", "{data_dir}"]
+  env:
+    PLUGIN_MODE: http
+    PLUGIN_AUTO_SCHEDULE: "false"
+```
+
+`plugins.json` 顶层为 `{"$meta":{"schema_version":1},"plugins":{...}}`，`plugins` 的键必须等于条目的 `plugin_id`。每个条目包含上述描述字段，额外增加 `artifacts` map，键为 `linux/amd64`、`linux/arm64` 等 `os/arch`，值为 `{ "url": "https://…/plugin.tar.gz", "sha256": "<产物真实 SHA-256 的 64 位十六进制值>", "size": 123456 }`。空 map 可展示条目，但当前平台缺少产物时不能执行托管安装。加速前缀仅改变下载路由，校验仍针对原始产物的 SHA-256。只读 Runner 额外挂载 32 MiB、权限 `1777` 的 `/tmp` tmpfs，供托管插件创建临时文件。
+
+### Managed Binary 环境约定
+
+| 变量 | Runner 提供的值 |
+| --- | --- |
+| `PLUGIN_MODE` | `http` |
+| `PLUGIN_AUTO_SCHEDULE` | `false`，由 Bot 调度 |
+| `PLUGIN_SERVER_HOST` / `HOST` | `127.0.0.1` |
+| `PLUGIN_SERVER_PORT` / `PORT` | 本次分配的随机回环端口 |
+| `PLUGIN_SERVER_BEARER_TOKEN` / `BEARER_TOKEN` | 插件独立的 32 字节随机 hex Token |
+| `TZ` | Compose 提供的 `Asia/Shanghai` |
+
+`entrypoint.env` 可以配置其他业务变量，以上模式、监听地址、端口及 Bearer 由 Runner 强制覆盖。插件工作目录是当前版本目录；`args` 中 `{data_dir}` 展开为独立的持久业务目录。控制面密钥与 Scoped Plugin Token 是不同凭据，插件不需要配置任何云端模型 Key。
+
+### 管理台安装与权限交互
+
+「插件管理」保留「已安装插件」和「插件商店」两个 Tab。商店支持搜索、运行形态筛选、源 CRUD/单源同步和 GitHub 直装；卡片仅呈现文字与本地样式，不加载外链图片。未连接 Runner 时仍可浏览目录、创建本地槽位或生成 Compose。
+
+安装先调用 prepare 展示来源、版本变更、声明能力、新增能力与外部依赖，再由管理员勾选实授能力并 confirm。新安装按 `recommended_grants` 预选，可自由取消；只提交勾选项，声明本身不产生授权。升级预览沿用已有授权，管理员在确认页明确更改勾选时，后端在同一次 confirm 中保存并审计实授能力，再向插件同步配置；已安装卡片的「一键升级」更换同源版本、保留配置与仍被声明的旧授权，并清理已移除能力。失败的 confirm 需要重新预览，避免重用已消耗的 stage_token。
+
+托管安装完成后可直接打开 SchemaForm 配置；本地安装结果仅在当前弹窗展示一次性 Token、下载链接和可复制命令，不持久保存到浏览器；Compose 结果可复制 override 片段，启动后预填 HTTP 接入信息。托管插件抽屉按需读取 Runner 状态、重启次数和最近日志。卸载弹窗默认保留业务数据，仅勾选「同时清理插件业务数据目录」才传 `purge_data=true`。

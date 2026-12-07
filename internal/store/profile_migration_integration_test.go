@@ -70,7 +70,7 @@ func TestProfileMigrationUpDown(t *testing.T) {
 				t.Fatal(e)
 			}
 		}
-		if _, e = p.Down(ctx); e != nil {
+		if _, e = p.DownTo(ctx, 0); e != nil {
 			t.Fatal(e)
 		}
 		var count int

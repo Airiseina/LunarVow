@@ -14,6 +14,8 @@ import (
 
 func pluginResult(c *gin.Context, value any, err error) {
 	switch {
+	case errors.Is(err, pluginhost.ErrRunnerUnavailable):
+		c.JSON(503, gin.H{"error": err.Error()})
 	case errors.Is(err, pluginhost.ErrLifeFeedDisabled), errors.Is(err, store.ErrPluginDisabled), errors.Is(err, store.ErrPluginOnline), errors.Is(err, store.ErrPluginConflict), errors.Is(err, store.ErrPluginBuiltin):
 		c.JSON(409, gin.H{"error": err.Error()})
 	case errors.Is(err, store.ErrPluginMissing):
@@ -97,6 +99,7 @@ func registerPluginAPI(admin *gin.RouterGroup, o Options, username string) {
 	admin.POST("/plugins/:id", func(c *gin.Context) {
 		var in struct {
 			Operation string `json:"operation"`
+			PurgeData bool   `json:"purge_data"`
 		}
 		if !apiInput(c, &in) {
 			return
@@ -126,6 +129,11 @@ func registerPluginAPI(admin *gin.RouterGroup, o Options, username string) {
 		}
 		if in.Operation != "enable" && in.Operation != "disable" && in.Operation != "delete" {
 			c.JSON(400, gin.H{"error": "未知操作"})
+			return
+		}
+		if o.PluginStore != nil {
+			warning, err := o.PluginStore.Operate(c.Request.Context(), id, in.Operation, "admin:"+username, in.PurgeData || c.Query("purge_data") == "true")
+			pluginResult(c, gin.H{"saved": true, "warning": warning}, err)
 			return
 		}
 		repo := open(c)
