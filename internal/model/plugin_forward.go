@@ -18,6 +18,6 @@ focus_topics非空时，优先选择与关注主题语义相关的资讯，并�
 合理归类为2到4个简短中文板块名，如“要闻”“开发生态”“动漫与游戏”；素材较少时按实际内容归类，section必填。候选充足时尽量精选至target_count条，最多不超过target_count条，不要固定只选3到6条。每条提供精炼中文标题、一句话核心导语、包含关键背景和事实细节的多段正文（facts数组），避免仅复述标题。
 文字中不要写URL，主程序会按sources编号附加真实平台名、原文链接和配图。请简洁思考并直接返回合法JSON，不加Markdown围栏：{"cards":[{"section":"板块名","title":"精炼中文标题","lead":"一句话核心导语","facts":["详细事实段落1","详细事实段落2"],"sources":[1]}]}。sources仅可引用items中的id。`},
 		{Role: "user", Text: input},
-	}, 8192, 1, 65*time.Second, func(c context.Context) bool { return c.Err() == nil })
+	}, 8192, 1, 150*time.Second, func(c context.Context) bool { return c.Err() == nil })
 	return out.Text, err
 }

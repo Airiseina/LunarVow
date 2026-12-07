@@ -85,7 +85,7 @@ func (o OpenSERP) Search(ctx context.Context, query string) ([]task.Hit, error) 
 	if res.StatusCode != http.StatusOK {
 		return nil, statusError("OpenSERP", res.StatusCode)
 	}
-	const limit = 256 << 10
+	const limit = 4 << 20
 	raw, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
 	if err != nil {
 		return nil, requestError(ctx, "OpenSERP", err)

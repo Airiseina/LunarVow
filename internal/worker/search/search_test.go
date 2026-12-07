@@ -91,3 +91,21 @@ func TestFlowReturnsLookupErrorOrEmptyEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenSERPHandlesLargePayload(t *testing.T) {
+	body := `{"results":[{"title":"结果 &amp; 1","url":"https://example.org/1","snippet":"摘要","engine":"baidu"}],"serp_features":"` + strings.Repeat("x", 512<<10) + `"}`
+	o := OpenSERP{
+		BaseURL: "http://openserp:7000",
+		Engines: "baidu",
+		Client: &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})},
+	}
+	hits, err := o.Search(context.Background(), "测试")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].Title != "结果 & 1" || hits[0].Engine != "openserp/baidu" {
+		t.Fatalf("unexpected hits: %+v", hits)
+	}
+}
