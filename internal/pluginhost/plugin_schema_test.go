@@ -36,6 +36,40 @@ func TestPluginSchemaValidatesObjectsListsAndNumericBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestPluginListOptionsValidateValuesAndIndexPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name, itemType  string
+		options, values []any
+		wantPaths       []string
+	}{
+		{name: "scalar strings", itemType: "string", options: []any{"news", "games"}, values: []any{"games", "news"}},
+		{name: "labeled options", itemType: "string", options: []any{map[string]any{"value": "rss", "label": "RSS"}, map[string]any{"value": "hot", "title": "热榜"}}, values: []any{"rss", "hot"}},
+		{name: "numeric scalars and labels", itemType: "int", options: []any{0.0, map[string]any{"value": 2.0, "label": "两个"}}, values: []any{2.0, 0.0}},
+		{name: "boolean false", itemType: "bool", options: []any{false, map[string]any{"value": true, "label": "开"}}, values: []any{false, true}},
+		{name: "clear selection", itemType: "string", options: []any{"news"}, values: []any{}},
+		{name: "scalar out of range", itemType: "string", options: []any{"news"}, values: []any{"news", "missing"}, wantPaths: []string{"choices[1]"}},
+		{name: "label is not value", itemType: "string", options: []any{map[string]any{"value": "rss", "label": "RSS"}}, values: []any{"rss", "RSS"}, wantPaths: []string{"choices[1]"}},
+		{name: "numeric out of range", itemType: "int", options: []any{0.0, 2.0}, values: []any{0.0, 3.0}, wantPaths: []string{"choices[1]"}},
+		{name: "item type still checked", itemType: "int", options: []any{"2"}, values: []any{"2"}, wantPaths: []string{"choices[0]"}},
+		{name: "missing options", itemType: "string", values: []any{"any", "values"}},
+		{name: "empty options", itemType: "string", options: []any{}, values: []any{"any", "values"}},
+		{name: "unrestricted type check remains", itemType: "bool", values: []any{false, "true"}, wantPaths: []string{"choices[1]"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := map[string]store.PluginField{"choices": {Type: "list", ItemType: tc.itemType, Options: tc.options}}
+			errors := ValidatePluginConfigAll(schema, map[string]any{"choices": tc.values})
+			if len(errors) != len(tc.wantPaths) {
+				t.Fatalf("errors %v, want paths %v", errors, tc.wantPaths)
+			}
+			for i, err := range errors {
+				if err.Path != tc.wantPaths[i] {
+					t.Fatal(errors, tc.wantPaths)
+				}
+			}
+		})
+	}
+}
 func TestPluginHTTPURLPreservesInternalHTTPAndQuery(t *testing.T) {
 	got, err := pluginURL("http://plugin:8080/base?api-version=2", "config")
 	if err != nil || got != "http://plugin:8080/base/config?api-version=2" {

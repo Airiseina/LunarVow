@@ -54,6 +54,7 @@ LUNARVOW_PLUGIN_TOKEN=<面板生成的一次性 Token>
 ```
 
 - 支持字段类型：`string`/`text`/`int`/`float`/`bool`/`time`/`select`/`secret`/`list`/`object`，支持 `title`/`hint`/`default`/`options`/`min`/`max`/`items`/`item_type`/`special`/`order`/`group`。
+- `list` 声明非空 `options` 时展示多选勾选芯片组，支持标量及 `{value,label}`（也可用 `title`）选项、全选/清空，按选项顺序提交去重值数组；后端同时校验元素类型与选项值，并按 `field[idx]` 返回错误。未声明或为空的 `options` 保持原有动态增删列表行为。
 - `order` 控制字段稳定排序，`group` 渲染分组折叠卡片，`list<object>` 按 `name`/`title` 折叠展开（新增项与报错项自动展开）。
 - 数字清空在编辑态保留空串，提交时递归转为 `null`；配置校验失败返回 `400 {"error":"配置校验失败","field_errors":[{"path":"sources[0].url","message":"..."}]}`，前端精确标红对应字段。
 - `special: select_provider` 仅向管理员展示已配置服务商名称，不向插件下发主程序服务商密钥。插件 ID 与已有外部或内置插件冲突时返回 `409`。

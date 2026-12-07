@@ -162,7 +162,11 @@ func ValidatePluginConfigAll(schema map[string]store.PluginField, values map[str
 				typ = "string"
 			}
 			for i, x := range items {
-				validate(store.PluginField{Type: typ, Items: f.Items}, x, fmt.Sprintf("%s[%d]", path, i))
+				itemPath := fmt.Sprintf("%s[%d]", path, i)
+				validate(store.PluginField{Type: typ, Items: f.Items}, x, itemPath)
+				if len(f.Options) > 0 {
+					validate(store.PluginField{Type: "select", Options: f.Options}, x, itemPath)
+				}
 			}
 		default:
 			out = append(out, FieldError{path, "不支持的配置类型：" + f.Type})
