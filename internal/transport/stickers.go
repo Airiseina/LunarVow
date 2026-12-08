@@ -69,7 +69,7 @@ func registerStickers(admin *gin.RouterGroup, library *store.Library) {
 			c.Status(http.StatusBadRequest)
 			return
 		}
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 		defer cancel()
 		raw, err := library.StickerPreview(ctx, id)
 		if err != nil {
@@ -107,7 +107,7 @@ func registerStickers(admin *gin.RouterGroup, library *store.Library) {
 			c.Status(http.StatusForbidden)
 			return
 		}
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
 		defer cancel()
 		target := strings.TrimSpace(form.Get("target"))
 		err := store.ErrSticker

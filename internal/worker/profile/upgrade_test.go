@@ -31,8 +31,13 @@ func TestAllNineActionsSupportAITest(t *testing.T) {
 				if a != action {
 					t.Fatal(a, action)
 				}
-				if a == "like_qzone" || a == "comment_qzone" {
+				if a == "like_qzone" {
 					if p["target_uin"] != "60" || p["tid"] != "post" || p["abstime"] != float64(r.feeds[0].Abstime) {
+						t.Fatal(p)
+					}
+				}
+				if a == "comment_qzone" {
+					if _, hasAbstime := p["abstime"]; hasAbstime || p["target_uin"] != "60" || p["tid"] != "post" {
 						t.Fatal(p)
 					}
 				}

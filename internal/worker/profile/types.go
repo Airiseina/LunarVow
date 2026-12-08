@@ -112,7 +112,7 @@ func (c Config) Limits(action string) (enabled bool, interval time.Duration, dai
 	case "set_qzone_profile":
 		enabled, hours = c.QzoneProfileEnabled, c.QzoneProfileHours
 	case "send_qzone_msg":
-		enabled, daily = c.PostEnabled, c.PostDailyLimit
+		enabled, hours, daily = c.PostEnabled, 4, c.PostDailyLimit
 	case "get_qzone_feeds":
 		enabled, hours = c.BrowseEnabled, 1
 	case "like_qzone":
@@ -240,7 +240,10 @@ func Normalize(r Request) (Request, error) {
 	case *napcat.QQProfileParams:
 		valid = strings.TrimSpace(v.Nickname) != "" && len([]rune(v.Nickname)) <= 100 && (v.Sex == nil || *v.Sex >= 0 && *v.Sex <= 2)
 	case *napcat.OnlineStatusParams:
-		valid = v.FaceID != "" && v.FaceType != "" && v.Wording != "" && len([]rune(v.Wording)) <= 200
+		v.FaceID = strings.TrimSpace(v.FaceID)
+		v.FaceType = strings.TrimSpace(v.FaceType)
+		v.Wording = strings.TrimSpace(v.Wording)
+		valid = v.FaceID != "" && v.FaceType != "" && v.Wording != "" && len([]rune(v.Wording)) <= 8
 	case *napcat.QzoneProfileParams:
 		valid = (v.Name != nil || v.Description != nil)
 	case *napcat.QzonePostParams:

@@ -49,12 +49,12 @@ it('每种动作由结构化表单组装原生参数，无需手写JSON',()=>{
   f.avatar='profile-asset:7';expect(profileParams('set_qq_avatar',f)).toEqual({file:'profile-asset:7'})
   f.longNick='慢慢来';expect(profileParams('set_self_longnick',f)).toEqual({longNick:'慢慢来'})
   f.wording='听歌';expect(profileParams('set_diy_online_status',f)).toEqual({wording:'听歌',face_id:'14',face_type:'1'})
-  f.nickname='星奈';expect(profileParams('set_qq_profile',f)).toEqual({nickname:'星奈',personal_note:'',sex:0})
+  f.nickname='星奈';expect(profileParams('set_qq_profile',f)).toEqual({nickname:'星奈',sex:0})
   f.spaceName='小角落';expect(profileParams('set_qzone_profile',f)).toEqual({name:'小角落'})
   expect(profileParams('get_qzone_feeds',f)).toEqual({page_num:1,count:10})
   f.uin='12345';f.tid='post';f.comment='好听'
   expect(profileParams('like_qzone',f)).toEqual({target_uin:'12345',tid:'post',abstime:0})
-  expect(profileParams('comment_qzone',f)?.content).toBe('好听')
+  expect(profileParams('comment_qzone',f)).toEqual({target_uin:'12345',tid:'post',content:'好听',images:['https://example.com/1.gif','https://example.com/2.png']})
   expect(profileParams('set_qq_avatar',defaultProfileForm())).toBeUndefined()
 })
 it('勾选未保存的功能不能假成功提交测试',async()=>{

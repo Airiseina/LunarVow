@@ -386,7 +386,7 @@ func (s *QQStore) PlanProfile(ctx context.Context, module string, now time.Time)
  SELECT $1,$2,$3,'bot','{}',$4,$5::timestamptz WHERE NOT EXISTS(SELECT FROM bot_profile_actions WHERE source_id=$1 AND action=$3 AND
  state IN ('planned','running'))
  AND ($7::int=0 OR (SELECT count(*) FROM bot_profile_actions WHERE source_id=$1 AND action=$3 AND state IN ('done','failed') AND started_at>=$8)<$7)
- AND ($7::int>0 OR NOT EXISTS(SELECT FROM bot_profile_actions WHERE source_id=$1 AND action=$3 AND state IN ('done','failed') AND started_at>$5::timestamptz-make_interval(secs=>$6)))
+ AND ($6::double precision<=0 OR NOT EXISTS(SELECT FROM bot_profile_actions WHERE source_id=$1 AND action=$3 AND state IN ('done','failed') AND started_at>$5::timestamptz-make_interval(secs=>$6)))
  AND NOT EXISTS(SELECT FROM bot_profile_actions WHERE source_id=$1 AND action=$3 AND state='skipped' AND error_code<>'circuit_open' AND done_at>$5::timestamptz-interval '6 hours')
  AND NOT EXISTS(SELECT FROM bot_circuit_breakers WHERE source_id=$1 AND module=$2 AND state='open')
  ON CONFLICT(source_id,dedup_key) DO UPDATE SET state='planned',payload='{}',payload_summary='',error_code='',error_text='',started_at=NULL,done_at=NULL,planned_at=excluded.planned_at
@@ -795,9 +795,6 @@ func profileMemoryBody(a profile.Action) string {
 		var p napcat.QQProfileParams
 		_ = json.Unmarshal(a.Params, &p)
 		body := "我更新了QQ个人资料，昵称：" + p.Nickname
-		if p.PersonalNote != nil {
-			body += "，个人说明：" + *p.PersonalNote
-		}
 		if p.Sex != nil {
 			body += "，性别：" + map[int]string{0: "保密", 1: "男", 2: "女"}[*p.Sex]
 		}

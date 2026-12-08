@@ -294,7 +294,7 @@ func (s *ExternalService) httpPlugin(ctx context.Context, base, token, method, p
 	}
 	timeout := 20 * time.Second
 	if path == "pull" || strings.HasPrefix(path, "actions/") {
-		timeout = 55 * time.Second
+		timeout = 5 * time.Minute
 	}
 	work, stop := context.WithTimeout(ctx, timeout)
 	defer stop()

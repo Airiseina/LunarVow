@@ -26,7 +26,7 @@ type Worker struct {
 
 func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 	t.SendMedia = w.Policy.SendMedia
-	run, stop := context.WithTimeout(ctx, 50*time.Second)
+	run, stop := context.WithTimeout(ctx, 90*time.Second)
 	if t.Deadline != nil {
 		withDeadline, cancelDeadline := context.WithDeadline(run, *t.Deadline)
 		defer cancelDeadline()
@@ -187,7 +187,7 @@ func (w Worker) withImages(ctx context.Context, ledger *store.QQStore, t *store.
 		if w.Download == nil || !active(ctx) {
 			break
 		}
-		call, cancel := context.WithTimeout(ctx, 8*time.Second)
+		call, cancel := context.WithTimeout(ctx, 20*time.Second)
 		raw, err := w.Download(call, image.Reference)
 		cancel()
 		if err != nil {

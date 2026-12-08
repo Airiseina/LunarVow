@@ -24,7 +24,7 @@ type Brave struct {
 }
 
 func (b Brave) Search(ctx context.Context, query string) ([]task.Hit, error) {
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	base := b.BaseURL
 	if base == "" {

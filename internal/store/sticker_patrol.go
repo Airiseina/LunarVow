@@ -25,7 +25,7 @@ func (s *QQStore) RunStickerPatrol(ctx context.Context, now time.Time, manual bo
 		return "已有表情巡视正在执行", nil
 	}
 	defer mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	library := Library{Pool: s.Pool, Account: s.Account, Blobs: s.Blobs}
 	cfg, err := library.StickerConfig(ctx)

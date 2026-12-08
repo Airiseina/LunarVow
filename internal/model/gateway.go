@@ -129,6 +129,8 @@ type Gateway struct {
 	criticSlots     chan struct{}
 	profileSlots    chan struct{}
 	qzoneSlots      chan struct{}
+	stickerSlots    chan struct{}
+	pluginSlots     chan struct{}
 	Styles          StyleSource
 	Personas        PersonaSource
 	PublicInterests func(context.Context) ([]string, error)
@@ -156,7 +158,7 @@ func (b Budgets) defaults() Budgets {
 		b.StickerVisionAttempts = 1
 	}
 	if b.StickerVisionTimeout == 0 {
-		b.StickerVisionTimeout = 40 * time.Second
+		b.StickerVisionTimeout = 90 * time.Second
 	}
 	if b.ChatMaxTokens == 0 {
 		b.ChatMaxTokens = 2048
@@ -177,7 +179,7 @@ func (b Budgets) defaults() Budgets {
 }
 
 func New(l Ledger, a Adapter, defaults Bindings, providers map[string]bool) *Gateway {
-	return &Gateway{ledger: l, adapter: a, defaults: defaults, providers: providers, slots: make(chan struct{}, 2), criticSlots: make(chan struct{}, 1), profileSlots: make(chan struct{}, 1), qzoneSlots: make(chan struct{}, 1)}
+	return &Gateway{ledger: l, adapter: a, defaults: defaults, providers: providers, slots: make(chan struct{}, 2), criticSlots: make(chan struct{}, 1), profileSlots: make(chan struct{}, 1), qzoneSlots: make(chan struct{}, 1), stickerSlots: make(chan struct{}, 1), pluginSlots: make(chan struct{}, 3)}
 }
 func Uniform(t Target) Bindings {
 	b := Bindings{}
@@ -284,7 +286,11 @@ func (g *Gateway) Chat(ctx context.Context, id string, messages []Message, still
 			break
 		}
 	}
-	result, err := g.generate(ctx, Call{Revision: r.ID, TurnID: id, Role: role, Purpose: "chat", Personality: version, Target: r.Bindings[role]}, messages, g.Budgets.defaults().ChatMaxTokens, 2, 18*time.Second, stillActive)
+	timeout := 18 * time.Second
+	if role == "vision" {
+		timeout = 65 * time.Second
+	}
+	result, err := g.generate(ctx, Call{Revision: r.ID, TurnID: id, Role: role, Purpose: "chat", Personality: version, Target: r.Bindings[role]}, messages, g.Budgets.defaults().ChatMaxTokens, 2, timeout, stillActive)
 	return result.Text, err
 }
 func (g *Gateway) Probe(ctx context.Context, r Revision, t Target, role string) error {
@@ -332,6 +338,13 @@ func (g *Gateway) PluginChat(ctx context.Context, text string, permitted func(co
 	return result.Text, err
 }
 
+func (g *Gateway) StickerVisionTimeout() time.Duration {
+	if g == nil {
+		return 90 * time.Second
+	}
+	return g.Budgets.defaults().StickerVisionTimeout
+}
+
 func (g *Gateway) StickerTag(ctx context.Context, image string, permitted func(context.Context) bool) (string, error) {
 	r, err := g.Active(ctx)
 	if err != nil {
@@ -358,7 +371,7 @@ func (g *Gateway) StickerTag(ctx context.Context, image string, permitted func(c
 		prompt += "\n人设审美：" + persona.VisionTaste
 	}
 	prompt += "\n当前公开兴趣：" + string(data)
-	result, err := g.generate(ctx, Call{Revision: r.ID, Role: "vision", Purpose: "vision",
+	result, err := g.generate(ctx, Call{Lane: "sticker", Revision: r.ID, Role: "vision", Purpose: "vision",
 		Target: target, Personality: persona.Version}, []Message{{Role: "system", Kind: "system", Text: prompt}, {Role: "user", Kind: "context", Text: prompts.VisionUser, ImageData: image}}, g.Budgets.defaults().StickerVisionMaxTokens, g.Budgets.defaults().StickerVisionAttempts, g.Budgets.defaults().StickerVisionTimeout, permitted)
 	return result.Text, err
 }
@@ -441,6 +454,12 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 	if c.Lane == "qzone" {
 		slots = g.qzoneSlots
 	}
+	if c.Lane == "sticker" {
+		slots = g.stickerSlots
+	}
+	if c.Lane == "plugin" {
+		slots = g.pluginSlots
+	}
 	if c.Purpose == "probe" {
 		slots = make(chan struct{}, 1)
 	}
@@ -503,7 +522,7 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 		if err == nil {
 			outputLimit := 1200
 			if c.Purpose == "plugin" {
-				outputLimit = 12000
+				outputLimit = 48000
 			}
 			res.Text = truncate(strings.TrimSpace(res.Text), outputLimit)
 			if res.Text == "" && !(c.Purpose == "probe" && res.Usage != nil && res.Usage.Total > 0) {

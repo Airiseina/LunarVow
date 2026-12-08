@@ -36,6 +36,7 @@ type Config struct {
 }
 type Search struct {
 	BraveBaseURL    string `json:"brave_base_url"`
+	BraveProxyURL   string `json:"brave_proxy_url"`
 	OpenSERPURL     string `json:"openserp_url"`
 	OpenSERPEngines string `json:"openserp_engines"`
 }
@@ -113,6 +114,7 @@ type Model struct {
 	MemoryExtractMaxTokens        int     `json:"memory_extract_max_tokens"`
 	MemoryTransformMaxTokens      int     `json:"memory_transform_max_tokens"`
 	MemoryTransformTimeoutSeconds int     `json:"memory_transform_timeout_seconds"`
+	StickerVisionTimeoutSeconds   int     `json:"sticker_vision_timeout_seconds"`
 	RouteMaxTokens                int     `json:"route_max_tokens"`
 }
 
@@ -125,7 +127,7 @@ func Load(path string) (Config, error) {
 		Admin:    Admin{Username: "admin"},
 		Database: Database{Host: "127.0.0.1", Port: 5432, Name: "lunarvow", User: "lunarvow", SSLMode: "disable", MaxConnections: 8},
 		Model: Model{Mode: "disabled", ChatTemperature: 0.9, ChatMaxTokens: 2048, MemoryExtractMaxTokens: 2048,
-			MemoryTransformMaxTokens: 4096, MemoryTransformTimeoutSeconds: 20, RouteMaxTokens: 1024},
+			MemoryTransformMaxTokens: 4096, MemoryTransformTimeoutSeconds: 20, StickerVisionTimeoutSeconds: 90, RouteMaxTokens: 1024},
 		QQ:  QQ{RequestTimeoutSeconds: 10},
 		Log: Log{Level: "info", Format: "text"},
 	}
@@ -159,6 +161,7 @@ func Load(path string) (Config, error) {
 		"PLUGIN_RUNNER_URL":            &c.PluginRunnerURL,
 		"STORAGE_SEAWEEDFS_FILER_URL":  &c.Storage.SeaweedFS.FilerURL,
 		"SEARCH_BRAVE_BASE_URL":        &c.Search.BraveBaseURL,
+		"SEARCH_BRAVE_PROXY_URL":       &c.Search.BraveProxyURL,
 		"SEARCH_OPENSERP_URL":          &c.Search.OpenSERPURL,
 		"SEARCH_OPENSERP_ENGINES":      &c.Search.OpenSERPEngines,
 		"STORAGE_SEAWEEDFS_PREFIX":     &c.Storage.SeaweedFS.Prefix,
@@ -201,7 +204,8 @@ func Load(path string) (Config, error) {
 		"DB_PORT": &c.Database.Port, "DB_MAX_CONNECTIONS": &c.Database.MaxConnections, "QQ_REQUEST_TIMEOUT_SECONDS": &c.QQ.RequestTimeoutSeconds,
 		"MODEL_CHAT_MAX_TOKENS": &c.Model.ChatMaxTokens, "MODEL_MEMORY_EXTRACT_MAX_TOKENS": &c.Model.MemoryExtractMaxTokens,
 		"MODEL_MEMORY_TRANSFORM_MAX_TOKENS": &c.Model.MemoryTransformMaxTokens, "MODEL_MEMORY_TRANSFORM_TIMEOUT_SECONDS": &c.Model.MemoryTransformTimeoutSeconds,
-		"MODEL_ROUTE_MAX_TOKENS": &c.Model.RouteMaxTokens,
+		"MODEL_STICKER_VISION_TIMEOUT_SECONDS": &c.Model.StickerVisionTimeoutSeconds,
+		"MODEL_ROUTE_MAX_TOKENS":               &c.Model.RouteMaxTokens,
 		"RSI_CRITIC_MAX_TOKENS":  &c.RSI.CriticMaxTokens, "RSI_CRITIC_TIMEOUT_SECONDS": &c.RSI.CriticTimeoutSeconds,
 	} {
 		if v, ok := os.LookupEnv("LUNARVOW_" + name); ok {
@@ -242,6 +246,9 @@ func Load(path string) (Config, error) {
 	if c.Model.MemoryTransformTimeoutSeconds < 5 || c.Model.MemoryTransformTimeoutSeconds > 120 {
 		return c, invalid("model.memory_transform_timeout_seconds must be between 5 and 120")
 	}
+	if c.Model.StickerVisionTimeoutSeconds < 30 || c.Model.StickerVisionTimeoutSeconds > 300 {
+		return c, invalid("model.sticker_vision_timeout_seconds must be between 30 and 300")
+	}
 	for name, target := range map[string]*[]string{"MILD": &c.Redline.Mild, "SEVERE": &c.Redline.Severe} {
 		if raw, ok := os.LookupEnv("LUNARVOW_REDLINE_" + name + "_TERMS"); ok {
 			*target = nil
@@ -275,6 +282,9 @@ func Load(path string) (Config, error) {
 		if value != "" && !endpoint(value) {
 			return c, invalid(name + " requires an HTTP(S) URL")
 		}
+	}
+	if c.Search.BraveProxyURL != "" && !proxyEndpoint(c.Search.BraveProxyURL) {
+		return c, invalid("search.brave_proxy_url requires an http(s) or socks5(h) proxy URL")
 	}
 	c.Log.Level = strings.ToLower(strings.TrimSpace(c.Log.Level))
 	c.Log.Format = strings.ToLower(strings.TrimSpace(c.Log.Format))
@@ -401,6 +411,21 @@ func endpoint(value string) bool {
 	u, err := url.Parse(value)
 	return err == nil && u.Hostname() != "" && u.User == nil &&
 		(u.Scheme == "https" || u.Scheme == "http")
+}
+
+func proxyEndpoint(value string) bool {
+	if strings.ContainsFunc(value, unicode.IsControl) {
+		return false
+	}
+	u, err := url.Parse(value)
+	if err != nil || u.Hostname() == "" || u.Fragment != "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+		return true
+	}
+	return false
 }
 
 func (c Config) bearer(env, path, field string) (string, error) {

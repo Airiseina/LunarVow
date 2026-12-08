@@ -38,7 +38,7 @@ func RunPluginSchedules(ctx context.Context, s ScheduledPlugins, log *slog.Logge
 				if ctx.Err() != nil {
 					return
 				}
-				work, cancel := context.WithTimeout(ctx, 180*time.Second)
+				work, cancel := context.WithTimeout(ctx, 10*time.Minute)
 				run, e := s.PullAndForward(work, item.PluginID, "scheduled", item.Options)
 				cancel()
 				if e != nil || run.State != "completed" {

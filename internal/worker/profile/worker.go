@@ -46,7 +46,7 @@ func (w Worker) now() time.Time {
 
 // Each module is called from its own goroutine and has its own bounded context.
 func (w Worker) Tick(ctx context.Context, module string) error {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	if err := w.Repo.PlanProfile(ctx, module, w.now()); err != nil {
 		return err
@@ -80,7 +80,7 @@ func (w Worker) finish(ctx context.Context, a Action, state, code string, risk b
 	return err
 }
 func (w Worker) execute(ctx context.Context, a Action) error {
-	call, stop := context.WithTimeout(ctx, 100*time.Second)
+	call, stop := context.WithTimeout(ctx, 150*time.Second)
 	defer stop()
 	var versions []FactVersion
 	var wire json.RawMessage
@@ -265,9 +265,13 @@ func (w Worker) execute(ctx context.Context, a Action) error {
 					return w.finish(ctx, a, "failed", "invalid_decision", false)
 				}
 				p["tid"], p["target_uin"] = a.RefTID, a.TargetUin
-				var f napcat.QzoneFeed
-				_ = json.Unmarshal(a.Params, &f)
-				p["abstime"] = f.Abstime
+				if decision.Action == "like_qzone" {
+					var f napcat.QzoneFeed
+					_ = json.Unmarshal(a.Params, &f)
+					p["abstime"] = f.Abstime
+				} else {
+					delete(p, "abstime")
+				}
 				delete(p, "comment_id")
 				delete(p, "comment_uin")
 				decision.Params, _ = json.Marshal(p)

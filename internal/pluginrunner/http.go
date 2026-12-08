@@ -139,5 +139,6 @@ func (m *Manager) proxy(w http.ResponseWriter, r *http.Request) {
 		copy.URL.Path += parts[1]
 	}
 	copy.URL.RawPath = ""
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(10 * time.Minute))
 	proxy.ServeHTTP(w, copy)
 }

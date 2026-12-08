@@ -34,7 +34,7 @@ func (f *scheduledPluginFake) PullAndForward(ctx context.Context, id, kind strin
 		f.t.Error("claim context not released before remote work")
 	}
 	d, ok := ctx.Deadline()
-	if !ok || time.Until(d) != 180*time.Second || kind != "scheduled" || len(opts) != 1 || opts[0].MaxItems != 12 {
+	if !ok || time.Until(d) != 10*time.Minute || kind != "scheduled" || len(opts) != 1 || opts[0].MaxItems != 12 {
 		f.t.Error(kind, opts, time.Until(d))
 	}
 	f.calls = append(f.calls, id)

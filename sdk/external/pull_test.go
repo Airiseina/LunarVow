@@ -15,7 +15,7 @@ func TestPullHTTPAuthDisabledBoundsAndMissingHandler(t *testing.T) {
 	r := Runner{BearerToken: "fixture-token", HandlePull: func(ctx context.Context, req PullRequest) (PullResponse, error) {
 		calls++
 		deadline, ok := ctx.Deadline()
-		if !ok || time.Until(deadline) > 15*time.Second {
+		if !ok || time.Until(deadline) > 10*time.Minute || time.Until(deadline) < 9*time.Minute {
 			t.Error("missing pull timeout")
 		}
 		if req.Topic == "fail" {

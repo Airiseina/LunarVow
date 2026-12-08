@@ -77,9 +77,8 @@ type LongNickParams struct {
 	LongNick string `json:"longNick"`
 }
 type QQProfileParams struct {
-	Nickname     string  `json:"nickname"`
-	PersonalNote *string `json:"personal_note,omitempty"`
-	Sex          *int    `json:"sex,omitempty"`
+	Nickname string `json:"nickname"`
+	Sex      *int   `json:"sex,omitempty"`
 }
 type OnlineStatusParams struct {
 	FaceID   string `json:"face_id"`
@@ -107,7 +106,6 @@ type QzoneLikeParams struct {
 	Abstime   int64  `json:"abstime"`
 }
 type QzoneCommentParams struct {
-	Abstime    int64    `json:"abstime"`
 	TID        string   `json:"tid"`
 	TargetUin  string   `json:"target_uin"`
 	Content    string   `json:"content"`

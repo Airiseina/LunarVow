@@ -12,7 +12,7 @@ import (
 
 func TestStickerVisionBudgetDefaultsAndOverrides(t *testing.T) {
 	b := (Budgets{}).defaults()
-	if b.StickerVisionMaxTokens != 2048 || b.StickerVisionAttempts != 1 || b.StickerVisionTimeout != 40*time.Second {
+	if b.StickerVisionMaxTokens != 2048 || b.StickerVisionAttempts != 1 || b.StickerVisionTimeout != 90*time.Second {
 		t.Fatal(b)
 	}
 	custom := Budgets{StickerVisionMaxTokens: 1234, StickerVisionAttempts: 2, StickerVisionTimeout: 25 * time.Second}.defaults()
@@ -25,11 +25,14 @@ func TestStickerVisionBudgetDefaultsAndOverrides(t *testing.T) {
 	g := New(&independentCriticLedger{}, rsiAdapter(func(ctx context.Context, _ Target, _ []Message, tokens int) (Result, error) {
 		calls++
 		d, ok := ctx.Deadline()
-		if tokens != 2048 || !ok || time.Until(d) > 40*time.Second || time.Until(d) < 38*time.Second {
+		if tokens != 2048 || !ok || time.Until(d) > 90*time.Second || time.Until(d) < 88*time.Second {
 			t.Fatal(tokens, time.Until(d))
 		}
 		return Result{Text: "可爱"}, nil
 	}), bindings, map[string]bool{"fixture": true})
+	// Saturating chat slots must not block sticker vision on its dedicated lane.
+	g.slots <- struct{}{}
+	g.slots <- struct{}{}
 	if _, e := g.StickerTag(t.Context(), "base64://fixture", func(context.Context) bool { return true }); e != nil || calls != 1 {
 		t.Fatal(e, calls)
 	}
@@ -50,8 +53,10 @@ func TestProfileActionPromptsAndIsolatedLongnickMaterial(t *testing.T) {
 			if !strings.Contains(v["current_time"].(string), "星期") {
 				t.Fatal(v)
 			}
-			if action == "set_self_longnick" && strings.Contains(input, "PUBLIC_SENTINEL") {
-				t.Fatal(input)
+			if action == "set_self_longnick" {
+				if strings.Contains(input, "PUBLIC_SENTINEL") || v["requested_action"] != "set_self_longnick" {
+					t.Fatal(input)
+				}
 			}
 			if action == "qzone_interact" && v["allow_dm_followup"] != true {
 				t.Fatal(v)
@@ -127,5 +132,34 @@ func TestPostIllustrationsRemainVisibleWithFullAvatarPool(t *testing.T) {
 	d, e := g.ProfileDecision(t.Context(), "send_qzone_msg", json.RawMessage(`{}`), material)
 	if e != nil || !strings.Contains(string(d.Params), "https://example.com/life.jpg") {
 		t.Fatal(d, e)
+	}
+}
+
+func TestQzonePostUsesChatBindingAndLongnickRetriesEmptyResponse(t *testing.T) {
+	bindings := Uniform(Target{Provider: "fixture", Model: "summary-model"})
+	bindings["chat"] = Target{Provider: "fixture", Model: "chat-model"}
+	var gotModel string
+	g := New(&independentCriticLedger{}, rsiAdapter(func(_ context.Context, target Target, _ []Message, _ int) (Result, error) {
+		gotModel = target.Model
+		return Result{Text: `{"action":"send_qzone_msg","params":{"content":"刚通关太爽了"}}`}, nil
+	}), bindings, map[string]bool{"fixture": true})
+	d, err := g.ProfileDecision(t.Context(), "send_qzone_msg", json.RawMessage(`{}`), profile.Material{})
+	if err != nil || gotModel != "chat-model" || d.Action != "send_qzone_msg" {
+		t.Fatal(gotModel, d, err)
+	}
+	attempts := 0
+	g2 := New(&independentCriticLedger{}, rsiAdapter(func(_ context.Context, _ Target, m []Message, _ int) (Result, error) {
+		attempts++
+		if !strings.Contains(m[1].Text, `"requested_action":"set_self_longnick"`) {
+			t.Fatal(m[1].Text)
+		}
+		if attempts == 1 {
+			return Result{Text: ""}, nil
+		}
+		return Result{Text: `{"action":"set_self_longnick","params":{"longNick":"心能愈疾三千。"}}`}, nil
+	}), bindings, map[string]bool{"fixture": true})
+	d, err = g2.ProfileDecision(t.Context(), "set_self_longnick", json.RawMessage(`{}`), profile.Material{})
+	if err != nil || attempts != 2 || d.Action != "set_self_longnick" {
+		t.Fatal(attempts, d, err)
 	}
 }

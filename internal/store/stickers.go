@@ -495,13 +495,17 @@ type StickerVision struct {
 	Data         string
 }
 
-func (s *QQStore) ClaimStickerVision(ctx context.Context) (*StickerVision, error) {
+func (s *QQStore) ClaimStickerVision(ctx context.Context, lease ...time.Duration) (*StickerVision, error) {
+	leaseDur := 180 * time.Second
+	if len(lease) > 0 && lease[0] > 0 {
+		leaseDur = max(leaseDur, lease[0])
+	}
 	job := &StickerVision{}
 	var backend, key string
 	err := s.Pool.QueryRow(ctx, `WITH abandoned AS(UPDATE qq_media_items SET vision_state='failed',vision_until=NULL WHERE source_id=$1 AND vision_state='running' AND vision_until<=now()),
  candidate AS(SELECT id FROM qq_media_items WHERE source_id=$1 AND state IN ('ready','pending') AND vision_state='queued' AND (blob_sha IS NOT NULL OR storage_key<>'') ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
- UPDATE qq_media_items m SET vision_state='running',vision_until=now()+interval '30 seconds' FROM candidate c WHERE m.id=c.id
- RETURNING m.id,m.revision,m.storage_backend,CASE WHEN m.storage_backend='pg' THEN m.blob_sha ELSE m.storage_key END`, s.SourceID).Scan(&job.ID, &job.Revision, &backend, &key)
+ UPDATE qq_media_items m SET vision_state='running',vision_until=now()+make_interval(secs=>$2) FROM candidate c WHERE m.id=c.id
+ RETURNING m.id,m.revision,m.storage_backend,CASE WHEN m.storage_backend='pg' THEN m.blob_sha ELSE m.storage_key END`, s.SourceID, leaseDur.Seconds()).Scan(&job.ID, &job.Revision, &backend, &key)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

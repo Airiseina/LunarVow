@@ -12,7 +12,7 @@ func TestProfileMemoriesDescribeActionsNaturally(t *testing.T) {
 		{"set_self_longnick", `{"longNick":"慢慢来"}`, "", "我把QQ个性签名改成了：慢慢来"},
 		{"send_qzone_msg", `{"content":"听点爵士","images":["profile-asset:7"],"ugc_right":64}`, "", "我发了一条QQ空间说说：听点爵士（带了配图）"},
 		{"send_qzone_msg", `{"content":"听点爵士","target_uins":[],"ugc_right":4}`, "", "我发了一条QQ空间说说：听点爵士"},
-		{"set_qq_profile", `{"nickname":"星奈","personal_note":"晚风","sex":2}`, "", "我更新了QQ个人资料，昵称：星奈，个人说明：晚风，性别：女"},
+		{"set_qq_profile", `{"nickname":"星奈","sex":2}`, "", "我更新了QQ个人资料，昵称：星奈，性别：女"},
 		{"set_qzone_profile", `{"name":"小角落","description":"随手记"}`, "", "我更新了QQ空间资料，名称：小角落，说明：随手记"},
 		{"set_qzone_profile", `{"description":"新的简介"}`, "", "我更新了QQ空间资料，说明：新的简介"},
 		{"set_qq_avatar", `{"file":"profile-asset:7"}`, "", "我换了新的QQ头像。"},

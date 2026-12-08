@@ -17,7 +17,7 @@ func TestHTTPPluginTimeoutsAndDiagnostics(t *testing.T) {
 	for _, path := range []string{"pull", "actions/run", "manifest"} {
 		want := 20 * time.Second
 		if path != "manifest" {
-			want = 55 * time.Second
+			want = 5 * time.Minute
 		}
 		s := ExternalService{HTTPClient: &http.Client{Transport: pluginHTTPTransport(func(r *http.Request) (*http.Response, error) {
 			d, ok := r.Context().Deadline()

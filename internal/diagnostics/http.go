@@ -4,8 +4,11 @@ package diagnostics
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"lunarvow/internal/app"
 )
@@ -17,6 +20,24 @@ func NewClient() *http.Client {
 		Transport:     t,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+}
+
+func NewProxyClient(proxyURL string) (*http.Client, error) {
+	u, err := url.Parse(strings.TrimSpace(proxyURL))
+	if err != nil || u.Hostname() == "" || u.Fragment != "" {
+		return nil, errors.New("invalid proxy url")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, errors.New("unsupported proxy scheme")
+	}
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = http.ProxyURL(u)
+	return &http.Client{
+		Transport:     t,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}, nil
 }
 
 func QQ(client *http.Client, url, token string) app.Probe {

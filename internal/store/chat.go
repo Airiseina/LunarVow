@@ -126,7 +126,7 @@ func (s *QQStore) ClaimTurn(ctx context.Context, worker string, allowProactive .
 		return nil, err
 	}
 	if err = tx.QueryRow(ctx, `INSERT INTO turns(thread_id,input_event_id,input_actor,input_watermark,status,lease_owner,lease_until,fence,deadline_at)
-        VALUES($1,$2,$3,$4,'running',$5,now()+interval '55 seconds',1,$6) RETURNING id::text`,
+        VALUES($1,$2,$3,$4,'running',$5,now()+interval '100 seconds',1,$6) RETURNING id::text`,
 		t.Thread, t.Event, firstActor, t.Watermark, worker, t.Deadline).Scan(&t.ID); err != nil {
 		return nil, err
 	}

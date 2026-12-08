@@ -72,7 +72,7 @@ func (p ForwardPush) Prepare(ctx context.Context, nodes []qq.ForwardNode) ([]qq.
 // Forward is an authenticated control-plane send. It only reads target policy:
 // no chat turn, outbox action, affinity, proactive state or RSI sample is created.
 func (p ForwardPush) Forward(ctx context.Context, r qq.ForwardRequest) qq.ForwardResult {
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 	if err := r.Validate(); err != nil {
 		return qq.ForwardResult{State: "not_sent", Code: "invalid_payload"}
@@ -218,6 +218,17 @@ func deliverForwardCard(ctx context.Context, send sendCommand, log *slog.Logger,
 		raw, _ := json.Marshal(params["messages"])
 		var nodes []json.RawMessage
 		_ = json.Unmarshal(raw, &nodes)
+		if len(nodes) > 1 && isForwardImageRejection(response) {
+			if stripped, changed := stripForwardImages(nodes, true); changed {
+				retryResp, retryAttempted, retryErr := send(ctx, operation, forwardSubset(params, stripped), id+":noimg")
+				retryResult := forwardOutcome(retryResp, retryAttempted, retryErr)
+				retryResult.FallbackUsed = false
+				logForward(ctx, log, id+":noimg", target, operation, retryResp, retryResult)
+				if retryResult.State == "confirmed" || retryResult.State == "unknown" {
+					return retryResult
+				}
+			}
+		}
 		if len(nodes) > 1 {
 			mid := len(nodes) / 2
 			a := deliverForwardCard(ctx, send, log, id+":a", target, operation, forwardSubset(params, nodes[:mid]), subsetText(nodes[:mid], fallback), false, prepareFallback)
@@ -226,6 +237,17 @@ func deliverForwardCard(ctx context.Context, send sendCommand, log *slog.Logger,
 			}
 			b := deliverForwardCard(ctx, send, log, id+":b", target, operation, forwardSubset(params, nodes[mid:]), subsetText(nodes[mid:], fallback), false, prepareFallback)
 			return combineForwards([]qq.ForwardResult{a, b})
+		}
+		if len(nodes) == 1 {
+			if stripped, changed := stripForwardImages(nodes, false); changed {
+				retryResp, retryAttempted, retryErr := send(ctx, operation, forwardSubset(params, stripped), id+":noimg")
+				retryResult := forwardOutcome(retryResp, retryAttempted, retryErr)
+				retryResult.FallbackUsed = false
+				logForward(ctx, log, id+":noimg", target, operation, retryResp, retryResult)
+				if retryResult.State == "confirmed" || retryResult.State == "unknown" {
+					return retryResult
+				}
+			}
 		}
 		if fallback == "" {
 			return result
@@ -310,4 +332,83 @@ func logForward(ctx context.Context, log *slog.Logger, id string, target qq.Push
 	}
 	fields = append(fields, "reason", reason)
 	log.WarnContext(ctx, "QQ 推送未送达或回执未确认", fields...)
+}
+
+func isForwardImageRejection(response napcat.Response) bool {
+	s := strings.ToLower(response.Wording + " " + response.Message)
+	for _, term := range []string{"下载文件失败", "too many requests", "download", "image", "图片", "429"} {
+		if strings.Contains(s, term) {
+			return true
+		}
+	}
+	return false
+}
+
+// stripForwardImages removes image segments from OneBot forward node JSON while
+// preserving all other node fields (such as user_id/nickname) and text segments.
+func stripForwardImages(nodes []json.RawMessage, remoteOnly bool) ([]json.RawMessage, bool) {
+	out := make([]json.RawMessage, 0, len(nodes))
+	changed := false
+	for _, raw := range nodes {
+		var envelope map[string]json.RawMessage
+		if json.Unmarshal(raw, &envelope) != nil || envelope == nil {
+			out = append(out, raw)
+			continue
+		}
+		var data map[string]json.RawMessage
+		if json.Unmarshal(envelope["data"], &data) != nil || data == nil {
+			out = append(out, raw)
+			continue
+		}
+		var content []qq.Segment
+		if json.Unmarshal(data["content"], &content) != nil || len(content) == 0 {
+			out = append(out, raw)
+			continue
+		}
+		kept := make([]qq.Segment, 0, len(content))
+		nodeChanged := false
+		for _, seg := range content {
+			if seg.Type == "image" {
+				file := strings.TrimSpace(seg.Data["file"])
+				isRemote := strings.HasPrefix(file, "http://") || strings.HasPrefix(file, "https://")
+				if !remoteOnly || isRemote {
+					nodeChanged = true
+					continue
+				}
+			}
+			kept = append(kept, seg)
+		}
+		if !nodeChanged {
+			out = append(out, raw)
+			continue
+		}
+		if len(kept) == 0 {
+			// Never produce an empty-content node; drop node only if it was image-only.
+			changed = true
+			continue
+		}
+		encodedContent, err := json.Marshal(kept)
+		if err != nil {
+			out = append(out, raw)
+			continue
+		}
+		data["content"] = encodedContent
+		encodedData, err := json.Marshal(data)
+		if err != nil {
+			out = append(out, raw)
+			continue
+		}
+		envelope["data"] = encodedData
+		encodedNode, err := json.Marshal(envelope)
+		if err != nil {
+			out = append(out, raw)
+			continue
+		}
+		changed = true
+		out = append(out, encodedNode)
+	}
+	if !changed || len(out) == 0 {
+		return nil, false
+	}
+	return out, true
 }

@@ -145,3 +145,43 @@ func TestForwardPushChecksTargetsBeforeSending(t *testing.T) {
 		})
 	}
 }
+
+func TestForwardImageDownloadRejectionRetriesTextOnlyForward(t *testing.T) {
+	op, params, err := qq.ForwardParams("90001", qq.ForwardRequest{
+		Kind:         "dm",
+		TargetID:     "10001",
+		FallbackText: "fallback-text",
+		Nodes: []qq.ForwardNode{
+			{Name: "LunarVow", Text: "概览"},
+			{Name: "LunarVow", Text: "新闻卡片1", Images: []string{"https://cdn.example/a.jpg"}},
+			{Name: "LunarVow", Text: "新闻卡片2", Images: []string{"https://cdn.example/b.jpg"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	send := func(_ context.Context, gotOp string, p map[string]any, echo string) (napcat.Response, bool, error) {
+		calls++
+		if gotOp != "send_private_forward_msg" {
+			t.Fatalf("expected forward retry, got %s", gotOp)
+		}
+		if calls == 1 {
+			code := 1200
+			return napcat.Response{Status: "failed", Retcode: &code, Message: "发送伪造合并转发消息失败: Error: 下载文件失败: Too Many Requests"}, true, nil
+		}
+		if echo != "push-img:noimg" {
+			t.Fatalf("unexpected retry echo: %s", echo)
+		}
+		raw, _ := json.Marshal(p["messages"])
+		if strings.Contains(string(raw), "https://cdn.example/") || !strings.Contains(string(raw), "新闻卡片1") || !strings.Contains(string(raw), "新闻卡片2") {
+			t.Fatalf("expected remote images stripped while keeping all text nodes: %s", string(raw))
+		}
+		zero := 0
+		return napcat.Response{Status: "ok", Retcode: &zero, Data: json.RawMessage(`{"message_id":456}`)}, true, nil
+	}
+	r := deliverForward(t.Context(), send, nil, "push-img", qq.PushRecipient{Kind: "dm", TargetID: "10001"}, op, params, "fallback-text", false, nil)
+	if calls != 2 || r.State != "confirmed" || r.FallbackUsed || r.Receipt != "456" {
+		t.Fatal(calls, r)
+	}
+}

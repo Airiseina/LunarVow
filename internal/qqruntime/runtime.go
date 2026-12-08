@@ -237,7 +237,8 @@ func (r Runtime) Run(ctx context.Context) {
 			client := diagnostics.NewClient()
 			defer client.CloseIdleConnections()
 			for pause(ctx, 2*time.Second) {
-				call, stop := context.WithTimeout(ctx, 60*time.Second)
+				visionTimeout := r.Chat.StickerVisionTimeout()
+				call, stop := context.WithTimeout(ctx, visionTimeout+90*time.Second)
 				var tagger func(context.Context, string, func(context.Context) bool) (string, error)
 				binding, bindingErr := r.Chat.Active(call)
 				if bindingErr == nil {
@@ -251,7 +252,11 @@ func (r Runtime) Run(ctx context.Context) {
 				}, tagger)
 				stop()
 				if err != nil && ctx.Err() == nil {
-					r.Log.Warn("表情采集延后", "code", "image_unavailable")
+					code := model.Code(err)
+					if code == "" || code == "unavailable" {
+						code = "image_unavailable"
+					}
+					r.Log.Warn("表情采集延后", "code", code)
 				}
 			}
 		}()
@@ -341,13 +346,14 @@ func (r Runtime) labelSticker(ctx context.Context, ledger *store.QQStore) {
 		return
 	}
 	cancel()
-	db, cancel = context.WithTimeout(ctx, 12*time.Second)
-	job, err := ledger.ClaimStickerVision(db)
+	visionTimeout := r.Chat.StickerVisionTimeout()
+	db, cancel = context.WithTimeout(ctx, 15*time.Second)
+	job, err := ledger.ClaimStickerVision(db, visionTimeout+120*time.Second)
 	cancel()
 	if err != nil || job == nil {
 		return
 	}
-	call, cancel := context.WithTimeout(ctx, 12*time.Second)
+	call, cancel := context.WithTimeout(ctx, visionTimeout+60*time.Second)
 	label, callErr := r.Chat.StickerTag(call, job.Data, func(ctx context.Context) bool {
 		return ledger.StickerVisionActive(ctx, job)
 	})
@@ -466,7 +472,7 @@ func (r Runtime) routeLoop(ctx context.Context, ledger *store.QQStore) {
 
 func (r Runtime) chatLoop(ctx context.Context, ledger *store.QQStore, allowProactive bool) {
 	worker := "chat:" + rand.Text()
-	imageClient := &http.Client{Timeout: 8 * time.Second}
+	imageClient := &http.Client{Timeout: 20 * time.Second}
 	defer imageClient.CloseIdleConnections()
 	generator := chat.Worker{ReadFile: r.Client.TextFile, Gateway: r.Chat, Policy: r.Policy, Friends: r.Client.FriendIDs, Log: r.Log, RSI: r.RSI,
 		Download: func(ctx context.Context, ref qq.Segment) ([]byte, error) {
@@ -555,7 +561,7 @@ func (r Runtime) sendLoop(ctx context.Context, ledger *store.QQStore) {
 		} else if decoder.Decode(&params) == nil {
 			var mediaSegment any
 			if _, ok := params["message"].([]any); ok && delivery.MediaID != 0 {
-				media, cancel := context.WithTimeout(ctx, time.Second)
+				media, cancel := context.WithTimeout(ctx, 5*time.Second)
 				segment, err := ledger.StickerSegment(media, delivery, r.Policy)
 				cancel()
 				if err == nil && len(segment) != 0 {

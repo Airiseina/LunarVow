@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"sort"
@@ -153,6 +154,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		ChatMaxTokens: cfg.Model.ChatMaxTokens, MemoryExtractMaxTokens: cfg.Model.MemoryExtractMaxTokens,
 		MemoryTransformMaxTokens: cfg.Model.MemoryTransformMaxTokens, RouteMaxTokens: cfg.Model.RouteMaxTokens,
 		MemoryTransformTimeout: time.Duration(cfg.Model.MemoryTransformTimeoutSeconds) * time.Second,
+		StickerVisionTimeout:   time.Duration(cfg.Model.StickerVisionTimeoutSeconds) * time.Second,
 	}
 	gateway.ChatSampling = model.NewSampling(cfg.Model.ChatTemperature, cfg.Model.ChatPresencePenalty, cfg.Model.ChatFrequencyPenalty)
 	gateway.Providers = providerStore
@@ -222,7 +224,22 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	gateway.PublicInterests = (store.Library{Pool: pool, Account: cfg.QQ.AccountID}).StickerInterests
 	searches := &search.Fallback{}
 	if key := os.Getenv("LUNARVOW_SEARCH_API_KEY"); key != "" {
-		searches.Brave = &search.Brave{Client: client, Key: key, BaseURL: cfg.Search.BraveBaseURL}
+		braveClient := client
+		if cfg.Search.BraveProxyURL != "" {
+			trace.RegisterSecret(cfg.Search.BraveProxyURL)
+			if u, parseErr := url.Parse(cfg.Search.BraveProxyURL); parseErr == nil && u.User != nil {
+				if pw, ok := u.User.Password(); ok {
+					trace.RegisterSecret(pw)
+				}
+			}
+			proxied, proxyErr := diagnostics.NewProxyClient(cfg.Search.BraveProxyURL)
+			if proxyErr != nil {
+				return fault.New(fault.Config, "invalid search.brave_proxy_url")
+			}
+			defer proxied.CloseIdleConnections()
+			braveClient = proxied
+		}
+		searches.Brave = &search.Brave{Client: braveClient, Key: key, BaseURL: cfg.Search.BraveBaseURL}
 	}
 	if cfg.Search.OpenSERPURL != "" {
 		searches.OpenSERP = &search.OpenSERP{Client: client, BaseURL: cfg.Search.OpenSERPURL, Engines: cfg.Search.OpenSERPEngines}

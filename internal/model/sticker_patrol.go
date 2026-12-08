@@ -12,7 +12,7 @@ import (
 
 // A patrol uses one summary request; it never loads image bytes or invokes vision.
 func (g *Gateway) PatrolStickers(ctx context.Context, personality string, interests []string, candidates []sticker.PatrolCandidate) ([]sticker.PatrolReview, error) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	r, err := g.Active(ctx)
 	if err != nil {
@@ -32,7 +32,7 @@ func (g *Gateway) PatrolStickers(ctx context.Context, personality string, intere
 		Candidates  []sticker.PatrolCandidate `json:"candidates"`
 	}{personality, interests, candidates})
 	instruction := prompts.StickerPatrol
-	out, err := g.generate(ctx, Call{Revision: r.ID, Role: "summary", Purpose: "memory", Personality: persona.Version, Target: r.Bindings["summary"]}, []Message{{Role: "system", Text: instruction}, {Role: "user", Text: string(input)}}, 900, 1, 20*time.Second, func(c context.Context) bool { return c.Err() == nil })
+	out, err := g.generate(ctx, Call{Lane: "sticker", Revision: r.ID, Role: "summary", Purpose: "memory", Personality: persona.Version, Target: r.Bindings["summary"]}, []Message{{Role: "system", Text: instruction}, {Role: "user", Text: string(input)}}, 1500, 1, 55*time.Second, func(c context.Context) bool { return c.Err() == nil })
 	if err != nil {
 		return nil, err
 	}

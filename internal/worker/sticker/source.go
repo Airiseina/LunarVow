@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"lunarvow/internal/qq"
 )
@@ -129,7 +130,7 @@ func Download(ctx context.Context, client *http.Client, ref qq.Segment, resolve 
 					return nil, errors.New("non-public QQ image address")
 				}
 			}
-			dialer := net.Dialer{}
+			dialer := net.Dialer{Timeout: 8 * time.Second}
 			for _, ip := range addresses {
 				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 				if err == nil {

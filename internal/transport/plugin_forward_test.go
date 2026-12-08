@@ -38,8 +38,8 @@ func TestAdminPullForwardUsesPullGrantAndExtendedDeadline(t *testing.T) {
 		lastOptions = opts
 		deadline, ok := ctx.Deadline()
 		remaining := time.Until(deadline)
-		if !ok || remaining < 175*time.Second || remaining > 180*time.Second {
-			t.Error("request timeout", remaining)
+		if !ok || remaining < 7*time.Minute+50*time.Second || remaining > 8*time.Minute {
+			t.Error("request timeout should reserve 2m for forward send", remaining)
 		}
 		return []qq.ForwardNode{{Text: "中文资讯\nhttps://source.test/a"}}, json.RawMessage(`{"title":"中文资讯"}`), "中文资讯", nil
 	}, Send: func(context.Context, qq.ForwardRequest) qq.ForwardResult {

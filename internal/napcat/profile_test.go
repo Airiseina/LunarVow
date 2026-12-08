@@ -65,13 +65,13 @@ func TestNineNativeProfileActions(t *testing.T) {
 	if !c.Ready() {
 		t.Fatal("not ready")
 	}
-	note, name := "说明", "空间名"
+	name := "空间名"
 	sex := 2
 	for i, call := range []func() error{
 		func() error { return c.SetQQAvatar(ctx, AvatarParams{File: "https://example.org/a.gif"}, "avatar") },
 		func() error { return c.SetSelfLongNick(ctx, LongNickParams{LongNick: "签名"}, "longnick") },
 		func() error {
-			return c.SetQQProfile(ctx, QQProfileParams{Nickname: "星奈", PersonalNote: &note, Sex: &sex}, "profile")
+			return c.SetQQProfile(ctx, QQProfileParams{Nickname: "星奈", Sex: &sex}, "profile")
 		},
 		func() error {
 			return c.SetDIYOnlineStatus(ctx, OnlineStatusParams{FaceID: "123", FaceType: "1", Wording: "听歌"}, "online")
@@ -101,9 +101,19 @@ func TestNineNativeProfileActions(t *testing.T) {
 		if _, exists := params["feed_ref"]; exists {
 			t.Fatal(params)
 		}
-		for _, key := range [][]string{{"file"}, {"longNick"}, {"nickname", "personal_note", "sex"}, {"face_id", "face_type", "wording"}, {"name"}, {"content", "ugc_right", "target_uins"}, {"page_num", "count", "cursor"}, {"tid", "target_uin", "abstime"}, {"tid", "target_uin", "content", "images", "comment_id", "comment_uin"}}[i] {
+		for _, key := range [][]string{{"file"}, {"longNick"}, {"nickname", "sex"}, {"face_id", "face_type", "wording"}, {"name"}, {"content", "ugc_right", "target_uins"}, {"page_num", "count", "cursor"}, {"tid", "target_uin", "abstime"}, {"tid", "target_uin", "content", "images", "comment_id", "comment_uin"}}[i] {
 			if _, ok := params[key]; !ok {
 				t.Fatal(i, key, params)
+			}
+		}
+		if i == 2 {
+			if _, exists := params["personal_note"]; exists {
+				t.Fatal("set_qq_profile must not send personal_note", params)
+			}
+		}
+		if i == 8 {
+			if _, exists := params["abstime"]; exists {
+				t.Fatal("comment_qzone must not send abstime", params)
 			}
 		}
 		if i == 4 {

@@ -52,7 +52,7 @@ func (r *Runner) Handler() http.Handler {
 				runnerError(w, 409, "disabled")
 				return
 			}
-			ctx, cancel := context.WithTimeout(q.Context(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(q.Context(), 10*time.Minute)
 			defer cancel()
 			v, err := handle(ctx, in)
 			if err != nil {
