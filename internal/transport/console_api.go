@@ -429,14 +429,14 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 	}
 	registerPluginAPI(admin, o, username)
 	if a := o.Library; a != nil {
-		registerLibraryAPI(admin, a)
+		registerLibraryAPI(admin, a, o.SendMediaEnabled)
 	}
 	if o.Trace != nil {
 		registerTraceAPI(admin, o.Trace)
 	}
 }
 
-func registerLibraryAPI(admin *gin.RouterGroup, a *store.Library) {
+func registerLibraryAPI(admin *gin.RouterGroup, a *store.Library, sendMediaEnv bool) {
 	admin.GET("/library/:id/chunks", func(c *gin.Context) {
 		id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 		if err != nil || id < 1 {
@@ -478,7 +478,25 @@ func registerLibraryAPI(admin *gin.RouterGroup, a *store.Library) {
 			return
 		}
 		config, err := a.StickerConfig(c.Request.Context())
-		apiResult(c, gin.H{"rows": v, "config": config}, err)
+		if err != nil {
+			apiResult(c, nil, err)
+			return
+		}
+		scopes, err := a.StickerScopes(c.Request.Context())
+		readyCount := 0
+		for _, item := range v {
+			if item.State == "ready" && item.HasImage {
+				readyCount++
+			}
+		}
+		apiResult(c, gin.H{
+			"rows":           v,
+			"config":         config,
+			"scopes":         scopes,
+			"send_media_env": sendMediaEnv,
+			"effective_send": sendMediaEnv && config.AutoSend && readyCount > 0,
+			"ready_count":    readyCount,
+		}, err)
 	})
 	admin.GET("/stickers/:id/image", func(c *gin.Context) {
 		id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
@@ -498,10 +516,14 @@ func registerLibraryAPI(admin *gin.RouterGroup, a *store.Library) {
 	})
 	admin.POST("/stickers/scope", func(c *gin.Context) {
 		var in struct {
-			Kind, Target  string
-			Collect, Send bool
+			Kind, Target          string
+			Collect, Send, Delete bool
 		}
 		if !apiInput(c, &in) {
+			return
+		}
+		if in.Delete {
+			apiResult(c, gin.H{"saved": true}, a.DeleteStickerScope(c.Request.Context(), in.Kind, in.Target))
 			return
 		}
 		apiResult(c, gin.H{"saved": true}, a.SetStickerScope(c.Request.Context(), in.Kind, in.Target, in.Collect, in.Send))

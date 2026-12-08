@@ -249,7 +249,8 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		blobs = storage.SeaweedFSBlobStore{FilerURL: cfg.Storage.SeaweedFS.FilerURL, Prefix: cfg.Storage.SeaweedFS.Prefix, NapCatBase: cfg.Storage.SeaweedFS.NapCatURL, Client: client}
 	}
 	options := transport.Options{
-		Search:    searches,
+		SendMediaEnabled: cfg.QQ.SendMedia,
+		Search:           searches,
 		Models:    &transport.ModelAdmin{Store: modelStore, Gateway: gateway, Providers: names, Sources: providerStore},
 		Tasks:     &store.Tasks{Pool: pool},
 		Library:   &store.Library{Pool: pool, Account: cfg.QQ.AccountID, Blobs: blobs, Memory: mem},

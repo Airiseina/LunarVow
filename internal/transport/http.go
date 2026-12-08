@@ -27,6 +27,7 @@ type Options struct {
 	WakeSurf          func()
 	HarvestFeedImages func(context.Context, int64) (store.SurfImageHarvestReport, error)
 	TestSurfURL       func(context.Context, string) (store.SurfURLTestReport, error)
+	SendMediaEnabled  bool
 	OneBot            http.Handler
 	QQSummary       func(context.Context) (qq.Summary, error)
 	Models          *ModelAdmin

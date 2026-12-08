@@ -62,6 +62,48 @@ func (l Library) stickerScope(ctx context.Context, tx pgx.Tx, kind, target strin
 	return
 }
 
+type StickerScope struct {
+	Kind   string `json:"kind"`
+	Target string `json:"target"`
+	Send   bool   `json:"send"`
+}
+
+func (l Library) StickerScopes(ctx context.Context) ([]StickerScope, error) {
+	rows, err := l.Pool.Query(ctx, `SELECT t.kind,coalesce(nullif(t.group_id,''),t.owner_id),sc.send
+ FROM qq_media_scopes sc JOIN threads t ON t.id=sc.thread_id
+ WHERE EXISTS(SELECT 1 FROM events e JOIN sources s ON s.id=e.source_id WHERE e.thread_id=t.id AND s.kind='qq_onebot11' AND s.account_id=$1)
+ ORDER BY sc.send ASC,t.kind,coalesce(nullif(t.group_id,''),t.owner_id)`, l.Account)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []StickerScope{}
+	for rows.Next() {
+		var x StickerScope
+		if err = rows.Scan(&x.Kind, &x.Target, &x.Send); err != nil {
+			return nil, err
+		}
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}
+
+func (l Library) DeleteStickerScope(ctx context.Context, kind, target string) error {
+	tx, err := l.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	_, thread, err := l.stickerScope(ctx, tx, kind, target)
+	if err != nil || thread == "" {
+		return ErrSticker
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM qq_media_scopes WHERE thread_id=$1`, thread); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 func (l Library) SetStickerScope(ctx context.Context, kind, target string, collect, send bool) error {
 	tx, err := l.Pool.Begin(ctx)
 	if err != nil {
@@ -425,7 +467,7 @@ func (s *QQStore) chooseStickerByQuery(ctx context.Context, tx pgx.Tx, t *Turn, 
  AND (SELECT auto_send FROM sticker_global_config)
  AND NOT EXISTS(SELECT FROM qq_media_scopes scope WHERE scope.thread_id=$2 AND NOT scope.send)
  AND NOT EXISTS(SELECT FROM qq_relations r WHERE r.source_id=$1 AND r.actor_id=$3 AND r.media_optout)
- AND (m.asset_key LIKE 'sha:%' OR EXISTS(SELECT FROM qq_media_origins o WHERE o.media_id=m.id AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=o.event_id)))
+ AND (m.asset_key LIKE 'sha:%' OR m.asset_key LIKE 'surf:%' OR EXISTS(SELECT FROM qq_media_origins o WHERE o.media_id=m.id AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=o.event_id)))
  AND ($5 OR NOT EXISTS(SELECT FROM actions a JOIN outbox o ON o.action_id=a.id WHERE a.thread_id=$2 AND (a.qq_media_id IS NOT NULL OR a.qq_media_attached)
    AND a.created_at>now()-interval '2 minutes' AND o.status IN ('pending','sending','confirmed','unknown','needs_attention')))
  ORDER BY CASE WHEN $4=ANY(m.tags) THEN 0 WHEN EXISTS(SELECT FROM unnest(m.tags) tag WHERE tag ILIKE '%'||$4||'%' OR $4 ILIKE '%'||tag||'%') THEN 1 WHEN m.description ILIKE '%'||$4||'%' THEN 2 ELSE 3 END,random() LIMIT 1`, s.SourceID, t.Thread, t.Message.Actor, query, pureSticker || sticker.Requested(user), pureSticker).Scan(&id, &version, &tags, &backend)
@@ -455,7 +497,7 @@ func (s *QQStore) StickerSegment(ctx context.Context, d *QQDelivery, p qq.Policy
  AND NOT EXISTS(SELECT FROM qq_media_scopes scope WHERE scope.thread_id=$3 AND NOT scope.send)
       AND NOT EXISTS(SELECT 1 FROM events e JOIN qq_relations r ON r.source_id=e.source_id AND r.actor_id=e.actor_id
         WHERE e.id=$5 AND r.media_optout)
-      AND (m.asset_key LIKE 'sha:%' OR EXISTS(SELECT 1 FROM qq_media_origins r WHERE r.media_id=m.id
+      AND (m.asset_key LIKE 'sha:%' OR m.asset_key LIKE 'surf:%' OR EXISTS(SELECT 1 FROM qq_media_origins r WHERE r.media_id=m.id
         AND NOT EXISTS(SELECT 1 FROM memory_hidden_events h WHERE h.event_id=r.event_id)))`,
 		d.MediaID, d.MediaVersion, d.ThreadID, s.SourceID, d.EventID).Scan(&raw, &face, &hash, &platform, &backend, &key)
 	if errors.Is(err, pgx.ErrNoRows) {
