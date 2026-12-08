@@ -88,7 +88,7 @@ services:
 
   seaweedfs:
     image: chrislusf/seaweedfs:3.79
-    command: ["server", "-filer", "-filer.port=8888", "-dir=/data"]
+    command: ["server", "-filer", "-filer.port=8888", "-dir=/data", "-master.volumePreallocate=false", "-master.volumeSizeLimitMB=256"]
     working_dir: /data
     mem_limit: 256m
     volumes:
