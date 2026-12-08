@@ -96,6 +96,20 @@ func registerLifeFeedAdmin(admin *gin.RouterGroup, o Options) {
 		}
 		pluginResult(c, gin.H{"saved": true}, r.SaveLifeConfig(c.Request.Context(), cfg))
 	})
+	admin.POST("/life-feeds/test-url", func(c *gin.Context) {
+		if o.TestSurfURL == nil {
+			c.JSON(503, gin.H{"error": "网页抓图测试服务暂不可用"})
+			return
+		}
+		var in struct {
+			URL string `json:"url"`
+		}
+		if !apiInput(c, &in) {
+			return
+		}
+		report, err := o.TestSurfURL(c.Request.Context(), in.URL)
+		pluginResult(c, report, err)
+	})
 	admin.POST("/life-feeds/:id/:action", func(c *gin.Context) {
 		r := open(c)
 		if r == nil {
@@ -104,6 +118,15 @@ func registerLifeFeedAdmin(admin *gin.RouterGroup, o Options) {
 		id, e := strconv.ParseInt(c.Param("id"), 10, 64)
 		if e != nil || id < 1 {
 			c.JSON(400, gin.H{"error": "见闻编号无效"})
+			return
+		}
+		if c.Param("action") == "harvest-images" {
+			if o.HarvestFeedImages == nil {
+				c.JSON(503, gin.H{"error": "见闻抓图服务暂不可用"})
+				return
+			}
+			report, err := o.HarvestFeedImages(c.Request.Context(), id)
+			pluginResult(c, report, err)
 			return
 		}
 		if c.Param("action") != "promote" {

@@ -14,6 +14,7 @@ type SurfSignals struct {
 	Manual       <-chan struct{}
 	LifeFeed     func()
 	Plugins      SurfPlugins
+	TagSticker   func(context.Context, string, func(context.Context) bool) (string, error)
 	ReviewAvatar store.AvatarReviewer
 }
 
@@ -77,12 +78,29 @@ func RunSurf(ctx context.Context, s *store.QQStore, w surf.Worker, log *slog.Log
 			return
 		}
 
-		avatarCtx, stopAvatar := context.WithTimeout(ctx, 3*time.Minute)
-		if e := s.CollectSurfAvatars(avatarCtx, hits, signal.ReviewAvatar); e != nil {
-			log.Warn("上网头像候选收录延后", "code", "surf_avatar_failed")
+		mediaCtx, stopMedia := context.WithTimeout(ctx, 4*time.Minute)
+		var candidates []struct{ URL, Referer string }
+		for _, h := range hits {
+			for _, u := range h.Images {
+				candidates = append(candidates, struct{ URL, Referer string }{URL: u, Referer: h.URL})
+			}
 		}
-		stopAvatar()
-		log.Info("自主上网完成", "manual", manual, "hits", len(hits), "plugin_items", added)
+		if added > 0 {
+			candidates = append(candidates, s.RecentLifeFeedImageSources(mediaCtx, now.Add(-1*time.Minute), 8)...)
+		}
+		if len(candidates) > 0 {
+			if signal.TagSticker != nil {
+				if _, e := s.HarvestSurfImages(mediaCtx, "surf", candidates, signal.TagSticker, signal.ReviewAvatar, 6, false); e != nil {
+					log.Warn("上网见闻抓图延后", "code", "surf_media_failed", "reason", e.Error())
+				}
+			} else if signal.ReviewAvatar != nil {
+				if e := s.CollectSurfAvatars(mediaCtx, hits, signal.ReviewAvatar); e != nil {
+					log.Warn("上网头像候选收录延后", "code", "surf_avatar_failed")
+				}
+			}
+		}
+		stopMedia()
+		log.Info("自主上网完成", "manual", manual, "hits", len(hits), "plugin_items", added, "candidate_images", len(candidates))
 		if (len(hits) > 0 || added > 0) && signal.LifeFeed != nil {
 			signal.LifeFeed()
 		}

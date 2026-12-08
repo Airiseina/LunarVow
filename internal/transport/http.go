@@ -22,10 +22,12 @@ import (
 )
 
 type Options struct {
-	WakeProfile     func(string)
-	WakeLifeFeed    func()
-	WakeSurf        func()
-	OneBot          http.Handler
+	WakeProfile       func(string)
+	WakeLifeFeed      func()
+	WakeSurf          func()
+	HarvestFeedImages func(context.Context, int64) (store.SurfImageHarvestReport, error)
+	TestSurfURL       func(context.Context, string) (store.SurfURLTestReport, error)
+	OneBot            http.Handler
 	QQSummary       func(context.Context) (qq.Summary, error)
 	Models          *ModelAdmin
 	Tasks           *store.Tasks
@@ -86,6 +88,10 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 		}
 		if strings.HasPrefix(c.Request.URL.Path, "/api/admin/plugins/") && (strings.HasSuffix(c.Request.URL.Path, "/pull-forward") || strings.Contains(c.Request.URL.Path, "/actions/")) {
 			timeout = 10 * time.Minute
+			_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(timeout))
+		}
+		if strings.HasPrefix(c.Request.URL.Path, "/api/admin/life-feeds/") && (strings.HasSuffix(c.Request.URL.Path, "/harvest-images") || strings.HasSuffix(c.Request.URL.Path, "/test-url")) {
+			timeout = 5 * time.Minute
 			_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(timeout))
 		}
 		ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)

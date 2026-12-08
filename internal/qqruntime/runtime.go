@@ -200,7 +200,7 @@ func (r Runtime) Run(ctx context.Context) {
 			if r.ExternalPlugins != nil {
 				pullSources = r.ExternalPlugins
 			}
-			scheduler.RunSurf(c, ledger, surf.Worker{Lookup: r.Lookup, Queries: r.Chat.SurfQueries}, r.Log, scheduler.SurfSignals{Manual: r.Signals.Surf, LifeFeed: r.Signals.WakeLifeFeed, Plugins: pullSources, ReviewAvatar: r.Chat.ReviewProfileAvatar})
+			scheduler.RunSurf(c, ledger, surf.Worker{Lookup: r.Lookup, Queries: r.Chat.SurfQueries}, r.Log, scheduler.SurfSignals{Manual: r.Signals.Surf, LifeFeed: r.Signals.WakeLifeFeed, Plugins: pullSources, TagSticker: r.Chat.StickerTag, ReviewAvatar: r.Chat.ReviewProfileAvatar})
 		}} {
 			done := make(chan struct{})
 			chatDone = append(chatDone, done)

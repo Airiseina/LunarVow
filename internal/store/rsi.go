@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -108,6 +109,8 @@ type RSIEvaluation struct {
 type RSIPage struct {
 	CriticModel string
 	Pending     int64
+	NightUsed   int
+	NightQuota  int
 	LastError   string
 	Settings    RSISettings
 	Rules       []rsi.Rule
@@ -150,6 +153,9 @@ func (s *RSI) Inspect(ctx context.Context) (RSIPage, error) {
 	if err = s.Pool.QueryRow(ctx, `SELECT count(*) FROM rsi_deliveries WHERE NOT processed`).Scan(&p.Pending); err != nil {
 		return p, err
 	}
+	p.NightQuota = 20
+	todayCST := time.Now().In(time.FixedZone("CST", 8*3600)).Format("2006-01-02")
+	_ = s.Pool.QueryRow(ctx, `SELECT coalesce(max(CASE WHEN night=$1::date THEN used ELSE 0 END),0) FROM rsi_watermarks`, todayCST).Scan(&p.NightUsed)
 	if s.CheckModel != nil {
 		if check := s.CheckModel(ctx); check != nil {
 			p.LastError = check.Error()
@@ -276,6 +282,45 @@ func (s *RSI) SetRule(ctx context.Context, key, state, actor string) error {
 	}
 	return tx.Commit(ctx)
 }
+
+// PromoteRule lets an administrator directly promote a reviewed evaluation lesson
+// into an active global style rule without waiting for a second failure sample.
+func (s *RSI) PromoteRule(ctx context.Context, key, body, actor string) error {
+	key = memory.Bound(strings.TrimSpace(key), 32)
+	body = strings.TrimSpace(body)
+	if key == "" || body == "" {
+		return errors.New("改进点与建议内容不能为空")
+	}
+	raw, err := json.Marshal(rsi.StyleDraft{Body: body, Generic: true})
+	if err != nil {
+		return err
+	}
+	draft, err := rsi.ParseStyle(string(raw))
+	if err != nil || !draft.Generic || draft.Body == "" {
+		return errors.New("建议内容含敏感标识或格式无效，请脱敏后重试")
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SELECT singleton FROM rsi_settings FOR UPDATE`); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO rsi_style_rules(lesson_key,body,state,support,last_hit,generalized_through)
+ VALUES($1,$2,'active',2,0,0)
+ ON CONFLICT(lesson_key) DO UPDATE SET
+  body=EXCLUDED.body,
+  state='active',
+  support=GREATEST(rsi_style_rules.support,2),
+  generalized_through=GREATEST(rsi_style_rules.generalized_through,rsi_style_rules.last_hit)`, key, draft.Body); err != nil {
+		return err
+	}
+	if err = publishRSIStyle(ctx, tx, actor, "manual promote "+key); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
 func (s *RSI) Rollback(ctx context.Context, id int64, actor string) error {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
@@ -378,11 +423,16 @@ func (s *RSI) claim(ctx context.Context, source string, now time.Time, manual ..
 	if err != nil {
 		return b, err
 	}
-	// Reserve 2 slots of the 20-call DB budget for generalize() so style drafts are never starved.
-	if used >= 18 {
-		return b, nil
+	isManual := len(manual) > 0 && manual[0]
+	limit := 3
+	if !isManual {
+		// Reserve 2 slots of the 20-call DB budget for generalize() during automated nightly runs.
+		if used >= 18 {
+			return b, nil
+		}
+		limit = min(3, 18-used)
 	}
-	rows, err := tx.Query(ctx, feedbackSQL, source, now, len(manual) > 0 && manual[0], min(3, 18-used))
+	rows, err := tx.Query(ctx, feedbackSQL, source, now, isManual, limit)
 	if err != nil {
 		return b, err
 	}
@@ -412,7 +462,7 @@ func (s *RSI) claim(ctx context.Context, source string, now time.Time, manual ..
 	}
 	// Batch runs up to 3 samples concurrently, so outer lease/timeout only needs ~2x critic budget + buffer.
 	leaseSecs := max(150.0, s.criticTimeout().Seconds()*2+90)
-	if _, err = tx.Exec(ctx, `UPDATE rsi_watermarks SET night=$2::date,used=$3,neutral_used=$4,fence=$5,lease_until=clock_timestamp()+make_interval(secs=>$6) WHERE source_id=$1`, source, day, used+len(b.Samples), neutrals, b.Fence, leaseSecs); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE rsi_watermarks SET night=$2::date,used=$3,neutral_used=$4,fence=$5,lease_until=clock_timestamp()+make_interval(secs=>$6) WHERE source_id=$1`, source, day, min(20, used+len(b.Samples)), min(20, neutrals), b.Fence, leaseSecs); err != nil {
 		return b, err
 	}
 	return b, tx.Commit(ctx)

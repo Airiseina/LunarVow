@@ -366,6 +366,7 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 			var in struct {
 				Operation string  `json:"operation"`
 				Key       string  `json:"key"`
+				Body      string  `json:"body"`
 				Revision  int64   `json:"revision"`
 				ID        int64   `json:"id"`
 				State     string  `json:"state"`
@@ -401,6 +402,8 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 				err = a.SetSettings(c.Request.Context(), in.Auto, in.Gate, actor, in.Enable)
 			case "active", "disabled":
 				err = a.SetRule(c.Request.Context(), in.Key, in.Operation, actor)
+			case "promote_rule":
+				err = a.PromoteRule(c.Request.Context(), in.Key, in.Body, actor)
 			case "rollback":
 				err = a.Rollback(c.Request.Context(), in.Revision, actor)
 			case "mood_set":

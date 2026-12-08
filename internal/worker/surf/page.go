@@ -167,28 +167,9 @@ func ExtractPage(raw []byte, base string) Page {
 	return p
 }
 
-// DownloadImage validates dimensions while preserving original animation bytes.
+// DownloadImage validates avatar dimensions while preserving original animation bytes.
 func DownloadImage(ctx context.Context, raw string) ([]byte, error) {
-	if !publicURL(raw) {
-		return nil, errors.New("invalid image URL")
-	}
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	client, tr := publicClient()
-	defer tr.CloseIdleConnections()
-	req, e := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
-	if e != nil {
-		return nil, e
-	}
-	resp, e := client.Do(req)
-	if e != nil {
-		return nil, e
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, errors.New("image unavailable")
-	}
-	data, e := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
+	data, e := downloadRawImage(ctx, raw, "", 2<<20)
 	if e != nil {
 		return nil, e
 	}
@@ -196,6 +177,79 @@ func DownloadImage(ctx context.Context, raw string) ([]byte, error) {
 		return nil, e
 	}
 	return data, nil
+}
+
+// DownloadMedia downloads a public image suitable for stickers or avatars while preserving GIF/WebP bytes.
+func DownloadMedia(ctx context.Context, raw, referer string) ([]byte, error) {
+	data, e := downloadRawImage(ctx, raw, referer, 4<<20)
+	if e != nil {
+		return nil, e
+	}
+	if e = ValidateMediaImage(data); e != nil {
+		return nil, e
+	}
+	return data, nil
+}
+
+func downloadRawImage(ctx context.Context, raw, referer string, maxBytes int64) ([]byte, error) {
+	if !publicURL(raw) {
+		return nil, errors.New("invalid image URL")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	client, tr := publicClient()
+	defer tr.CloseIdleConnections()
+	req, e := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	if e != nil {
+		return nil, e
+	}
+	if referer == "" {
+		if u, err := url.Parse(raw); err == nil && u.Scheme != "" && u.Host != "" {
+			referer = u.Scheme + "://" + u.Host + "/"
+		}
+	}
+	setBrowserHeaders(req, "image/avif,image/webp,image/apng,image/gif,image/*,*/*;q=0.8", referer)
+	resp, e := client.Do(req)
+	if e != nil {
+		return nil, e
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, errors.New("http " + resp.Status)
+	}
+	data, e := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if e != nil {
+		return nil, e
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errors.New("image too large")
+	}
+	return data, nil
+}
+
+func ValidateMediaImage(data []byte) error {
+	if len(data) > 4<<20 {
+		return errors.New("image too large")
+	}
+	switch http.DetectContentType(data) {
+	case "image/jpeg", "image/png", "image/gif", "image/webp":
+	default:
+		return errors.New("unsupported image")
+	}
+	var cfg image.Config
+	var e error
+	if http.DetectContentType(data) == "image/webp" {
+		cfg, e = webpConfig(data)
+	} else {
+		cfg, _, e = image.DecodeConfig(bytes.NewReader(data))
+	}
+	if e != nil {
+		return e
+	}
+	if min(cfg.Width, cfg.Height) < 64 || float64(max(cfg.Width, cfg.Height))/float64(min(cfg.Width, cfg.Height)) > 3.5 {
+		return errors.New("unsuitable media dimensions")
+	}
+	return nil
 }
 func ValidateAvatarImage(data []byte) error {
 	if len(data) > 2<<20 {

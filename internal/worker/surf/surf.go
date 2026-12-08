@@ -63,6 +63,8 @@ func (w Worker) Run(ctx context.Context, enabled bool, tags task.SurfContext, ma
 				}
 				h.Images = page.Images
 				h.PublishedAt = page.PublishedAt
+			} else {
+				slog.WarnContext(ctx, "自主上网页面抓图跳过", "url", h.URL, "reason", e.Error())
 			}
 			hits = append(hits, h)
 			if len(hits) == limit {
@@ -127,11 +129,22 @@ func publicClient() (*http.Client, *http.Transport) {
 
 	return &client, tr
 }
+const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+func setBrowserHeaders(req *http.Request, accept, referer string) {
+	req.Header.Set("User-Agent", browserUA)
+	req.Header.Set("Accept", accept)
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+	if referer != "" && publicURL(referer) {
+		req.Header.Set("Referer", referer)
+	}
+}
+
 func FetchPage(ctx context.Context, raw string) (Page, error) {
 	if !publicURL(raw) {
 		return Page{}, errors.New("not a public HTTP URL")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	client, tr := publicClient()
 	defer tr.CloseIdleConnections()
@@ -139,15 +152,16 @@ func FetchPage(ctx context.Context, raw string) (Page, error) {
 	if e != nil {
 		return Page{}, e
 	}
+	setBrowserHeaders(req, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "")
 	response, e := client.Do(req)
 	if e != nil {
 		return Page{}, e
 	}
 	defer response.Body.Close()
 	if response.StatusCode != 200 {
-		return Page{}, errors.New("page unavailable")
+		return Page{}, errors.New("http " + response.Status)
 	}
-	body, e := io.ReadAll(io.LimitReader(response.Body, 256<<10))
+	body, e := io.ReadAll(io.LimitReader(response.Body, 512<<10))
 	if e != nil {
 		return Page{}, e
 	}

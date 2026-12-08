@@ -260,6 +260,22 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		Trace:     ring,
 		Console:   &store.Console{Pool: pool, Account: cfg.QQ.AccountID, AdminID: cfg.QQ.AdminID, RSI: rsiService, Memory: mem, Blobs: blobs},
 	}
+	options.HarvestFeedImages = func(c context.Context, feedID int64) (store.SurfImageHarvestReport, error) {
+		ledger, err := options.Console.Ledger(c)
+		if err != nil {
+			return store.SurfImageHarvestReport{}, err
+		}
+		ledger.Blobs = blobs
+		return ledger.HarvestLifeFeedImages(c, feedID, gateway.StickerTag, gateway.ReviewProfileAvatar)
+	}
+	options.TestSurfURL = func(c context.Context, rawURL string) (store.SurfURLTestReport, error) {
+		ledger, err := options.Console.Ledger(c)
+		if err != nil {
+			return store.SurfURLTestReport{}, err
+		}
+		ledger.Blobs = blobs
+		return ledger.TestSurfURL(c, rawURL, gateway.StickerTag, gateway.ReviewProfileAvatar)
+	}
 	options.ExternalPlugins = &pluginhost.ExternalService{HTTPClient: client, AdminID: cfg.QQ.AdminID, SummarizeBriefingWithOptions: pluginhost.BriefingSummarizerWithOptions(gateway.SummarizePluginMaterials), Open: func(c context.Context) (pluginhost.ExternalRepository, error) {
 		ledger, err := options.Console.Ledger(c)
 		if err != nil {
