@@ -178,6 +178,22 @@ func TestAssembleChatInjectsBeijingTime(t *testing.T) {
 	}
 }
 
+func TestMineHumanStyleUsesValidRSIPurpose(t *testing.T) {
+	l := &roleLedger{}
+	b := Uniform(Target{"fixture", "chat", ""})
+	b["critic"] = Target{"fixture", "critic", ""}
+	g := New(l, rsiAdapter(func(context.Context, Target, []Message, int) (Result, error) {
+		return Result{Text: `{"expressions":[{"situation":"对方迟到时","style_note":"简短调侃一句","example":"又踩点啊"}],"jargons":[{"term":"早八人","meaning":"上早上八点课的人","usage_hint":"吐槽早课"}]}`}, nil
+	}), b, map[string]bool{"fixture": true})
+	res, err := g.MineHumanStyle(context.Background(), rsi.HumanStyleInput{Scope: "group", Snippets: []string{"早八人又要迟到了"}}, nil)
+	if err != nil || len(res.Expressions) != 1 || len(res.Jargons) != 1 {
+		t.Fatal(res, err)
+	}
+	if len(l.calls) != 1 || l.calls[0].Purpose != "rsi" || l.calls[0].Lane != "style_mine" {
+		t.Fatalf("expected Purpose=rsi Lane=style_mine for DB constraint compatibility, got %+v", l.calls)
+	}
+}
+
 func (f styleSourceFunc) ActiveStyle(c context.Context) (Style, error) { return f(c) }
 func TestStyleAppliesAtChatStartWithoutCancellingInFlight(t *testing.T) {
 	l := &roleLedger{}

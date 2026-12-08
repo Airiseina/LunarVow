@@ -20,9 +20,34 @@ type memoryJob struct {
 	generation, fence  int64
 }
 
+// RunNightRSIBatch executes one RSI evaluation/generalization/style-mining batch
+// independently of memory compression so slow RSI never delays memory passes.
+func (s *QQStore) RunNightRSIBatch(ctx context.Context, now time.Time) (bool, error) {
+	if s.RSI == nil {
+		return false, nil
+	}
+	if _, inside := memory.NightWindow(now); !inside {
+		return false, nil
+	}
+	return s.RSI.RunBatch(ctx, s.SourceID, now, false)
+}
+
+// RunMemoryOnlyBatch executes only the memory compression pipeline without waiting on RSI.
+func (s *QQStore) RunMemoryOnlyBatch(ctx context.Context, now time.Time, ignoreWindow ...bool) (bool, error) {
+	manual := len(ignoreWindow) > 0 && ignoreWindow[0]
+	daytime := len(ignoreWindow) > 1 && ignoreWindow[1]
+	return s.runMemoryBatch(ctx, now, manual, daytime, false)
+}
+
 // RunMemoryBatch processes a bounded slice. The scheduler also supplies a deadline at 05:00.
 // Scope generations track edits and late commits independently of event arrival order.
 func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time, ignoreWindow ...bool) (bool, error) {
+	manual := len(ignoreWindow) > 0 && ignoreWindow[0]
+	daytime := len(ignoreWindow) > 1 && ignoreWindow[1]
+	return s.runMemoryBatch(ctx, now, manual, daytime, !daytime)
+}
+
+func (s *QQStore) runMemoryBatch(ctx context.Context, now time.Time, manual, daytime, runRSI bool) (bool, error) {
 	if s.Memory.Resolve != nil {
 		services, err := s.Memory.Resolve(ctx)
 		if err != nil {
@@ -30,32 +55,36 @@ func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time, ignoreWindo
 		}
 		copy := *s
 		copy.Memory = services
-		return copy.RunMemoryBatch(ctx, now, ignoreWindow...)
+		return copy.runMemoryBatch(ctx, now, manual, daytime, runRSI)
 	}
 
-	manual := len(ignoreWindow) > 0 && ignoreWindow[0]
-	daytime := len(ignoreWindow) > 1 && ignoreWindow[1]
 	if _, inside := memory.NightWindow(now); !inside && !manual {
 		return false, nil
 	}
-	rsiProgress := false
-	if s.RSI != nil && !daytime {
-		var err error
-		rsiProgress, err = s.RSI.RunBatch(ctx, s.SourceID, now, manual)
-		if err != nil && ctx.Err() == nil {
-			slog.WarnContext(ctx, "夜间回复评判延后", "code", "rsi_batch_incomplete")
-		}
+	rsiDone := make(chan bool, 1)
+	if s.RSI != nil && runRSI {
+		go func() {
+			ok, rsiErr := s.RSI.RunBatch(ctx, s.SourceID, now, manual)
+			if rsiErr != nil && ctx.Err() == nil {
+				slog.WarnContext(ctx, "夜间回复评判延后", "code", "rsi_batch_incomplete")
+			}
+			rsiDone <- ok
+		}()
+	} else {
+		rsiDone <- false
+	}
+	waitRSI := func(base bool) bool {
+		return (<-rsiDone) || base
 	}
 	progress, err := false, error(nil)
 	if !daytime {
 		progress, err = s.stageTrajectories(ctx, now)
 	}
-	progress = progress || rsiProgress
 	if err != nil {
-		return false, err
+		return waitRSI(false), err
 	}
 	if s.Memory.Transform == nil {
-		return progress, nil
+		return waitRSI(progress), nil
 	}
 	// Revisit decay in bounded batches even if a quiet scope receives no new facts.
 	if !daytime {
@@ -64,7 +93,7 @@ func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time, ignoreWindo
 		AND EXISTS(SELECT FROM user_memories m WHERE m.source_id=w.source_id AND m.scope_key=w.scope_key AND m.active AND m.external_allowed)
 		ORDER BY w.next_review_at LIMIT 1 FOR UPDATE SKIP LOCKED)
 		UPDATE memory_watermarks w SET generation=generation+1,next_review_at='infinity' FROM due WHERE w.source_id=$1 AND w.scope_key=due.scope_key`, s.SourceID, now); err != nil {
-			return progress, err
+			return waitRSI(progress), err
 		}
 	}
 	j := memoryJob{}
@@ -84,18 +113,18 @@ func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time, ignoreWindo
 		  WHERE m.source_id=w.source_id AND m.scope_key=w.scope_key AND m.active AND m.external_allowed AND m.visibility<>'BOT_PUBLIC'
 		  AND (coalesce(r.score,0)<60 OR EXISTS(SELECT FROM qq_group_activity g WHERE g.thread_id=m.thread_id AND g.score<0)))
 		ORDER BY updated_at,scope_key FOR UPDATE OF w SKIP LOCKED LIMIT 1
-	), claimed AS (UPDATE memory_watermarks w SET lease_until=clock_timestamp()+interval '4 minutes',fence=fence+1
+	), claimed AS (UPDATE memory_watermarks w SET lease_until=clock_timestamp()+interval '6 minutes',fence=fence+1
 		FROM pick p WHERE w.source_id=p.source_id AND w.scope_key=p.scope_key
 		RETURNING w.scope_key,w.generation,w.fence,p.kind)
 	SELECT c.scope_key,c.generation,c.fence,c.kind FROM claimed c`,
 		s.SourceID, j.space, s.Memory.Raptor && j.space != "", s.Memory.Graph && j.space != "", daytime).Scan(&j.scope, &j.generation, &j.fence, &j.kind)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return progress, nil
+		return waitRSI(progress), nil
 	}
 	if err != nil {
-		return progress, err
+		return waitRSI(progress), err
 	}
-	work, stop := context.WithTimeout(ctx, 3*time.Minute)
+	work, stop := context.WithTimeout(ctx, 5*time.Minute)
 	defer stop()
 	if s.Memory.CheckModel != nil {
 		err = s.Memory.CheckModel(work, j.kind)
@@ -109,10 +138,10 @@ func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time, ignoreWindo
 		defer cancel()
 		_, _ = s.Pool.Exec(release, `UPDATE memory_watermarks SET lease_until=NULL,retry_at=CASE WHEN generation=$4 THEN now()+interval '1 minute' ELSE now() END,updated_at=now()
 			WHERE source_id=$1 AND scope_key=$2 AND fence=$3`, s.SourceID, j.scope, j.fence, j.generation)
-		return progress, err
+		return waitRSI(progress), err
 	}
 	slog.InfoContext(ctx, "夜间记忆整理完成", "scope", j.scope, "kind", j.kind, "generation", j.generation)
-	return true, nil
+	return waitRSI(true), nil
 }
 func (s *QQStore) memoryJobActive(ctx context.Context, j memoryJob) bool {
 	var ok bool

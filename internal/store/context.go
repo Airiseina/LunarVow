@@ -100,6 +100,19 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		query = hot.triggerText
 		add("turn_state", "runtime", "system_data", fmt.Sprintf("本次候选群友：%s。参与分 %d（%s）。", hot.triggerSpeaker, t.ParticipationScore, t.ParticipationDetail))
 	}
+	session.FewShot = s.loadFewShotContext(ctx, session.Group, t.Thread, query)
+	session.Expressions = s.loadExpressionsContext(ctx, session.Group, t.Thread, query)
+	jargonTexts := []string{query}
+	for i := max(0, len(history)-2); i < len(history); i++ {
+		if txt := strings.TrimSpace(history[i].OriginalText); txt != "" {
+			jargonTexts = append(jargonTexts, txt)
+		} else if txt := strings.TrimSpace(history[i].Text); txt != "" {
+			jargonTexts = append(jargonTexts, txt)
+		}
+	}
+	if jargon := s.matchJargonContext(ctx, t.Thread, jargonTexts); jargon != "" {
+		add("group_jargon", "style_dictionary", "system_data", jargon)
+	}
 	if eligible {
 		// Capture cross-audience revisions before reading L3, including greetings.
 		referenceQuery := query

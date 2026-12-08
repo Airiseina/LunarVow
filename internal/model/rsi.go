@@ -111,6 +111,39 @@ func (g *Gateway) GeneralizeStyle(ctx context.Context, in rsi.StyleInput, active
 	return rsi.ParseStyle(out.Text)
 }
 
+// MineHumanStyle distills colloquial expression patterns and recurring group jargon
+// using the critic slot pool, keeping chat slots untouched.
+func (g *Gateway) MineHumanStyle(ctx context.Context, in rsi.HumanStyleInput, active func(context.Context) bool) (rsi.HumanStyleResult, error) {
+	r, err := g.Active(ctx)
+	if err != nil {
+		return rsi.HumanStyleResult{}, err
+	}
+	t := r.Bindings["critic"]
+	if t.Model == "" || t.Provider == "disabled" || !g.HasProvider(ctx, t.Provider) {
+		return rsi.HumanStyleResult{}, Failure{Code: "disabled"}
+	}
+	if t.Provider == "mock" {
+		return rsi.HumanStyleResult{}, nil
+	}
+	tokens, timeout := g.criticBudget()
+	raw, _ := json.Marshal(in)
+	messages := []Message{{Role: "system", Text: prompts.MineHumanStyle}, {Role: "user", Text: string(raw)}}
+	callMeta := Call{Lane: "style_mine", Revision: r.ID, Role: "critic", Purpose: "rsi", Target: t}
+	runOnce := func() (Result, error) {
+		call, stop := context.WithTimeout(ctx, timeout)
+		defer stop()
+		return g.generate(call, callMeta, messages, tokens, 1, timeout, active)
+	}
+	out, err := runOnce()
+	if err != nil && Code(err) == "empty_response" && ctx.Err() == nil {
+		out, err = runOnce()
+	}
+	if err != nil {
+		return rsi.HumanStyleResult{}, err
+	}
+	return rsi.ParseHumanStyle(out.Text)
+}
+
 func (g *Gateway) criticBudget() (int, time.Duration) {
 	tokens, timeout := g.Budgets.CriticMaxTokens, g.Budgets.CriticTimeout
 	if tokens <= 0 {

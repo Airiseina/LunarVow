@@ -260,9 +260,11 @@ func (r Runtime) Run(ctx context.Context) {
 				}
 			}
 		}()
-		extractDone := make(chan struct{})
-		chatDone = append(chatDone, extractDone)
-		go func() { defer close(extractDone); r.extractLoop(ctx, ledger) }()
+		for range 3 {
+			extractDone := make(chan struct{})
+			chatDone = append(chatDone, extractDone)
+			go func() { defer close(extractDone); r.extractLoop(ctx, ledger) }()
+		}
 		maintenanceDone := make(chan struct{})
 		chatDone = append(chatDone, maintenanceDone)
 		go func() {
@@ -314,8 +316,9 @@ func (r Runtime) Run(ctx context.Context) {
 func (r Runtime) extractLoop(ctx context.Context, ledger *store.QQStore) {
 	worker := "memory:" + rand.Text()
 	for ctx.Err() == nil {
+		extractTimeout := r.Chat.MemoryTransformTimeout()*2 + 15*time.Second
 		db, cancel := context.WithTimeout(ctx, 2*time.Second)
-		x, err := ledger.ClaimExtraction(db, worker)
+		x, err := ledger.ClaimExtraction(db, worker, extractTimeout+30*time.Second)
 		cancel()
 		if err != nil || x == nil {
 			if !pause(ctx, 2*time.Second) {
@@ -324,7 +327,7 @@ func (r Runtime) extractLoop(ctx context.Context, ledger *store.QQStore) {
 			continue
 		}
 		active := func(ctx context.Context) bool { return ledger.ExtractionActive(ctx, x) }
-		call, stop := context.WithTimeout(ctx, 20*time.Second)
+		call, stop := context.WithTimeout(ctx, extractTimeout)
 		x.Decision, err = r.Chat.AnalyzeMemory(call, x.Event, x.Input, active)
 		stop()
 		if err != nil {

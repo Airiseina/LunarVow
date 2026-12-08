@@ -127,6 +127,7 @@ type Gateway struct {
 	providers       map[string]bool
 	slots           chan struct{}
 	criticSlots     chan struct{}
+	memorySlots     chan struct{}
 	profileSlots    chan struct{}
 	qzoneSlots      chan struct{}
 	stickerSlots    chan struct{}
@@ -170,7 +171,7 @@ func (b Budgets) defaults() Budgets {
 		b.MemoryTransformMaxTokens = 4096
 	}
 	if b.MemoryTransformTimeout == 0 {
-		b.MemoryTransformTimeout = 20 * time.Second
+		b.MemoryTransformTimeout = 45 * time.Second
 	}
 	if b.RouteMaxTokens == 0 {
 		b.RouteMaxTokens = 1024
@@ -179,7 +180,7 @@ func (b Budgets) defaults() Budgets {
 }
 
 func New(l Ledger, a Adapter, defaults Bindings, providers map[string]bool) *Gateway {
-	return &Gateway{ledger: l, adapter: a, defaults: defaults, providers: providers, slots: make(chan struct{}, 2), criticSlots: make(chan struct{}, 1), profileSlots: make(chan struct{}, 1), qzoneSlots: make(chan struct{}, 1), stickerSlots: make(chan struct{}, 1), pluginSlots: make(chan struct{}, 3)}
+	return &Gateway{ledger: l, adapter: a, defaults: defaults, providers: providers, slots: make(chan struct{}, 2), criticSlots: make(chan struct{}, 3), memorySlots: make(chan struct{}, 3), profileSlots: make(chan struct{}, 1), qzoneSlots: make(chan struct{}, 1), stickerSlots: make(chan struct{}, 1), pluginSlots: make(chan struct{}, 3)}
 }
 func Uniform(t Target) Bindings {
 	b := Bindings{}
@@ -345,6 +346,13 @@ func (g *Gateway) StickerVisionTimeout() time.Duration {
 	return g.Budgets.defaults().StickerVisionTimeout
 }
 
+func (g *Gateway) MemoryTransformTimeout() time.Duration {
+	if g == nil {
+		return 45 * time.Second
+	}
+	return g.Budgets.defaults().MemoryTransformTimeout
+}
+
 func (g *Gateway) StickerTag(ctx context.Context, image string, permitted func(context.Context) bool) (string, error) {
 	r, err := g.Active(ctx)
 	if err != nil {
@@ -400,7 +408,13 @@ func (g *Gateway) AnalyzeMemory(ctx context.Context, event string, input memory.
 	}
 	prompt := prompts.AnalyzeMemory
 	raw, _ := json.Marshal(input)
-	out, err := g.generate(ctx, Call{Revision: r.ID, EventID: event, Role: "memory_extract", Purpose: "memory", Target: t}, []Message{{Role: "system", Text: prompt}, {Role: "user", Text: string(raw)}}, g.Budgets.defaults().MemoryExtractMaxTokens, 2, 15*time.Second, permitted)
+	budgets := g.Budgets.defaults()
+	call := Call{Revision: r.ID, EventID: event, Role: "memory_extract", Purpose: "memory", Target: t}
+	msgs := []Message{{Role: "system", Text: prompt}, {Role: "user", Text: string(raw)}}
+	out, err := g.generate(ctx, call, msgs, budgets.MemoryExtractMaxTokens, 2, budgets.MemoryTransformTimeout, permitted)
+	if Code(err) == "empty_response" && ctx.Err() == nil && (permitted == nil || permitted(ctx)) {
+		out, err = g.generate(ctx, call, msgs, budgets.MemoryExtractMaxTokens, 1, budgets.MemoryTransformTimeout, permitted)
+	}
 	if err != nil {
 		return memory.Decision{}, err
 	}
@@ -448,6 +462,9 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 		return Result{}, Failure{Code: "provider_unavailable"}
 	}
 	slots := g.slots
+	if c.Purpose == "memory" && g.memorySlots != nil {
+		slots = g.memorySlots
+	}
 	if c.Lane == "profile" {
 		slots = g.profileSlots
 	}
@@ -523,7 +540,7 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 			outputLimit := 1200
 			if c.Purpose == "plugin" {
 				outputLimit = 48000
-			} else if c.Purpose == "rsi" {
+			} else if c.Purpose == "rsi" || c.Purpose == "memory" {
 				outputLimit = 8192
 			}
 			res.Text = truncate(strings.TrimSpace(res.Text), outputLimit)
@@ -535,7 +552,9 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 				}
 			} else if c.Purpose == "rsi" {
 				var invalid error
-				if c.TurnID != "" {
+				if c.Lane == "style_mine" {
+					_, invalid = rsi.ParseHumanStyle(res.Text)
+				} else if c.TurnID != "" {
 					_, invalid = rsi.Suppress(res.Text)
 				} else if c.EventID == "" {
 					_, invalid = rsi.ParseStyle(res.Text)
@@ -627,6 +646,10 @@ func (g *Gateway) TransformMemory(ctx context.Context, kind, input string, permi
 	}
 	messages := []Message{{Role: "system", Text: prompt}, {Role: "user", Text: prompts.TransformInput(kind, truncate(input, 12000))}}
 	budgets := g.Budgets.defaults()
-	out, err := g.generate(ctx, Call{Revision: r.ID, Role: role, Purpose: "memory", Target: target}, messages, budgets.MemoryTransformMaxTokens, 1, budgets.MemoryTransformTimeout, permitted)
+	call := Call{Revision: r.ID, Role: role, Purpose: "memory", Target: target}
+	out, err := g.generate(ctx, call, messages, budgets.MemoryTransformMaxTokens, 1, budgets.MemoryTransformTimeout, permitted)
+	if Code(err) == "empty_response" && ctx.Err() == nil && (permitted == nil || permitted(ctx)) {
+		out, err = g.generate(ctx, call, messages, budgets.MemoryTransformMaxTokens, 1, budgets.MemoryTransformTimeout, permitted)
+	}
 	return out.Text, err
 }

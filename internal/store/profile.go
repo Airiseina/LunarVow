@@ -773,7 +773,18 @@ func (s *QQStore) FinishProfile(ctx context.Context, a profile.Action, state, co
 			}
 		}
 	}
-	return opened, tx.Commit(ctx)
+	if err = tx.Commit(ctx); err != nil {
+		return opened, err
+	}
+	if state == "done" {
+		switch a.Action {
+		case "send_qzone_msg":
+			s.NudgeMood(ctx, 0.08, 0.05, 0.02, "刚发了条空间说说")
+		case "set_self_longnick", "set_qq_avatar", "set_diy_online_status":
+			s.NudgeMood(ctx, 0.05, 0.03, 0.02, "刚换了新状态")
+		}
+	}
+	return opened, nil
 }
 
 func profileMemoryBody(a profile.Action) string {

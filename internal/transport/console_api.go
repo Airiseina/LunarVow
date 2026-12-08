@@ -364,12 +364,33 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 		admin.GET("/rsi", func(c *gin.Context) { v, err := a.Inspect(c.Request.Context()); apiResult(c, v, err) })
 		admin.POST("/rsi", func(c *gin.Context) {
 			var in struct {
-				Operation string `json:"operation"`
-				Key       string `json:"key"`
-				Revision  int64  `json:"revision"`
-				Auto      *bool  `json:"auto"`
-				Gate      *bool  `json:"gate"`
-				Enable    *bool  `json:"enabled"`
+				Operation string  `json:"operation"`
+				Key       string  `json:"key"`
+				Revision  int64   `json:"revision"`
+				ID        int64   `json:"id"`
+				State     string  `json:"state"`
+				Auto      *bool   `json:"auto"`
+				Gate      *bool   `json:"gate"`
+				Enable    *bool   `json:"enabled"`
+				ScopeKey  string  `json:"scope_key"`
+				Scenario      string  `json:"scenario"`
+				UserText      string  `json:"user_text"`
+				BotReply      string  `json:"bot_reply"`
+				SourceEventID string  `json:"source_event_id"`
+				Score         int     `json:"score"`
+				Label     string  `json:"label"`
+				Reason    string  `json:"reason"`
+				Valence   float64 `json:"valence"`
+				Energy    float64 `json:"energy"`
+				Snark     float64 `json:"snark"`
+				HalfLife  int     `json:"half_life_minutes"`
+				Situation string  `json:"situation"`
+				StyleNote string  `json:"style_note"`
+				Example   string  `json:"example"`
+				Term      string  `json:"term"`
+				Meaning   string  `json:"meaning"`
+				UsageHint string  `json:"usage_hint"`
+				ThreadID  string  `json:"thread_id"`
 			}
 			if !apiInput(c, &in) {
 				return
@@ -382,6 +403,20 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 				err = a.SetRule(c.Request.Context(), in.Key, in.Operation, actor)
 			case "rollback":
 				err = a.Rollback(c.Request.Context(), in.Revision, actor)
+			case "mood_set":
+				err = a.SetMood(c.Request.Context(), in.Label, in.Reason, in.Valence, in.Energy, in.Snark, in.HalfLife, actor)
+			case "few_shot_upsert":
+				err = a.UpsertFewShot(c.Request.Context(), in.ID, in.Scenario, in.UserText, in.BotReply, in.ScopeKey, in.SourceEventID, in.Score, actor)
+			case "few_shot_state":
+				err = a.SetFewShotState(c.Request.Context(), in.ID, in.State, actor)
+			case "expression_upsert":
+				err = a.UpsertExpression(c.Request.Context(), in.Situation, in.StyleNote, in.Example, in.ScopeKey, actor)
+			case "expression_state":
+				err = a.SetExpressionState(c.Request.Context(), in.ID, in.State, actor)
+			case "jargon_upsert":
+				err = a.UpsertJargon(c.Request.Context(), in.Term, in.Meaning, in.UsageHint, in.ThreadID, actor)
+			case "jargon_state":
+				err = a.SetJargonState(c.Request.Context(), in.ID, in.State, actor)
 			default:
 				c.JSON(400, gin.H{"error": "未知操作"})
 				return

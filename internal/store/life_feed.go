@@ -255,7 +255,13 @@ func (s ExternalPlugins) FinishLifeFeed(ctx context.Context, f LifeFeed, r LifeF
 	if err = s.scheduleFeedEvents(ctx, tx, f, r); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err = tx.Commit(ctx); err != nil {
+		return err
+	}
+	if state == "ready" {
+		(&QQStore{Pool: s.Pool, SourceID: s.SourceID}).NudgeMood(ctx, 0.06, 0.04, 0.02, "刚刷到点新鲜事")
+	}
+	return nil
 }
 func (s ExternalPlugins) CleanupLifeFeeds(ctx context.Context) error {
 	tx, err := s.Pool.Begin(ctx)

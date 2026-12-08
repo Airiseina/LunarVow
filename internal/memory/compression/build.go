@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -149,19 +150,66 @@ func summarize(ctx context.Context, g []Node, action string, analyze Analyze) (N
 	}
 	return n, nil
 }
+func runBounded(ctx context.Context, n, limit int, fn func(context.Context, int) error) error {
+	if n == 0 {
+		return nil
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > n {
+		limit = n
+	}
+	work, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sem := make(chan struct{}, limit)
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	for i := range n {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-work.Done():
+				return
+			}
+			if err := fn(work, idx); err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+					cancel()
+				}
+				errMu.Unlock()
+			}
+		}(i)
+	}
+	wg.Wait()
+	return firstErr
+}
+
 func Leaves(ctx context.Context, items []Item, analyze Analyze) ([]Node, error) {
 	var nodes []Node
 	for _, i := range items {
 		nodes = append(nodes, Node{Body: i.Key + "：" + i.Body, Vector: i.Vector, Evidence: []int64{i.ID}, Topics: []string{i.Topic}})
 	}
-	var leaves []Node
-	for i, g := range groups(nodes, false) {
-		n, err := summarize(ctx, g, "summary", analyze)
+	clustered := groups(nodes, false)
+	leaves := make([]Node, len(clustered))
+	err := runBounded(ctx, len(clustered), 3, func(c context.Context, i int) error {
+		n, err := summarize(c, clustered[i], "summary", analyze)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		n.ID = i + 1
-		leaves = append(leaves, n)
+		leaves[i] = n
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return leaves, nil
 }
@@ -204,13 +252,23 @@ func Tree(ctx context.Context, leaves []Node, analyze Analyze, embed Embed) ([]N
 	for len(all)-start > 1 {
 		children := all[start:]
 		start = len(all)
-		for _, g := range groups(children, true) {
-			n, err := summarize(ctx, g, "raptor", analyze)
+		clustered := groups(children, true)
+		built := make([]Node, len(clustered))
+		err := runBounded(ctx, len(clustered), 3, func(c context.Context, i int) error {
+			n, err := summarize(c, clustered[i], "raptor", analyze)
 			if err != nil {
-				return nil, err
+				return err
 			}
+			n.Level = clustered[i][0].Level + 1
+			built[i] = n
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		for i, g := range clustered {
+			n := built[i]
 			n.ID = len(all) + 1
-			n.Level = g[0].Level + 1
 			for _, c := range g {
 				all[c.ID-1].Parent = n.ID
 			}
@@ -223,16 +281,18 @@ func Tree(ctx context.Context, leaves []Node, analyze Analyze, embed Embed) ([]N
 	return all, nil
 }
 func Graph(ctx context.Context, leaves []Node, analyze Analyze) ([]Edge, error) {
-	var out []Edge
-	for _, n := range leaves {
-		raw, err := analyze(ctx, "graph", n.Body)
+	perLeaf := make([][]Edge, len(leaves))
+	err := runBounded(ctx, len(leaves), 3, func(c context.Context, i int) error {
+		n := leaves[i]
+		raw, err := analyze(c, "graph", n.Body)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		triples, err := graphTriples(raw)
 		if err != nil {
-			return nil, errors.New("invalid memory relation list")
+			return errors.New("invalid memory relation list")
 		}
+		var edges []Edge
 		for _, raw := range triples[:min(16, len(triples))] {
 			var t struct{ Head, Relation, Tail string }
 			if json.Unmarshal(raw, &t) != nil {
@@ -242,8 +302,17 @@ func Graph(ctx context.Context, leaves []Node, analyze Analyze) ([]Edge, error) 
 			if h == "" || r == "" || v == "" || h == v || len(h) > 96 || len(v) > 96 || len(r) > 64 {
 				continue
 			}
-			out = append(out, Edge{h, r, v, n.Evidence})
+			edges = append(edges, Edge{h, r, v, n.Evidence})
 		}
+		perLeaf[i] = edges
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out []Edge
+	for _, edges := range perLeaf {
+		out = append(out, edges...)
 	}
 	return out, nil
 }

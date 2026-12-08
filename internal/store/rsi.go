@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -22,6 +23,7 @@ type RSI struct {
 	CheckModel     func(context.Context) error
 	Evaluate       func(context.Context, string, rsi.Input, func(context.Context) bool) (rsi.Scorecard, error)
 	Generalize     func(context.Context, rsi.StyleInput, func(context.Context) bool) (rsi.StyleDraft, error)
+	MineStyle      func(context.Context, rsi.HumanStyleInput, func(context.Context) bool) (rsi.HumanStyleResult, error)
 }
 type RSISettings struct {
 	Enabled, AutoApplyGlobal, ProactiveGate bool
@@ -95,7 +97,11 @@ func (s *RSI) SetSettings(ctx context.Context, auto, gate *bool, actor string, e
 
 type RSIEvaluation struct {
 	ID            int64
+	EventID       string
 	Signal, Error string
+	Question      string
+	Reply         string
+	ScopeKey      string
 	Card          rsi.Scorecard
 	Created       time.Time
 }
@@ -107,6 +113,10 @@ type RSIPage struct {
 	Rules       []rsi.Rule
 	Evaluations []RSIEvaluation
 	Revisions   []int64
+	Mood        MoodState
+	FewShots    []FewShotRecord
+	Expressions []ExpressionRecord
+	Jargons     []JargonRecord
 }
 
 func rsiRules(ctx context.Context, q memoryReader) ([]rsi.Rule, error) {
@@ -148,13 +158,25 @@ func (s *RSI) Inspect(ctx context.Context) (RSIPage, error) {
 	if p.Rules, err = rsiRules(ctx, s.Pool); err != nil {
 		return p, err
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT delivery_id,signal,coalesce(assessment,'{}'),error_code,created_at FROM rsi_evaluations ORDER BY created_at DESC,delivery_id DESC LIMIT 30`)
+	rows, err := s.Pool.Query(ctx, `SELECT ev.delivery_id,ev.event_id::text,ev.signal,coalesce(ev.assessment,'{}'),ev.error_code,ev.created_at,
+ left(coalesce(c.text_body,q.text_body,''),200),
+ coalesce(left(coalesce(rc.segments,o.payload->'message')->0->'data'->>'text',200),''),
+ CASE WHEN th.kind='group' THEN 'group:'||ev.thread_id::text WHEN th.kind='dm' THEN 'dm:'||ev.thread_id::text ELSE 'global' END
+ FROM rsi_evaluations ev
+ LEFT JOIN rsi_deliveries d ON d.id=ev.delivery_id
+ LEFT JOIN outbox o ON o.action_id=d.action_id
+ LEFT JOIN conversation_replies_cold rc ON rc.action_id=d.action_id
+ LEFT JOIN threads th ON th.id=ev.thread_id
+ LEFT JOIN qq_messages q ON q.event_id=ev.event_id
+ LEFT JOIN conversation_messages_cold c ON c.event_id=ev.event_id
+ WHERE NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=ev.event_id)
+ ORDER BY ev.created_at DESC,ev.delivery_id DESC LIMIT 30`)
 	if err != nil {
 		return p, err
 	}
 	for rows.Next() {
 		var e RSIEvaluation
-		if err = rows.Scan(&e.ID, &e.Signal, &e.Card, &e.Error, &e.Created); err != nil {
+		if err = rows.Scan(&e.ID, &e.EventID, &e.Signal, &e.Card, &e.Error, &e.Created, &e.Question, &e.Reply, &e.ScopeKey); err != nil {
 			break
 		}
 		if p.LastError == "" && e.Error != "" {
@@ -181,7 +203,11 @@ func (s *RSI) Inspect(ctx context.Context) (RSIPage, error) {
 		}
 		p.Revisions = append(p.Revisions, id)
 	}
-	return p, rows.Err()
+	if err = rows.Err(); err != nil {
+		return p, err
+	}
+	p.Mood, p.FewShots, p.Expressions, p.Jargons, _ = s.InspectHumanStyle(ctx)
+	return p, nil
 }
 
 // The settings row serializes style publications only; it is never read by the
@@ -384,7 +410,8 @@ func (s *RSI) claim(ctx context.Context, source string, now time.Time, manual ..
 	if len(b.Samples) == 0 {
 		return b, nil
 	}
-	leaseSecs := max(180.0, float64(len(b.Samples))*(s.criticTimeout().Seconds()+20)+60)
+	// Batch runs up to 3 samples concurrently, so outer lease/timeout only needs ~2x critic budget + buffer.
+	leaseSecs := max(150.0, s.criticTimeout().Seconds()*2+90)
 	if _, err = tx.Exec(ctx, `UPDATE rsi_watermarks SET night=$2::date,used=$3,neutral_used=$4,fence=$5,lease_until=clock_timestamp()+make_interval(secs=>$6) WHERE source_id=$1`, source, day, used+len(b.Samples), neutrals, b.Fence, leaseSecs); err != nil {
 		return b, err
 	}
@@ -419,13 +446,19 @@ func (s *RSI) RunBatch(ctx context.Context, source string, now time.Time, ignore
 		if err != nil {
 			return false, err
 		}
-		return s.generalize(ctx, source, now)
+		genOK, genErr := s.generalize(ctx, source, now)
+		mineOK, mineErr := s.MineHumanStyleBatch(ctx, source, now)
+		if genErr != nil {
+			return genOK || mineOK, genErr
+		}
+		return genOK || mineOK, mineErr
 	}
-	batchTimeout := time.Duration(len(b.Samples))*(s.criticTimeout()+15*time.Second) + 30*time.Second
+	batchTimeout := s.criticTimeout()*2 + 45*time.Second
 	work, stop := context.WithTimeout(ctx, batchTimeout)
 	defer stop()
 	active := func(c context.Context) bool { return s.batchActive(c, source, b.Fence) }
-	evaluated := make([]rsiSample, 0, len(b.Samples))
+	// Preload each sample's dialogue context via short DB reads before concurrent critic calls.
+	ready := make([]rsiSample, 0, len(b.Samples))
 	for i := range b.Samples {
 		if work.Err() != nil || !active(work) {
 			break
@@ -437,19 +470,50 @@ func (s *RSI) RunBatch(ctx context.Context, source string, now time.Time, ignore
 			}
 			return false, err
 		}
-		if !active(work) {
-			break
+		ready = append(ready, x)
+	}
+	if len(ready) == 0 {
+		if work.Err() != nil {
+			return false, work.Err()
 		}
-		permitted := func(c context.Context) bool {
-			if !active(c) {
-				return false
+		return false, context.Canceled
+	}
+	results := make([]rsiSample, len(ready))
+	doneFlags := make([]bool, len(ready))
+	sem := make(chan struct{}, min(3, len(ready)))
+	var wg sync.WaitGroup
+	for i := range ready {
+		wg.Add(1)
+		go func(idx int, x rsiSample) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-work.Done():
+				return
 			}
-			var ok bool
-			err := s.Pool.QueryRow(c, `SELECT NOT EXISTS(SELECT FROM memory_hidden_events WHERE event_id=$1)`, x.Event).Scan(&ok)
-			return err == nil && ok
+			if !active(work) {
+				return
+			}
+			permitted := func(c context.Context) bool {
+				if !active(c) {
+					return false
+				}
+				var ok bool
+				err := s.Pool.QueryRow(c, `SELECT NOT EXISTS(SELECT FROM memory_hidden_events WHERE event_id=$1)`, x.Event).Scan(&ok)
+				return err == nil && ok
+			}
+			x.Card, x.Err = s.Evaluate(work, x.Event, x.Input, permitted)
+			results[idx] = x
+			doneFlags[idx] = true
+		}(i, ready[i])
+	}
+	wg.Wait()
+	evaluated := make([]rsiSample, 0, len(ready))
+	for i := range results {
+		if doneFlags[i] {
+			evaluated = append(evaluated, results[i])
 		}
-		x.Card, x.Err = s.Evaluate(work, x.Event, x.Input, permitted)
-		evaluated = append(evaluated, x)
 	}
 	if len(evaluated) == 0 {
 		if work.Err() != nil {
@@ -462,8 +526,12 @@ func (s *RSI) RunBatch(ctx context.Context, source string, now time.Time, ignore
 	if err = s.complete(db, source, rsiBatch{Fence: b.Fence, Samples: evaluated}); err != nil {
 		return false, err
 	}
-	_, err = s.generalize(ctx, source, now)
-	return true, err
+	_, genErr := s.generalize(ctx, source, now)
+	_, mineErr := s.MineHumanStyleBatch(ctx, source, now)
+	if genErr != nil {
+		return true, genErr
+	}
+	return true, mineErr
 }
 func (s *RSI) complete(ctx context.Context, source string, b rsiBatch) error {
 	tx, err := s.Pool.Begin(ctx)
@@ -504,6 +572,7 @@ func (s *RSI) complete(ctx context.Context, source string, b rsiBatch) error {
 		if !visible {
 			continue
 		}
+		stageFewShotFromEval(ctx, tx, source, x)
 		if x.Card.Scope == "user_procedural" && x.Card.Verdict == "needs_improvement" {
 			var ok bool
 			// Lock only this subject. Recheck admission after acquiring it.

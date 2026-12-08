@@ -16,7 +16,7 @@ var budgetFields = []struct {
 	{"chat_max_tokens", "CHAT_MAX_TOKENS", 2048, 64, 32768, func(m Model) int { return m.ChatMaxTokens }},
 	{"memory_extract_max_tokens", "MEMORY_EXTRACT_MAX_TOKENS", 2048, 64, 32768, func(m Model) int { return m.MemoryExtractMaxTokens }},
 	{"memory_transform_max_tokens", "MEMORY_TRANSFORM_MAX_TOKENS", 4096, 64, 32768, func(m Model) int { return m.MemoryTransformMaxTokens }},
-	{"memory_transform_timeout_seconds", "MEMORY_TRANSFORM_TIMEOUT_SECONDS", 20, 5, 120, func(m Model) int { return m.MemoryTransformTimeoutSeconds }},
+	{"memory_transform_timeout_seconds", "MEMORY_TRANSFORM_TIMEOUT_SECONDS", 45, 5, 120, func(m Model) int { return m.MemoryTransformTimeoutSeconds }},
 	{"route_max_tokens", "ROUTE_MAX_TOKENS", 1024, 64, 32768, func(m Model) int { return m.RouteMaxTokens }},
 }
 

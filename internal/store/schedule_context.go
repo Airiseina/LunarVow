@@ -30,7 +30,11 @@ func (s *QQStore) scheduledContext(ctx context.Context, t *Turn) ([]model.Messag
 	case "external_event", "self_timer":
 		c.ProactivePrompt = prompt.ExternalEventShare
 	}
-	input := []model.Message{{Kind: "settings", Context: c}, model.RuntimeMessage("北京时间：" + time.Now().In(beijing).Format(time.RFC3339) + "\n本次约定或由头：" + t.ScheduleSummary)}
+	c.FewShot = s.loadFewShotContext(ctx, c.Group, t.Thread, t.ScheduleSummary)
+	c.Expressions = s.loadExpressionsContext(ctx, c.Group, t.Thread, t.ScheduleSummary)
+	now := time.Now()
+	runtimeState := "北京时间：" + now.In(beijing).Format(time.RFC3339) + "\n" + s.currentMoodLine(ctx, now) + "\n本次约定或由头：" + t.ScheduleSummary
+	input := []model.Message{{Kind: "settings", Context: c}, model.RuntimeMessage(runtimeState)}
 	if t.EventKind == "qq_group_open" {
 		background, err := s.scheduledGroupBackground(ctx, t)
 		if err != nil {

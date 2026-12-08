@@ -137,22 +137,23 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 }
 
 func (w Worker) analyzeMemory(ctx context.Context, ledger *store.QQStore, t *store.Turn, files turnFiles) {
-	for ctx.Err() == nil {
-		call, stop := context.WithTimeout(ctx, 20*time.Second)
-		x, err := ledger.ClaimTurnExtraction(call, "chat-memory:"+t.ID, t)
+	// Cap total pre-chat extraction wait so slow memory models never starve the 90s chat reply budget;
+	// any remaining or timed-out jobs are asynchronously completed by background extractLoop workers.
+	memCtx, memStop := context.WithTimeout(ctx, 20*time.Second)
+	defer memStop()
+	for memCtx.Err() == nil {
+		x, err := ledger.ClaimTurnExtraction(memCtx, "chat-memory:"+t.ID, t, 45*time.Second)
 		if err != nil {
-			stop()
 			return
 		}
 		if x == nil {
-			running := ledger.TurnExtractionRunning(call, t)
-			stop()
+			running := ledger.TurnExtractionRunning(memCtx, t)
 			if !running {
 				return
 			}
 			timer := time.NewTimer(100 * time.Millisecond)
 			select {
-			case <-ctx.Done():
+			case <-memCtx.Done():
 				timer.Stop()
 				return
 			case <-timer.C:
@@ -162,8 +163,7 @@ func (w Worker) analyzeMemory(ctx context.Context, ledger *store.QQStore, t *sto
 		if text := fileText(files[x.Event]); text != "" {
 			x.Input.Attachments = []string{text}
 		}
-		x.Decision, err = w.Gateway.AnalyzeMemory(call, x.Event, x.Input, func(c context.Context) bool { return ledger.ExtractionActive(c, x) })
-		stop()
+		x.Decision, err = w.Gateway.AnalyzeMemory(memCtx, x.Event, x.Input, func(c context.Context) bool { return ledger.ExtractionActive(c, x) })
 		modelErr := err
 		if modelErr != nil {
 			w.Log.WarnContext(ctx, "记忆提炼调用失败", "event", x.Event, "code", model.Code(modelErr))

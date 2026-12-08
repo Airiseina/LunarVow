@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"lunarvow/internal/memory"
@@ -29,10 +30,17 @@ func (s *QQStore) ExtractionActive(ctx context.Context, x *Extraction) bool {
 	return err == nil && live
 }
 
-func (s *QQStore) ClaimExtraction(ctx context.Context, owner string) (*Extraction, error) {
-	return s.claimExtraction(ctx, owner, "")
+func extractionLeaseSeconds(lease []time.Duration) float64 {
+	if len(lease) > 0 && lease[0] > 0 {
+		return max(30.0, lease[0].Seconds())
+	}
+	return 130.0
 }
-func (s *QQStore) ClaimTurnExtraction(ctx context.Context, owner string, t *Turn) (*Extraction, error) {
+
+func (s *QQStore) ClaimExtraction(ctx context.Context, owner string, lease ...time.Duration) (*Extraction, error) {
+	return s.claimExtraction(ctx, owner, "", extractionLeaseSeconds(lease))
+}
+func (s *QQStore) ClaimTurnExtraction(ctx context.Context, owner string, t *Turn, lease ...time.Duration) (*Extraction, error) {
 	var event string
 	err := s.Pool.QueryRow(ctx, `SELECT e.id::text FROM jobs j JOIN events e ON e.id=j.owner_id
 		WHERE e.source_id=$1 AND e.thread_id=$2 AND e.actor_id=$3 AND j.kind='a5_extract'
@@ -45,7 +53,7 @@ func (s *QQStore) ClaimTurnExtraction(ctx context.Context, owner string, t *Turn
 	if err != nil {
 		return nil, err
 	}
-	return s.claimExtraction(ctx, owner, event)
+	return s.claimExtraction(ctx, owner, event, extractionLeaseSeconds(lease))
 }
 func (s *QQStore) TurnExtractionRunning(ctx context.Context, t *Turn) bool {
 	var running bool
@@ -54,7 +62,7 @@ func (s *QQStore) TurnExtractionRunning(ctx context.Context, t *Turn) bool {
 		AND e.seq BETWEEN (SELECT seq FROM events WHERE id=$4) AND $5)`, s.SourceID, t.Thread, t.Message.Actor, t.Event, t.Watermark).Scan(&running)
 	return err == nil && running
 }
-func (s *QQStore) claimExtraction(ctx context.Context, owner, event string) (*Extraction, error) {
+func (s *QQStore) claimExtraction(ctx context.Context, owner, event string, leaseSecs float64) (*Extraction, error) {
 	if _, err := s.Pool.Exec(ctx, `UPDATE jobs j SET status=CASE WHEN attempt<max_attempts THEN 'queued' ELSE 'failed' END,lease_owner=NULL,lease_until=NULL
  WHERE j.kind='a5_extract' AND j.status='running' AND j.lease_until<=now()
  AND EXISTS(SELECT 1 FROM events e WHERE e.id=j.owner_id AND e.source_id=$1)`, s.SourceID); err != nil {
@@ -62,20 +70,23 @@ func (s *QQStore) claimExtraction(ctx context.Context, owner, event string) (*Ex
 	}
 	x := &Extraction{Worker: owner, Scope: AccessScope{Source: s.SourceID}}
 	err := s.Pool.QueryRow(ctx, `WITH pick AS (
-   SELECT j.id FROM jobs j JOIN events e ON e.id=j.owner_id JOIN sources s ON s.id=e.source_id
+   SELECT j.id FROM jobs j JOIN events e ON e.id=j.owner_id JOIN threads t ON t.id=e.thread_id JOIN sources s ON s.id=e.source_id
    WHERE j.kind='a5_extract' AND j.status='queued' AND j.run_after<=now() AND e.source_id=$1 AND s.enabled
 	     AND `+manageableMemoryEvent+`
      AND ($3::uuid IS NULL OR e.id=$3)
+     AND NOT EXISTS(
+       SELECT FROM jobs r JOIN events re ON re.id=r.owner_id
+       WHERE r.kind='a5_extract' AND r.status='running' AND r.lease_until>now() AND re.thread_id=e.thread_id)
      AND ($3::uuid IS NOT NULL OR (NOT e.chat_pending AND NOT EXISTS(
        SELECT FROM turns tr JOIN events first ON first.id=tr.input_event_id WHERE tr.thread_id=e.thread_id
        AND tr.status='running' AND e.seq BETWEEN first.seq AND tr.input_watermark)))
-   ORDER BY j.created_at,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+   ORDER BY j.created_at,j.id LIMIT 1 FOR UPDATE OF j, t SKIP LOCKED
  ), claimed AS (
-   UPDATE jobs j SET status='running',lease_owner=$2,lease_until=now()+interval '25 seconds',
+   UPDATE jobs j SET status='running',lease_owner=$2,lease_until=now()+make_interval(secs=>$4),
    fence=fence+1,attempt=attempt+1 FROM pick p WHERE j.id=p.id RETURNING j.id,j.owner_id,j.fence,j.memory_key
  ) SELECT j.id::text,e.id::text,e.thread_id::text,e.actor_id,t.kind,coalesce(c.text_body,q.text_body),j.fence,coalesce(j.memory_key,'')
   FROM claimed j JOIN events e ON e.id=j.owner_id JOIN threads t ON t.id=e.thread_id
-  JOIN qq_messages q ON q.event_id=e.id LEFT JOIN conversation_messages_cold c ON c.event_id=e.id`, s.SourceID, owner, emptyUUID(event)).
+  JOIN qq_messages q ON q.event_id=e.id LEFT JOIN conversation_messages_cold c ON c.event_id=e.id`, s.SourceID, owner, emptyUUID(event), leaseSecs).
 		Scan(&x.Job, &x.Event, &x.Scope.Thread, &x.Scope.Actor, &x.Scope.Kind, &x.Text, &x.Fence, &x.requestedKey)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil

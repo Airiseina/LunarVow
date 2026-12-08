@@ -18,15 +18,19 @@ func RunAdminTriggers(ctx context.Context, s *store.QQStore, p qq.Policy, friend
 	var workers sync.WaitGroup
 	for _, kind := range []string{"sticker_patrol", "memory", "rsi", "group", "dm", "group_open"} {
 		workers.Add(1)
-		go func() {
+		timeout := 4 * time.Minute
+		if kind == "memory" || kind == "rsi" {
+			timeout = 6 * time.Minute
+		}
+		go func(k string, budget time.Duration) {
 			defer workers.Done()
-			consumeAdminTriggerKind(ctx, kind, time.Second, 4*time.Minute,
+			consumeAdminTriggerKind(ctx, k, time.Second, budget,
 				func(c context.Context, k string) (*store.AdminTrigger, error) { return s.ClaimAdminTrigger(c, k) },
 				func(c context.Context, t *store.AdminTrigger) (string, bool, error) {
 					return executeAdminTrigger(c, s, t, p, friends)
 				},
 				s.FinishAdminTrigger, log)
-		}()
+		}(kind, timeout)
 	}
 	workers.Wait()
 }
@@ -152,7 +156,11 @@ func runManualMemory(work context.Context, s NightMemory, now time.Time) (string
 	err := work.Err()
 	for round := 0; round < 24 && err == nil; round++ {
 		var progress bool
-		progress, err = s.RunMemoryBatch(work, now, true)
+		if decoupled, ok := s.(decoupledNightLedger); ok {
+			progress, err = decoupled.RunMemoryOnlyBatch(work, now, true)
+		} else {
+			progress, err = s.RunMemoryBatch(work, now, true)
+		}
 		if progress {
 			completed++
 		}

@@ -585,7 +585,13 @@ func (s *QQStore) Finish(ctx context.Context, action string, fence int64, state,
 			return err
 		}
 	}
-	return tx.Commit(ctx)
+	if err = tx.Commit(ctx); err != nil {
+		return err
+	}
+	if state == "confirmed" && current != state {
+		s.NudgeMood(ctx, 0.03, 0.02, 0.01, "")
+	}
+	return nil
 }
 func (s *QQStore) Recover(ctx context.Context) error {
 	tx, err := s.Pool.Begin(ctx)

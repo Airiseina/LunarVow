@@ -26,6 +26,7 @@ type ChatContext struct {
 	Group, Proactive, ActorFriend    bool
 	Score, ActorScore                int
 	Navigation, Summary, StickerHint string
+	FewShot, Expressions             string
 	ProactivePrompt                  string
 }
 
@@ -60,6 +61,12 @@ func AssembleChat(p prompt.Persona, style string, input []Message) []Message {
 	prefix.WriteString(p.Core + "\n\n" + prompt.Sources)
 	if style != "" {
 		prefix.WriteString("\n相处风格：\n" + style)
+	}
+	if session.FewShot != "" {
+		prefix.WriteString("\n" + session.FewShot)
+	}
+	if session.Expressions != "" {
+		prefix.WriteString("\n" + session.Expressions)
 	}
 	if session.StickerHint != "" {
 		prefix.WriteString("\n" + session.StickerHint)

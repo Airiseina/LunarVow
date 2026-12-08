@@ -58,6 +58,9 @@ func (s *QQStore) buildStatusBar(ctx context.Context, t *Turn, session *model.Ch
 	if last != nil {
 		lines[2] += " · " + conversationGap(now.Sub(*last))
 	}
+	if moodLine := s.currentMoodLine(ctx, now); moodLine != "" {
+		lines = append(lines, moodLine)
+	}
 	if !session.Group && score >= 60 {
 		var followup string
 		err = s.Pool.QueryRow(ctx, `SELECT coalesce((SELECT topic||'：'||context_summary FROM proactive_followups f WHERE source_id=$1 AND actor_id=$2 AND state='pending' AND expires_at>now() AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=f.source_event_id) ORDER BY due_after LIMIT 1),'')`, s.SourceID, t.Message.Actor).Scan(&followup)

@@ -158,7 +158,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	}
 	gateway.ChatSampling = model.NewSampling(cfg.Model.ChatTemperature, cfg.Model.ChatPresencePenalty, cfg.Model.ChatFrequencyPenalty)
 	gateway.Providers = providerStore
-	rsiService := &store.RSI{Pool: pool, Defaults: cfg.RSI, CheckModel: gateway.CheckCriticModel, Evaluate: gateway.EvaluateReply, Generalize: gateway.GeneralizeStyle}
+	rsiService := &store.RSI{Pool: pool, Defaults: cfg.RSI, CheckModel: gateway.CheckCriticModel, Evaluate: gateway.EvaluateReply, Generalize: gateway.GeneralizeStyle, MineStyle: gateway.MineHumanStyle}
 	rsiService.DescribeCritic = func(c context.Context) (string, error) {
 		v, e := gateway.Active(c)
 		if e != nil {

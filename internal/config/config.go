@@ -127,7 +127,7 @@ func Load(path string) (Config, error) {
 		Admin:    Admin{Username: "admin"},
 		Database: Database{Host: "127.0.0.1", Port: 5432, Name: "lunarvow", User: "lunarvow", SSLMode: "disable", MaxConnections: 8},
 		Model: Model{Mode: "disabled", ChatTemperature: 0.9, ChatMaxTokens: 2048, MemoryExtractMaxTokens: 2048,
-			MemoryTransformMaxTokens: 4096, MemoryTransformTimeoutSeconds: 20, StickerVisionTimeoutSeconds: 90, RouteMaxTokens: 1024},
+			MemoryTransformMaxTokens: 4096, MemoryTransformTimeoutSeconds: 45, StickerVisionTimeoutSeconds: 90, RouteMaxTokens: 1024},
 		QQ:  QQ{RequestTimeoutSeconds: 10},
 		Log: Log{Level: "info", Format: "text"},
 	}
