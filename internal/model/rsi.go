@@ -45,9 +45,17 @@ func (g *Gateway) critique(ctx context.Context, event, turn string, in rsi.Input
 		prompt += "\n人设裁判锚点：\n" + persona.RSIAnchor
 	}
 	raw, _ := json.Marshal(in)
-	call, stop := context.WithTimeout(ctx, timeout)
-	defer stop()
-	out, err := g.generate(call, Call{Revision: r.ID, EventID: event, TurnID: turn, Role: "critic", Purpose: "rsi", Personality: persona.Version, Target: t}, []Message{{Role: "system", Text: prompt}, {Role: "user", Text: string(raw)}}, tokens, 1, timeout, active)
+	messages := []Message{{Role: "system", Text: prompt}, {Role: "user", Text: string(raw)}}
+	callMeta := Call{Revision: r.ID, EventID: event, TurnID: turn, Role: "critic", Purpose: "rsi", Personality: persona.Version, Target: t}
+	runOnce := func() (Result, error) {
+		call, stop := context.WithTimeout(ctx, timeout)
+		defer stop()
+		return g.generate(call, callMeta, messages, tokens, 1, timeout, active)
+	}
+	out, err := runOnce()
+	if !online && err != nil && Code(err) == "empty_response" && ctx.Err() == nil {
+		out, err = runOnce()
+	}
 	return out.Text, err
 }
 func (g *Gateway) EvaluateReply(ctx context.Context, event string, in rsi.Input, active func(context.Context) bool) (rsi.Scorecard, error) {
@@ -84,11 +92,19 @@ func (g *Gateway) GeneralizeStyle(ctx context.Context, in rsi.StyleInput, active
 		return rsi.StyleDraft{}, err
 	}
 	tokens, timeout := g.criticBudget()
-	call, stop := context.WithTimeout(ctx, timeout)
-	defer stop()
 	raw, _ := json.Marshal(in)
 	prompt := prompts.GeneralizeStyle
-	out, err := g.generate(call, Call{Revision: r.ID, Role: "critic", Purpose: "rsi", Target: r.Bindings["critic"]}, []Message{{Role: "system", Text: prompt}, {Role: "user", Text: string(raw)}}, tokens, 1, timeout, active)
+	messages := []Message{{Role: "system", Text: prompt}, {Role: "user", Text: string(raw)}}
+	callMeta := Call{Revision: r.ID, Role: "critic", Purpose: "rsi", Target: r.Bindings["critic"]}
+	runOnce := func() (Result, error) {
+		call, stop := context.WithTimeout(ctx, timeout)
+		defer stop()
+		return g.generate(call, callMeta, messages, tokens, 1, timeout, active)
+	}
+	out, err := runOnce()
+	if err != nil && Code(err) == "empty_response" && ctx.Err() == nil {
+		out, err = runOnce()
+	}
 	if err != nil {
 		return rsi.StyleDraft{}, err
 	}
@@ -98,10 +114,10 @@ func (g *Gateway) GeneralizeStyle(ctx context.Context, in rsi.StyleInput, active
 func (g *Gateway) criticBudget() (int, time.Duration) {
 	tokens, timeout := g.Budgets.CriticMaxTokens, g.Budgets.CriticTimeout
 	if tokens <= 0 {
-		tokens = 1024
+		tokens = 2048
 	}
 	if timeout <= 0 {
-		timeout = 20 * time.Second
+		timeout = 45 * time.Second
 	}
 	return tokens, timeout
 }

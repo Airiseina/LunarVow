@@ -523,6 +523,8 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 			outputLimit := 1200
 			if c.Purpose == "plugin" {
 				outputLimit = 48000
+			} else if c.Purpose == "rsi" {
+				outputLimit = 8192
 			}
 			res.Text = truncate(strings.TrimSpace(res.Text), outputLimit)
 			if res.Text == "" && !(c.Purpose == "probe" && res.Usage != nil && res.Usage.Total > 0) {
@@ -541,6 +543,7 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 					_, invalid = rsi.Parse(res.Text)
 				}
 				if invalid != nil {
+					slog.WarnContext(ctx, "RSI 评判解析诊断", "code", "invalid_rsi_assessment", "output_len", len(res.Text))
 					err = Failure{Code: "invalid_rsi_assessment"}
 				}
 			}

@@ -325,6 +325,13 @@ const feedbackSQL = `WITH feedback AS (SELECT d.id,e.id AS event_id,e.thread_id,
  ORDER BY CASE signal WHEN 'negative' THEN 0 WHEN 'positive' THEN 1 ELSE 2 END,confirmed_at DESC,id DESC LIMIT $4)
  SELECT id,event_id::text,thread_id::text,actor_id,kind,question,reply,signal FROM picked`
 
+func (s *RSI) criticTimeout() time.Duration {
+	if s != nil && s.Defaults.CriticTimeoutSeconds > 0 {
+		return max(20*time.Second, time.Duration(s.Defaults.CriticTimeoutSeconds)*time.Second)
+	}
+	return 45 * time.Second
+}
+
 func (s *RSI) claim(ctx context.Context, source string, now time.Time, manual ...bool) (rsiBatch, error) {
 	var b rsiBatch
 	tx, err := s.Pool.Begin(ctx)
@@ -345,10 +352,11 @@ func (s *RSI) claim(ctx context.Context, source string, now time.Time, manual ..
 	if err != nil {
 		return b, err
 	}
-	if used >= 20 {
+	// Reserve 2 slots of the 20-call DB budget for generalize() so style drafts are never starved.
+	if used >= 18 {
 		return b, nil
 	}
-	rows, err := tx.Query(ctx, feedbackSQL, source, now, len(manual) > 0 && manual[0], min(4, 20-used))
+	rows, err := tx.Query(ctx, feedbackSQL, source, now, len(manual) > 0 && manual[0], min(3, 18-used))
 	if err != nil {
 		return b, err
 	}
@@ -376,7 +384,8 @@ func (s *RSI) claim(ctx context.Context, source string, now time.Time, manual ..
 	if len(b.Samples) == 0 {
 		return b, nil
 	}
-	if _, err = tx.Exec(ctx, `UPDATE rsi_watermarks SET night=$2::date,used=$3,neutral_used=$4,fence=$5,lease_until=clock_timestamp()+interval '90 seconds' WHERE source_id=$1`, source, day, used+len(b.Samples), neutrals, b.Fence); err != nil {
+	leaseSecs := max(180.0, float64(len(b.Samples))*(s.criticTimeout().Seconds()+20)+60)
+	if _, err = tx.Exec(ctx, `UPDATE rsi_watermarks SET night=$2::date,used=$3,neutral_used=$4,fence=$5,lease_until=clock_timestamp()+make_interval(secs=>$6) WHERE source_id=$1`, source, day, used+len(b.Samples), neutrals, b.Fence, leaseSecs); err != nil {
 		return b, err
 	}
 	return b, tx.Commit(ctx)
@@ -397,26 +406,39 @@ func (s *RSI) RunBatch(ctx context.Context, source string, now time.Time, ignore
 	if _, ok := memory.NightWindow(now); !ok && !(len(ignoreWindow) > 0 && ignoreWindow[0]) {
 		return false, nil
 	}
-	work, stop := context.WithTimeout(ctx, 85*time.Second)
-	defer stop()
-	if err := s.CheckModel(work); err != nil {
+	checkCtx, checkStop := context.WithTimeout(ctx, 10*time.Second)
+	err = s.CheckModel(checkCtx)
+	checkStop()
+	if err != nil {
 		return false, err
 	}
-	b, err := s.claim(work, source, now, len(ignoreWindow) > 0 && ignoreWindow[0])
+	claimCtx, claimStop := context.WithTimeout(ctx, 10*time.Second)
+	b, err := s.claim(claimCtx, source, now, len(ignoreWindow) > 0 && ignoreWindow[0])
+	claimStop()
 	if err != nil || len(b.Samples) == 0 {
 		if err != nil {
 			return false, err
 		}
 		return s.generalize(ctx, source, now)
 	}
+	batchTimeout := time.Duration(len(b.Samples))*(s.criticTimeout()+15*time.Second) + 30*time.Second
+	work, stop := context.WithTimeout(ctx, batchTimeout)
+	defer stop()
 	active := func(c context.Context) bool { return s.batchActive(c, source, b.Fence) }
+	evaluated := make([]rsiSample, 0, len(b.Samples))
 	for i := range b.Samples {
-		x := &b.Samples[i]
+		if work.Err() != nil || !active(work) {
+			break
+		}
+		x := b.Samples[i]
 		if x.Input.Context, err = s.context(work, x.ID); err != nil {
+			if work.Err() != nil {
+				break
+			}
 			return false, err
 		}
 		if !active(work) {
-			return false, context.Canceled
+			break
 		}
 		permitted := func(c context.Context) bool {
 			if !active(c) {
@@ -427,10 +449,17 @@ func (s *RSI) RunBatch(ctx context.Context, source string, now time.Time, ignore
 			return err == nil && ok
 		}
 		x.Card, x.Err = s.Evaluate(work, x.Event, x.Input, permitted)
+		evaluated = append(evaluated, x)
 	}
-	db, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	if len(evaluated) == 0 {
+		if work.Err() != nil {
+			return false, work.Err()
+		}
+		return false, context.Canceled
+	}
+	db, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err = s.complete(db, source, b); err != nil {
+	if err = s.complete(db, source, rsiBatch{Fence: b.Fence, Samples: evaluated}); err != nil {
 		return false, err
 	}
 	_, err = s.generalize(ctx, source, now)

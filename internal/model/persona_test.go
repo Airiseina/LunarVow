@@ -142,7 +142,7 @@ func TestOptionalPersonaFieldsAvoidEmptyHeadings(t *testing.T) {
 		p.RSIAnchor = empty
 		p.AffinityLow = empty
 		messages := AssembleChat(p, "", []Message{{Role: "user", Text: "你好"}})
-		if messages[0].Text != p.Core+"\n\n"+prompt.Sources {
+		if !strings.HasPrefix(messages[0].Text, p.Core+"\n\n"+prompt.Sources+"\n当前北京时间：") {
 			t.Fatal("empty relationship appended whitespace", messages[0].Text)
 		}
 		bindings := Uniform(Target{Provider: "fixture", Model: "text"})

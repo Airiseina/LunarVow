@@ -60,15 +60,45 @@ func clean(s string) string {
 	}, s))
 }
 func Parse(raw string) (Scorecard, error) {
+	var fields map[string]json.RawMessage
+	if decode(raw, &fields) != nil || fields == nil {
+		return Scorecard{}, ErrAssessment
+	}
 	var s Scorecard
-	if decode(raw, &s) != nil {
-		return s, ErrAssessment
-	}
-	for _, v := range []int{s.Naturalness, s.SocialTiming, s.Grounding, s.Rhythm} {
-		if v < 1 || v > 5 {
-			return s, ErrAssessment
+	readScore := func(key string) (int, error) {
+		n, err := jsonobject.Integer(fields[key])
+		if err != nil || n < 1 || n > 5 {
+			return 0, ErrAssessment
 		}
+		return int(n), nil
 	}
+	var err error
+	if s.Naturalness, err = readScore("naturalness"); err != nil {
+		return s, err
+	}
+	if s.SocialTiming, err = readScore("social_timing"); err != nil {
+		return s, err
+	}
+	if s.Grounding, err = readScore("grounding"); err != nil {
+		return s, err
+	}
+	if s.Rhythm, err = readScore("rhythm"); err != nil {
+		return s, err
+	}
+	readStr := func(key string) string {
+		if len(fields[key]) == 0 || string(fields[key]) == "null" {
+			return ""
+		}
+		var v string
+		if json.Unmarshal(fields[key], &v) != nil {
+			return ""
+		}
+		return v
+	}
+	s.Verdict = strings.ToLower(strings.TrimSpace(readStr("verdict")))
+	s.Scope = strings.ToLower(strings.TrimSpace(readStr("scope")))
+	s.LessonKey = clean(readStr("lesson_key"))
+	s.LessonBody = clean(readStr("lesson_body"))
 	if s.Verdict != "good" && s.Verdict != "needs_improvement" {
 		return s, ErrAssessment
 	}
@@ -76,14 +106,15 @@ func Parse(raw string) (Scorecard, error) {
 		s.Scope, s.LessonKey, s.LessonBody = "none", "", ""
 		return s, nil
 	}
+	if s.Scope == "" {
+		s.Scope = "none"
+	}
 	if s.Scope != "none" && s.Scope != "user_procedural" && s.Scope != "global_style" {
 		return s, ErrAssessment
 	}
-	s.LessonKey = clean(s.LessonKey)
-	s.LessonBody = clean(s.LessonBody)
 	s.LessonKey = clipRunes(s.LessonKey, 32)
 	s.LessonBody = clipRunes(s.LessonBody, 120)
-	if s.Verdict == "good" && s.Scope != "none" || s.Scope != "none" && (s.LessonKey == "" || s.LessonBody == "") {
+	if s.Scope != "none" && (s.LessonKey == "" || s.LessonBody == "") {
 		return s, ErrAssessment
 	}
 	return s, nil
@@ -92,7 +123,11 @@ func Suppress(raw string) (bool, error) {
 	var v struct {
 		Verdict string `json:"verdict"`
 	}
-	if decode(raw, &v) != nil || v.Verdict != "allow" && v.Verdict != "suppress" {
+	if decode(raw, &v) != nil {
+		return false, ErrAssessment
+	}
+	v.Verdict = strings.ToLower(strings.TrimSpace(v.Verdict))
+	if v.Verdict != "allow" && v.Verdict != "suppress" {
 		return false, ErrAssessment
 	}
 	return v.Verdict == "suppress", nil
@@ -113,12 +148,22 @@ type StyleDraft struct {
 var identifier = regexp.MustCompile(`[0-9]{5,}|[[:alnum:]_.+-]+@[[:alnum:].-]+\.[[:alpha:]]{2,}|https?://`)
 
 func ParseStyle(raw string) (StyleDraft, error) {
-	var v StyleDraft
-	if decode(raw, &v) != nil {
-		return v, ErrAssessment
+	var fields map[string]json.RawMessage
+	if decode(raw, &fields) != nil || fields == nil {
+		return StyleDraft{}, ErrAssessment
 	}
-	v.Body = clean(v.Body)
-	if v.Generic && (v.Body == "" || utf8.RuneCountInString(v.Body) > 120 || identifier.MatchString(v.Body)) {
+	generic, err := jsonobject.Boolean(fields["generic"])
+	if err != nil {
+		return StyleDraft{}, ErrAssessment
+	}
+	var body string
+	if len(fields["body"]) > 0 && string(fields["body"]) != "null" {
+		if json.Unmarshal(fields["body"], &body) != nil {
+			return StyleDraft{}, ErrAssessment
+		}
+	}
+	v := StyleDraft{Body: clipRunes(clean(body), 120), Generic: generic}
+	if v.Generic && (v.Body == "" || identifier.MatchString(v.Body)) {
 		return v, ErrAssessment
 	}
 	return v, nil

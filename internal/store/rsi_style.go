@@ -19,7 +19,8 @@ func (s *RSI) generalize(ctx context.Context, source string, now time.Time) (boo
 	if s.Generalize == nil {
 		return false, nil
 	}
-	work, stop := context.WithTimeout(ctx, 25*time.Second)
+	genTimeout := s.criticTimeout() + 20*time.Second
+	work, stop := context.WithTimeout(ctx, genTimeout)
 	defer stop()
 	tx, err := s.Pool.Begin(work)
 	if err != nil {
@@ -38,9 +39,10 @@ func (s *RSI) generalize(ctx context.Context, source string, now time.Time) (boo
 	if err != nil {
 		return false, err
 	}
+	leaseSecs := genTimeout.Seconds() + 30
 	err = tx.QueryRow(work, `UPDATE rsi_watermarks SET used=CASE WHEN night=$2::date THEN used+1 ELSE 1 END,
- neutral_used=CASE WHEN night=$2::date THEN neutral_used ELSE 0 END,night=$2::date,fence=fence+1,lease_until=clock_timestamp()+interval '30 seconds'
- WHERE source_id=$1 AND (night<>$2::date OR used<20) AND (lease_until IS NULL OR lease_until<=clock_timestamp()) RETURNING fence`, source, now.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02")).Scan(&fence)
+ neutral_used=CASE WHEN night=$2::date THEN neutral_used ELSE 0 END,night=$2::date,fence=fence+1,lease_until=clock_timestamp()+make_interval(secs=>$3)
+ WHERE source_id=$1 AND (night<>$2::date OR used<20) AND (lease_until IS NULL OR lease_until<=clock_timestamp()) RETURNING fence`, source, now.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02"), leaseSecs).Scan(&fence)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -99,7 +101,8 @@ func (s *RSI) generalize(ctx context.Context, source string, now time.Time) (boo
 			body = draft.Body
 		}
 		var previousState, previousBody string
-		if err = tx.QueryRow(db, `SELECT state,body FROM rsi_style_rules WHERE lesson_key=$1 FOR UPDATE`, key).Scan(&previousState, &previousBody); err != nil {
+		var support int
+		if err = tx.QueryRow(db, `SELECT state,body,support FROM rsi_style_rules WHERE lesson_key=$1 FOR UPDATE`, key).Scan(&previousState, &previousBody, &support); err != nil {
 			return false, err
 		}
 		tag, e := tx.Exec(db, `UPDATE rsi_style_rules SET body=$2,generalized_through=$3,state=CASE WHEN $2='' THEN 'staged' WHEN $4 AND support>=3 THEN 'active' ELSE state END
@@ -107,7 +110,8 @@ func (s *RSI) generalize(ctx context.Context, source string, now time.Time) (boo
 		if e != nil {
 			return false, e
 		}
-		if tag.RowsAffected() > 0 && (previousState == "active" && previousBody != body || auto && body != "" && previousState != "active") {
+		activated := auto && support >= 3 && body != "" && previousState != "active"
+		if tag.RowsAffected() > 0 && (previousState == "active" && previousBody != body || activated) {
 			if err = publishRSIStyle(db, tx, "scheduler:rsi", "generalized style observations"); err != nil {
 				return false, err
 			}

@@ -99,7 +99,7 @@ func executeAdminTrigger(work context.Context, s *store.QQStore, t *store.AdminT
 				batches++
 			}
 			progress = batches > 0
-			dmResult = fmt.Sprintf("本轮 RSI 已推进 %d 批（每批最多4条）。", batches)
+			dmResult = fmt.Sprintf("本轮 RSI 已推进 %d 批（每批最多3条）。", batches)
 		}
 	case "group":
 		err = s.ScheduleParticipation(work, p, true)

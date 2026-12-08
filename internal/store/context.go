@@ -294,9 +294,17 @@ func memoryFactsContext(facts []memory.Fact, actor string) (string, []memory.Fac
 }
 
 func memoryFactLine(f memory.Fact, actor string) string {
+	return memoryFactLineAt(f, actor, time.Now())
+}
+
+func memoryFactLineAt(f memory.Fact, actor string, now time.Time) string {
 	label := ""
 	if !f.ValidFrom.IsZero() {
-		label = f.ValidFrom.In(beijing).Format("2006-01-02")
+		at := f.ValidFrom.In(beijing)
+		label = at.Format("2006-01-02 15:04")
+		if age := now.Sub(f.ValidFrom); age >= 0 && age < 48*time.Hour {
+			label += " · " + relativeAge(age)
+		}
 	}
 	if f.Subject != "" && f.Subject != actor {
 		owner := f.SubjectName

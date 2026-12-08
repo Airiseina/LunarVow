@@ -349,11 +349,15 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 		window.trajectories[i], window.trajectories[j] = window.trajectories[j], window.trajectories[i]
 	}
 
-	if t.Message.Kind == "dm" {
+	if t.Message.Kind == "dm" && len(window.messages) > 0 {
+		now := time.Now()
+		if !window.messages[0].Timestamp.IsZero() {
+			window.messages[0].Text = historyTimeAnchor(window.messages[0].Timestamp, now) + "\n" + window.messages[0].Text
+		}
 		for i := 1; i < len(window.messages); i++ {
 			previous, current := window.messages[i-1].Timestamp, window.messages[i].Timestamp
-			if current.Sub(previous) >= 15*time.Minute || current.In(beijing).Format("2006-01-02") != previous.In(beijing).Format("2006-01-02") {
-				window.messages[i].Text = historyTimeAnchor(current, time.Now()) + "\n" + window.messages[i].Text
+			if current.Sub(previous) >= 5*time.Minute || current.In(beijing).Format("2006-01-02") != previous.In(beijing).Format("2006-01-02") {
+				window.messages[i].Text = historyTimeGapAnchor(previous, current, now) + "\n" + window.messages[i].Text
 			}
 		}
 	}

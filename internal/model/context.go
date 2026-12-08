@@ -82,6 +82,7 @@ func AssembleChat(p prompt.Persona, style string, input []Message) []Message {
 	if session.Summary != "" {
 		prefix.WriteString("\n【之前聊过】\n" + prompt.EscapeText(session.Summary))
 	}
+	prefix.WriteString("\n当前北京时间：" + prompt.BeijingTime(time.Now()))
 	result := []Message{{Role: "system", Kind: "system", Text: prefix.String()}}
 	// A scheduled DM has no new real user message. Its task belongs to context,
 	// and no historical utterance is relabeled as the current trigger.

@@ -10,11 +10,20 @@ import (
 
 func TestMemoryFactDateAndOwner(t *testing.T) {
 	f := memory.Fact{Key: "生日", Body: "3月5日", ValidFrom: time.Date(2026, 3, 1, 18, 0, 0, 0, time.UTC), Subject: "22", SubjectName: "小北"}
-	if line := memoryFactLine(f, "22"); line != "- [2026-03-02] 生日：3月5日" {
+	if line := memoryFactLine(f, "22"); line != "- [2026-03-02 02:00] 生日：3月5日" {
 		t.Fatal(line)
 	}
-	if line := memoryFactLine(f, "33"); !strings.Contains(line, "[2026-03-02 · 群友 小北]") {
+	if line := memoryFactLine(f, "33"); !strings.Contains(line, "[2026-03-02 02:00 · 群友 小北]") {
 		t.Fatal(line)
+	}
+	now := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC) // 11:00 CST
+	recent := memory.Fact{Key: "近况", Body: "刚下早八", ValidFrom: now.Add(-2 * time.Hour), Subject: "22"}
+	if line := memoryFactLineAt(recent, "22", now); line != "- [2026-12-08 09:00 · 2小时前] 近况：刚下早八" {
+		t.Fatal(line)
+	}
+	gap := historyTimeGapAnchor(now.Add(-45*time.Minute), now, now)
+	if !strings.Contains(gap, "11:00") || !strings.Contains(gap, "45 分钟") {
+		t.Fatal(gap)
 	}
 }
 
@@ -24,13 +33,13 @@ func TestMemoryFactsContextSeparatesOwners(t *testing.T) {
 	own := memory.Fact{ID: 2, Subject: "self", Key: "偏好", Body: "清汤", ValidFrom: date}
 	public := memory.Fact{ID: 3, Key: "安排", Body: "周六聚餐"}
 	text, included := memoryFactsContext([]memory.Fact{peer, own, public}, "self")
-	want := "当前发言者本人记忆：\n- [2026-03-02] 偏好：清汤\n- 安排：周六聚餐\n" +
-		"被提及群友的公开信息（非当前发言者本人，请严格按姓名区分归属）：\n- [2026-03-02 · 群友 小北] 忌口：不吃芒果\n"
+	want := "当前发言者本人记忆：\n- [2026-03-02 02:00] 偏好：清汤\n- 安排：周六聚餐\n" +
+		"被提及群友的公开信息（非当前发言者本人，请严格按姓名区分归属）：\n- [2026-03-02 02:00 · 群友 小北] 忌口：不吃芒果\n"
 	if text != want || len(included) != 3 || included[0].ID != 2 || included[1].ID != 3 || included[2].ID != 1 {
 		t.Fatal(text, included)
 	}
 	text, included = memoryFactsContext([]memory.Fact{public, own}, "self")
-	if text != "- 安排：周六聚餐\n- [2026-03-02] 偏好：清汤\n" || len(included) != 2 || included[0].ID != 3 {
+	if text != "- 安排：周六聚餐\n- [2026-03-02 02:00] 偏好：清汤\n" || len(included) != 2 || included[0].ID != 3 {
 		t.Fatal("single-owner formatting or rank changed", text, included)
 	}
 	peer.SubjectName = ""

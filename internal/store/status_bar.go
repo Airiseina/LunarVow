@@ -93,5 +93,42 @@ func conversationGap(gap time.Duration) string {
 	return fmt.Sprintf("间隔 %d 小时 %d 分钟", int(gap.Hours()), int(gap.Minutes())%60)
 }
 func historyTimeAnchor(at, now time.Time) string {
-	return fmt.Sprintf("--- %s（%s）---", at.In(beijing).Format("2006-01-02 15:04"), conversationGap(now.Sub(at)))
+	return fmt.Sprintf("--- %s（%s）---", at.In(beijing).Format("2006-01-02 15:04"), relativeAge(now.Sub(at)))
+}
+func historyTimeGapAnchor(previous, current, now time.Time) string {
+	gap := current.Sub(previous)
+	if gap >= 5*time.Minute {
+		return fmt.Sprintf("--- %s（距上一条%s · %s）---", current.In(beijing).Format("2006-01-02 15:04"), relativeGap(gap), relativeAge(now.Sub(current)))
+	}
+	return historyTimeAnchor(current, now)
+}
+func relativeGap(gap time.Duration) string {
+	if gap < time.Minute {
+		return fmt.Sprintf(" %d 秒", max(0, int(gap.Seconds())))
+	}
+	if gap >= 24*time.Hour {
+		return fmt.Sprintf(" %d 天", int(gap.Hours()/24))
+	}
+	if gap < time.Hour {
+		return fmt.Sprintf(" %d 分钟", int(gap.Minutes()))
+	}
+	if mins := int(gap.Minutes()) % 60; mins > 0 {
+		return fmt.Sprintf(" %d 小时 %d 分钟", int(gap.Hours()), mins)
+	}
+	return fmt.Sprintf(" %d 小时", int(gap.Hours()))
+}
+func relativeAge(age time.Duration) string {
+	if age < time.Minute {
+		return "刚才"
+	}
+	if age < time.Hour {
+		return fmt.Sprintf("%d分钟前", int(age.Minutes()))
+	}
+	if age < 24*time.Hour {
+		if mins := int(age.Minutes()) % 60; mins >= 15 {
+			return fmt.Sprintf("%d小时%d分钟前", int(age.Hours()), mins)
+		}
+		return fmt.Sprintf("%d小时前", int(age.Hours()))
+	}
+	return fmt.Sprintf("%d天前", int(age.Hours()/24))
 }

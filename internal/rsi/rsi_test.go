@@ -93,4 +93,12 @@ func TestStyleProjectionRejectsIdentifiersWithoutBanningOrdinaryWords(t *testing
 	if d, err := ParseStyle(`{"generic":false,"body":""}`); err != nil || d.Generic {
 		t.Fatal(d, err)
 	}
+	d, err := ParseStyle(`{"generic":"true","body":"` + strings.Repeat("少说客套话", 30) + `"}`)
+	if err != nil || !d.Generic || utf8.RuneCountInString(d.Body) != 120 {
+		t.Fatal(d, err)
+	}
+	card, err := Parse(`{"naturalness":"3","social_timing":"4","grounding":"4","rhythm":"3","verdict":"NEEDS_IMPROVEMENT","scope":"GLOBAL_STYLE","lesson_key":"over_agreeable","lesson_body":"不要一味顺着对方夸"}`)
+	if err != nil || card.Verdict != "needs_improvement" || card.Scope != "global_style" || card.Naturalness != 3 {
+		t.Fatal(card, err)
+	}
 }

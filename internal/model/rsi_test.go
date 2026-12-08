@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"encoding/json"
+	"lunarvow/internal/prompt"
 	"lunarvow/internal/rsi"
 	"strings"
 	"sync/atomic"
@@ -142,14 +143,38 @@ type styleSourceFunc func(context.Context) (Style, error)
 func TestCriticBudgetDefaultsAndOverrides(t *testing.T) {
 	g := Gateway{}
 	tokens, timeout := g.criticBudget()
-	if tokens != 1024 || timeout != 20*time.Second {
+	if tokens != 2048 || timeout != 45*time.Second {
 		t.Fatal(tokens, timeout)
 	}
-	g.Budgets.CriticMaxTokens = 2048
+	g.Budgets.CriticMaxTokens = 3072
 	g.Budgets.CriticTimeout = 30 * time.Second
 	tokens, timeout = g.criticBudget()
-	if tokens != 2048 || timeout != 30*time.Second {
+	if tokens != 3072 || timeout != 30*time.Second {
 		t.Fatal(tokens, timeout)
+	}
+}
+
+func TestEvaluateReplyRetriesOnceOnEmptyResponse(t *testing.T) {
+	l := &roleLedger{}
+	b := Uniform(Target{"fixture", "chat", ""})
+	b["critic"] = Target{"fixture", "critic", ""}
+	var attempts atomic.Int32
+	g := New(l, rsiAdapter(func(context.Context, Target, []Message, int) (Result, error) {
+		if attempts.Add(1) == 1 {
+			return Result{Text: ""}, nil
+		}
+		return Result{Text: `{"naturalness":3,"social_timing":4,"grounding":4,"rhythm":3,"verdict":"needs_improvement","scope":"global_style","lesson_key":"over_verbose","lesson_body":"回复太长，尽量压短"}`}, nil
+	}), b, map[string]bool{"fixture": true})
+	card, err := g.EvaluateReply(context.Background(), "event", rsi.Input{Reply: "长篇大论"}, nil)
+	if err != nil || attempts.Load() != 2 || card.Scope != "global_style" || card.LessonKey != "over_verbose" {
+		t.Fatal(card, attempts.Load(), err)
+	}
+}
+
+func TestAssembleChatInjectsBeijingTime(t *testing.T) {
+	msgs := AssembleChat(prompt.DefaultPersona(), "", []Message{{Role: "user", Kind: "dialogue", Text: "下课了"}})
+	if len(msgs) == 0 || !strings.Contains(msgs[0].Text, "当前北京时间：") {
+		t.Fatal(msgs)
 	}
 }
 
