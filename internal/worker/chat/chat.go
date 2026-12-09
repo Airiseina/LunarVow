@@ -269,7 +269,7 @@ func withStickerTurnHint(t *store.Turn, input []model.Message) []model.Message {
 	return input
 }
 
-var imagePlaceholder = regexp.MustCompile(`\[(?:图片|表情包(?:: [^\]]*)?)\]`)
+var imagePlaceholder = regexp.MustCompile(`\[(?:图片|表情包(?:（[^）\]]*）)?)\]`)
 
 func annotateImages(text string, labels []string) string {
 	indices := imagePlaceholder.FindAllStringIndex(text, -1)

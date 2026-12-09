@@ -73,8 +73,8 @@ func ParseTags(raw string) []string {
 }
 func ValidTag(raw string) bool { return utf8.ValidString(raw) && len(ParseTags(raw)) > 0 }
 
-var intent = regexp.MustCompile(`(?i)\[\[\s*sticker\s*:\s*([^\]\r\n]*?)\s*\]\]`)
-var intentStart = regexp.MustCompile(`(?i)\[\[\s*sticker\s*:`)
+var intent = regexp.MustCompile(`(?i)\[\[\s*sticker\s*[:：]\s*([^\]\r\n]*?)\s*\]\]`)
+var intentStart = regexp.MustCompile(`(?i)\[\[\s*sticker\s*[:：]`)
 
 func ExtractIntent(reply string) (text, query string) {
 	for _, match := range intent.FindAllStringSubmatch(reply, -1) {

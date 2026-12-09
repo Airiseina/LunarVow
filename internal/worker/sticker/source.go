@@ -57,7 +57,7 @@ func MediaLabel(kind, summary string) string {
 	if summary == "" || summary == "表情" || summary == "动画表情" {
 		return "[表情包]"
 	}
-	return "[表情包: " + Bound(summary, 40) + "]"
+	return "[表情包（" + Bound(summary, 40) + "）]"
 }
 
 var imageFile = regexp.MustCompile(`(?i)^([0-9a-f]{32}(\.(png|jpe?g|gif|webp|image))?|NapCatOneBot-[a-z0-9_=-]{1,400})$`)

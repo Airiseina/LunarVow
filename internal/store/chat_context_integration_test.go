@@ -17,10 +17,10 @@ func TestAssistantHistoryBodyNormalizesEmptyAndStickerReplies(t *testing.T) {
 		attached, empty bool
 		want            string
 	}{
-		{name: "pure sticker", tag: "无语", attached: true, want: "[表情包: 无语]"},
-		{name: "tag array fallback", tags: []string{"哈哈"}, attached: true, want: "[表情包: 哈哈]"},
-		{name: "generic sticker", attached: true, want: "[表情包]"},
-		{name: "text and sticker", text: "笑死", tag: "哈哈", attached: true, want: "笑死 [表情包: 哈哈]"},
+		{name: "pure sticker", tag: "无语", attached: true, want: "[[sticker:无语]]"},
+		{name: "tag array fallback", tags: []string{"哈哈"}, attached: true, want: "[[sticker:哈哈]]"},
+		{name: "generic sticker", attached: true, want: "[[sticker:表情]]"},
+		{name: "text and sticker", text: "笑死", tag: "哈哈", attached: true, want: "笑死 [[sticker:哈哈]]"},
 		{name: "empty reply", empty: true},
 		{name: "blank reply", text: "   ", empty: true},
 		{name: "text reply", text: "普通回复", want: "普通回复"},

@@ -11,7 +11,7 @@ import (
 
 func TestImageDecodeFailureKeepsLabelsAligned(t *testing.T) {
 	byEvent, labels := map[string][]string{}, map[string][]string{}
-	addChatImage(byEvent, labels, "event", []byte("not an image"), "[表情包: 失败图]")
+	addChatImage(byEvent, labels, "event", []byte("not an image"), "[表情包（失败图）]")
 	if len(byEvent["event"]) != 0 || len(labels["event"]) != 0 {
 		t.Fatal("invalid image retained", labels)
 	}
@@ -20,9 +20,9 @@ func TestImageDecodeFailureKeepsLabelsAligned(t *testing.T) {
 		t.Fatal(err)
 	}
 	addChatImage(byEvent, labels, "event", raw.Bytes(), "[图片]")
-	addChatImage(byEvent, labels, "event", []byte("GIF89a corrupt"), "[表情包: 损坏动图]")
-	addChatImage(byEvent, labels, "event", raw.Bytes(), "[表情包: 无语]")
-	if len(byEvent["event"]) != 2 || len(labels["event"]) != 2 || labels["event"][0] != "[图片]" || labels["event"][1] != "[表情包: 无语]" {
+	addChatImage(byEvent, labels, "event", []byte("GIF89a corrupt"), "[表情包（损坏动图）]")
+	addChatImage(byEvent, labels, "event", raw.Bytes(), "[表情包（无语）]")
+	if len(byEvent["event"]) != 2 || len(labels["event"]) != 2 || labels["event"][0] != "[图片]" || labels["event"][1] != "[表情包（无语）]" {
 		t.Fatal("image labels became offset", labels)
 	}
 }
@@ -62,7 +62,10 @@ func TestDownloadedStickerReplacesPhotoPlaceholder(t *testing.T) {
 	if got := annotateImages("今天吃的", []string{"[图片]"}); got != "今天吃的 [图片]" {
 		t.Fatal(got)
 	}
-	if got := annotateImages("[图片] [图片] [表情包: 无语]", []string{"[图片]", "[表情包]", "[表情包: 无语]"}); got != "[图片] [表情包] [表情包: 无语]" {
+	if got := annotateImages("[图片] [图片] [表情包（无语）]", []string{"[图片]", "[表情包]", "[表情包（哈哈）]"}); got != "[图片] [表情包] [表情包（哈哈）]" {
+		t.Fatal(got)
+	}
+	if got := annotateImages("[表情包（无语）] [图片] [表情包]", []string{"[表情包（哈哈）]", "[图片]", "[表情包（抽象）]"}); got != "[表情包（哈哈）] [图片] [表情包（抽象）]" {
 		t.Fatal(got)
 	}
 }

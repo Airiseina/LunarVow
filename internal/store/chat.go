@@ -402,7 +402,7 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 }
 
 const assistantMediaSuffix = `CASE WHEN a.qq_media_attached OR EXISTS(SELECT FROM jsonb_array_elements(coalesce(o.payload->'message','[]'::jsonb)) seg WHERE seg->>'type' IN ('image','mface','face')) THEN
- CASE WHEN coalesce(nullif(m.tag,''),m.tags[1],'')<>'' THEN ' [表情包: '||left(coalesce(nullif(m.tag,''),m.tags[1]),40)||']' ELSE ' [表情包]' END ELSE '' END`
+ CASE WHEN coalesce(nullif(m.tag,''),m.tags[1],'')<>'' THEN ' [[sticker:'||left(coalesce(nullif(m.tag,''),m.tags[1]),40)||']]' ELSE ' [[sticker:表情]]' END ELSE '' END`
 
 const assistantHistoryBody = `nullif(btrim(left(coalesce(c.segments#>>'{0,data,text}',o.payload#>>'{message,0,data,text}',''),1200)||` + assistantMediaSuffix + `),'')`
 

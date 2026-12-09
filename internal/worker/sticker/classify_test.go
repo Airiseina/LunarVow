@@ -35,9 +35,21 @@ func TestClassifyMedia(t *testing.T) {
 }
 
 func TestIntentWhitespaceAndPreview(t *testing.T) {
-	text, query := ExtractIntent("笑死 [[ Sticker : 哈哈  ]]")
-	if text != "笑死" || query != "哈哈" {
-		t.Fatal(text, query)
+	for _, tc := range []struct {
+		reply, text, query string
+	}{
+		{"笑死 [[ Sticker : 哈哈  ]]", "笑死", "哈哈"},
+		{"[[sticker：抽象]]", "", "抽象"},
+		{"笑死 [[sticker：抽象", "笑死", ""},
+		{"[表情包: 抽象]", "[表情包: 抽象]", ""},
+		{"[表情包：抽象]", "[表情包：抽象]", ""},
+		{"请输出 [表情包: 抽象]", "请输出 [表情包: 抽象]", ""},
+		{"[表情包: 抽象] [[sticker：哈哈]]", "[表情包: 抽象]", "哈哈"},
+	} {
+		text, query := ExtractIntent(tc.reply)
+		if text != tc.text || query != tc.query {
+			t.Fatalf("ExtractIntent(%q) = (%q, %q), want (%q, %q)", tc.reply, text, query, tc.text, tc.query)
+		}
 	}
 	for _, url := range []string{"https://gchat.qpic.cn/preview", "http://127.0.0.1/preview", "file:///tmp/a"} {
 		_, ok := Preview(qq.Segment{Type: "mface", Data: map[string]string{"url": url}})
@@ -45,7 +57,7 @@ func TestIntentWhitespaceAndPreview(t *testing.T) {
 			t.Fatal(url, ok)
 		}
 	}
-	if MediaLabel("sticker", "[动画表情]") != "[表情包]" || MediaLabel("sticker", "[无语]") != "[表情包: 无语]" {
+	if MediaLabel("sticker", "[动画表情]") != "[表情包]" || MediaLabel("sticker", "[无语]") != "[表情包（无语）]" {
 		t.Fatal("summary rendering")
 	}
 }

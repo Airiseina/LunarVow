@@ -55,7 +55,7 @@ func TestGroupSocialRendering(t *testing.T) {
 	c.QuoteActor = "20002"
 	c.QuoteText = "你说的那件事"
 	got := renderSocial("咋回事", c, true)
-	for _, want := range []string{"[回复 李四: \"你说的那件事\"]", "@王五", "[表情包: 无语]"} {
+	for _, want := range []string{"[回复 李四: \"你说的那件事\"]", "@王五", "[表情包（无语）]"} {
 		if !strings.Contains(got, want) {
 			t.Fatal(got, want)
 		}
@@ -81,7 +81,7 @@ func TestMediaHistoryPlaceholders(t *testing.T) {
 	}{
 		{qq.Segment{Type: "image"}, "[图片]"},
 		{qq.Segment{Type: "image", Data: map[string]string{"sub_type": "1"}}, "[表情包]"},
-		{qq.Segment{Type: "mface", Data: map[string]string{"summary": "[无语]"}}, "[表情包: 无语]"},
+		{qq.Segment{Type: "mface", Data: map[string]string{"summary": "[无语]"}}, "[表情包（无语）]"},
 		{qq.Segment{Type: "face"}, "[QQ表情]"},
 	} {
 		if got := renderSocial("", socialContext{Segments: []qq.Segment{tc.seg}}, false); got != tc.want {
