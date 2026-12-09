@@ -99,7 +99,7 @@ func (a TRPC) GenerateWithOptions(ctx context.Context, t Target, messages []Mess
 	)
 	input := make([]tmodel.Message, 0, len(messages))
 	for _, m := range messages {
-		if m.Role == "user" && m.Kind != "context" && m.Speaker != "" && !strings.HasPrefix(m.Text, "["+qq.CleanName(m.Speaker)+"]: ") {
+		if m.Role == "user" && m.Kind != "context" && m.Speaker != "" && !HasSpeakerPrefix(m.Text, m.Speaker) {
 			m.Text = "[" + qq.CleanName(m.Speaker) + "]: " + m.Text
 		}
 		message := tmodel.Message{Role: tmodel.Role(m.Role), Content: m.Text}

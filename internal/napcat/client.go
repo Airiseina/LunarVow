@@ -59,6 +59,17 @@ type session struct {
 	ready        bool
 	friends      map[string]bool
 	friendsUntil time.Time
+	groups       map[string]groupMembers
+}
+
+type groupMember struct {
+	ID       qq.ID  `json:"user_id"`
+	Card     string `json:"card"`
+	Nickname string `json:"nickname"`
+}
+type groupMembers struct {
+	members []groupMember
+	until   time.Time
 }
 type Client struct {
 	URL, Token, Account string
@@ -381,11 +392,8 @@ func (c *Client) GroupRoster(ctx context.Context, group, actor string, seed bool
 	if !seed || friends == nil {
 		return roster
 	}
-	result, _, err := c.call(ctx, s, "get_group_member_list", map[string]any{"group_id": json.Number(group)}, "", true)
-	var members []struct {
-		ID qq.ID `json:"user_id"`
-	}
-	if err != nil || !result.OK() || json.Unmarshal(result.Data, &members) != nil {
+	members := c.groupMembers(ctx, s, group)
+	if len(members) == 0 {
 		return roster
 	}
 	seen := make(map[string]bool, len(members))
@@ -401,6 +409,49 @@ func (c *Client) GroupRoster(ctx context.Context, group, actor string, seed bool
 		}
 	}
 	return roster
+}
+
+func (c *Client) groupMembers(ctx context.Context, s *session, group string) []groupMember {
+	c.mu.Lock()
+	cached := s.groups[group]
+	c.mu.Unlock()
+	if time.Now().Before(cached.until) {
+		return cached.members
+	}
+	result, _, err := c.call(ctx, s, "get_group_member_list", map[string]any{"group_id": json.Number(group)}, "", true)
+	var members []groupMember
+	if err != nil || !result.OK() || json.Unmarshal(result.Data, &members) != nil {
+		return nil
+	}
+	c.mu.Lock()
+	if s.groups == nil {
+		s.groups = make(map[string]groupMembers)
+	}
+	s.groups[group] = groupMembers{members: members, until: time.Now().Add(5 * time.Minute)}
+	c.mu.Unlock()
+	return members
+}
+
+// GroupNames must be called before entering a store transaction.
+func (c *Client) GroupNames(ctx context.Context, group string) map[string]string {
+	c.mu.Lock()
+	s := c.current
+	ready := s != nil && s.ready
+	c.mu.Unlock()
+	if !ready || !qq.ID(group).Positive() {
+		return nil
+	}
+	names := map[string]string{}
+	for _, m := range c.groupMembers(ctx, s, group) {
+		name := qq.CleanName(m.Card)
+		if name == "" {
+			name = qq.CleanName(m.Nickname)
+		}
+		if m.ID.Positive() && name != "" {
+			names[string(m.ID)] = name
+		}
+	}
+	return names
 }
 
 func (c *Client) online(ctx context.Context, s *session) bool {

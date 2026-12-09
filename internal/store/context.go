@@ -46,7 +46,10 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 	}
 	followup := ""
 	dmOpen := t.Proactive && t.Message.Kind == "dm"
-	session := &model.ChatContext{Group: t.Message.Kind == "group", Proactive: t.Proactive}
+	session := &model.ChatContext{Group: t.Message.Kind == "group", Proactive: t.Proactive, ActorName: t.Message.DisplayName}
+	if session.ActorName == "" {
+		session.ActorName = hot.triggerSpeaker
+	}
 	err = s.Pool.QueryRow(ctx, `SELECT coalesce((SELECT score FROM qq_relations WHERE source_id=$1 AND actor_id=$2),5),
  coalesce((SELECT score FROM qq_group_activity WHERE thread_id=$3),5),
  coalesce((SELECT sender_is_friend FROM qq_messages WHERE event_id=$4),false)`, s.SourceID, t.Message.Actor, t.Thread, t.Event).Scan(&session.ActorScore, &session.Score, &session.ActorFriend)
@@ -93,7 +96,7 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 			}
 		}
 		if speaker := history[len(history)-1].Speaker; speaker != "" {
-			query = strings.TrimPrefix(query, "["+speaker+"]: ")
+			query = model.StripSpeakerPrefix(query, speaker)
 		}
 	}
 	if t.Proactive && session.Group {
@@ -246,6 +249,14 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 	session.StickerHint, err = s.stickerHint(ctx, t)
 	if err != nil {
 		return nil, err
+	}
+	if session.StickerHint != "" {
+		state, e := s.stickerBattleState(ctx, t)
+		if e != nil {
+			return nil, e
+		}
+		add("turn_state", "runtime", "system_data", state)
+		t.StickerHintInjected = state != ""
 	}
 	var background []string
 	if session.Navigation != "" {
@@ -437,12 +448,13 @@ func (s *QQStore) stickerHint(ctx context.Context, t *Turn) (string, error) {
 	if !t.SendMedia || t.Message.Actor == "anonymous" {
 		return "", nil
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT label FROM qq_media_items m CROSS JOIN LATERAL unnest(m.tags) label
+	rows, err := s.Pool.Query(ctx, `WITH labels AS (SELECT label,count(*) AS frequency FROM qq_media_items m CROSS JOIN LATERAL unnest(m.tags) label
  WHERE m.source_id=$1 AND (m.thread_id IS NULL OR m.thread_id=$2) AND m.state='ready' AND coalesce(m.platform_ref->>'type','')<>'image'
  AND (SELECT auto_send FROM sticker_global_config)
  AND NOT EXISTS(SELECT FROM qq_media_scopes WHERE thread_id=$2 AND NOT send)
  AND NOT EXISTS(SELECT FROM qq_relations WHERE source_id=$1 AND actor_id=$3 AND media_optout)
- GROUP BY label ORDER BY count(*) DESC,label LIMIT 25`, s.SourceID, t.Thread, t.Message.Actor)
+ GROUP BY label), ranked AS (SELECT label,row_number() OVER(ORDER BY frequency DESC,label) AS rank FROM labels)
+ SELECT label FROM (SELECT label,rank FROM ranked WHERE rank<=24 UNION ALL SELECT label,rank FROM (SELECT label,rank FROM ranked WHERE rank>24 ORDER BY md5(label||current_date::text) LIMIT 12) varied) picked ORDER BY rank`, s.SourceID, t.Thread, t.Message.Actor)
 	if err != nil {
 		return "", err
 	}
@@ -520,7 +532,7 @@ func (s *QQStore) groupAmbient(ctx context.Context, t *Turn, hot historyWindow) 
 	}
 	var lines []string
 	for _, m := range rows {
-		lines = append(lines, fmt.Sprintf("[%s %s]: %s", m.ReceivedAt.In(beijing).Format("15:04"), m.Speaker, m.Body))
+		lines = append(lines, fmt.Sprintf("[%s %s]: %s", m.Speaker, m.ReceivedAt.In(beijing).Format("15:04"), m.Body))
 	}
 	return strings.Join(lines, "\n"), nil
 }
@@ -529,7 +541,7 @@ func (s *QQStore) groupAmbientRows(ctx context.Context, t *Turn, hot historyWind
 	for _, m := range hot.messages {
 		ids = append(ids, m.EventID)
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT e.received_at,coalesce(nullif(q.sender_name,''),'群友·'||right(e.actor_id,4)),left(coalesce(c.text_body,q.text_body),120),coalesce(tm.topic_id::text,'')
+	rows, err := s.Pool.Query(ctx, `SELECT e.received_at,coalesce(nullif(q.sender_name,''),'群友·'||right(e.actor_id,4)),left(coalesce(c.text_body,q.text_body),120),coalesce(tm.topic_id::text,''),e.id::text
  FROM events e JOIN qq_messages q ON q.event_id=e.id LEFT JOIN conversation_messages_cold c ON c.event_id=e.id LEFT JOIN qq_topic_members tm ON tm.event_id=e.id
  WHERE e.thread_id=$1 AND e.seq<=greatest($2,(SELECT checked_through FROM qq_group_activity WHERE thread_id=$1)) AND e.received_at>=now()-interval '10 minutes'
  AND NOT e.id=ANY($3::uuid[]) AND NOT q.anonymous AND NOT EXISTS(SELECT FROM qq_relations r WHERE r.source_id=e.source_id AND r.actor_id=e.actor_id AND r.score<0)
@@ -539,12 +551,26 @@ func (s *QQStore) groupAmbientRows(ctx context.Context, t *Turn, hot historyWind
 	}
 	defer rows.Close()
 	result := []DiagnosticTrajectory{}
+	var eventIDs []string
 	for rows.Next() {
 		m := DiagnosticTrajectory{Role: "user", Track: "background"}
-		if err = rows.Scan(&m.ReceivedAt, &m.Speaker, &m.Body, &m.TopicID); err != nil {
+		var id string
+		if err = rows.Scan(&m.ReceivedAt, &m.Speaker, &m.Body, &m.TopicID, &id); err != nil {
 			return nil, err
 		}
 		result = append(result, m)
+		eventIDs = append(eventIDs, id)
+	}
+	rows.Close()
+	if rows.Err() != nil {
+		return nil, rows.Err()
+	}
+	social, err := loadSocialContext(ctx, s.Pool, s.SourceID, t.Thread, s.Account, eventIDs, t.GroupNames)
+	if err != nil {
+		return nil, err
+	}
+	for i := range result {
+		result[i].Body = renderSocial(result[i].Body, social[eventIDs[i]], true)
 	}
 	for i, j := 0, len(result)-1; i < j; i, j = i+1, j-1 {
 		result[i], result[j] = result[j], result[i]

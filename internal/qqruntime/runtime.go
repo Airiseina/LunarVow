@@ -477,7 +477,7 @@ func (r Runtime) chatLoop(ctx context.Context, ledger *store.QQStore, allowProac
 	worker := "chat:" + rand.Text()
 	imageClient := &http.Client{Timeout: 20 * time.Second}
 	defer imageClient.CloseIdleConnections()
-	generator := chat.Worker{ReadFile: r.Client.TextFile, Gateway: r.Chat, Policy: r.Policy, Friends: r.Client.FriendIDs, Log: r.Log, RSI: r.RSI,
+	generator := chat.Worker{ReadFile: r.Client.TextFile, Gateway: r.Chat, Policy: r.Policy, Friends: r.Client.FriendIDs, GroupNames: r.Client.GroupNames, Log: r.Log, RSI: r.RSI,
 		Download: func(ctx context.Context, ref qq.Segment) ([]byte, error) {
 			return sticker.Download(ctx, imageClient, ref, r.Client.ImageURL)
 		}}

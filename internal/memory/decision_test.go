@@ -1,10 +1,41 @@
 package memory
 
 import (
+	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestGroupMessageContextDoesNotChangeLocalDecision(t *testing.T) {
+	for _, tc := range []struct {
+		text, action, value string
+		id                  int64
+	}{
+		{"记住：偏好=星露谷", "upsert", "星露谷", 0},
+		{"忘记：偏好", "forget", "", 8},
+		{"我下周去成都出差", "upsert", "我下周去成都出差", 0},
+	} {
+		in := Input{Kind: "group", Text: tc.text, MessageContext: "[张三]: @李四 [回复 李四] " + tc.text, Facts: []KnownFact{{ID: 8, Key: "偏好", Body: "旧偏好"}}}
+		d := LocalDecision(in)
+		if d.Action != tc.action || d.Value != tc.value || d.MemoryID != tc.id {
+			t.Fatalf("%s: %+v", tc.text, d)
+		}
+		if !CanClassify(in.Text) {
+			t.Fatal("group context changed admission")
+		}
+		if tc.id != 0 {
+			if intent, ok := Parse(in.Text); !ok || intent.Kind != "forget" {
+				t.Fatal("forget prefix changed", in.Text)
+			}
+		}
+	}
+	raw, err := json.Marshal(Input{Text: "你好"})
+	if err != nil || strings.Contains(string(raw), "message_context") {
+		t.Fatal("empty context should be omitted", string(raw), err)
+	}
+}
 
 func TestFollowupDefaultsMissingOrNullDelayToZero(t *testing.T) {
 	for _, delay := range []string{"", `,"delay_hours":null`, `,"delay_hours":0`} {

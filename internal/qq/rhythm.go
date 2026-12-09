@@ -31,6 +31,7 @@ func PatrolInterval(score int, c GroupRhythm) time.Duration {
 }
 
 type GroupCandidate struct {
+	OtherReply, TwoPartyChatter                                                        bool
 	QuotedBot, SameTopic, Friend, Substantial, Interest, Water, OtherMention, Answered bool
 	FriendScore, RecentReplies                                                         int
 	SinceBot                                                                           time.Duration
@@ -66,6 +67,12 @@ func ScoreGroupCandidate(c GroupCandidate) (int, string) {
 	if c.OtherMention {
 		add("他人点对点对话", -35)
 	}
+	if c.OtherReply {
+		add("引用他人", -35)
+	}
+	if c.TwoPartyChatter {
+		add("二人交替互聊", -20)
+	}
 	if c.Answered {
 		add("问题已有回答", -40)
 	}
@@ -80,4 +87,12 @@ func ScoreGroupCandidate(c GroupCandidate) (int, string) {
 		add("两分钟发言密度", -8*c.RecentReplies)
 	}
 	return score, strings.Join(details, "；")
+}
+
+// Actors are newest first; an empty actor marks a message directed at the bot.
+func TwoPartyChatter(actors []string) bool {
+	if len(actors) < 3 || actors[0] == "" || actors[1] == "" || actors[0] == actors[1] {
+		return false
+	}
+	return actors[2] == actors[0]
 }

@@ -4,6 +4,7 @@ package chat
 import (
 	"context"
 	"log/slog"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -12,16 +13,18 @@ import (
 	"lunarvow/internal/qq"
 	"lunarvow/internal/redline"
 	"lunarvow/internal/store"
+	"lunarvow/internal/worker/sticker"
 )
 
 type Worker struct {
-	Gateway  *model.Gateway
-	Policy   qq.Policy
-	Friends  func(context.Context) ([]string, error)
-	Download func(context.Context, qq.Segment) ([]byte, error)
-	ReadFile readFile
-	Log      *slog.Logger
-	RSI      *store.RSI
+	Gateway    *model.Gateway
+	Policy     qq.Policy
+	Friends    func(context.Context) ([]string, error)
+	Download   func(context.Context, qq.Segment) ([]byte, error)
+	ReadFile   readFile
+	Log        *slog.Logger
+	RSI        *store.RSI
+	GroupNames func(context.Context, string) map[string]string
 }
 
 func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
@@ -33,6 +36,19 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 		run = withDeadline
 	}
 	defer stop()
+	if t.Message.Kind == "group" && w.GroupNames != nil {
+		call, cancel := context.WithTimeout(run, 2*time.Second)
+		t.GroupNames = w.GroupNames(call, t.Message.Group)
+		cancel()
+	}
+	if t.Message.Kind == "group" && t.GroupNames[w.Policy.Account] == "" && w.Gateway != nil {
+		if p, err := w.Gateway.ActivePersona(run); err == nil {
+			if t.GroupNames == nil {
+				t.GroupNames = map[string]string{}
+			}
+			t.GroupNames[w.Policy.Account] = p.Name
+		}
+	}
 	db, cancel := context.WithTimeout(run, 5*time.Second)
 	permitted, err := ledger.ReplyAllowed(db, t.Message.Kind, t.Message.Actor, t.Message.Group, w.Policy.AdminID, redline.Clear)
 	if err == nil && permitted && t.Proactive {
@@ -183,6 +199,7 @@ func (w Worker) withImages(ctx context.Context, ledger *store.QQStore, t *store.
 		return input
 	}
 	byEvent := make(map[string][]string)
+	labels := make(map[string][]string)
 	for _, image := range images {
 		if w.Download == nil || !active(ctx) {
 			break
@@ -193,10 +210,22 @@ func (w Worker) withImages(ctx context.Context, ledger *store.QQStore, t *store.
 		if err != nil {
 			continue
 		}
-		data, err := store.ChatImageData(raw)
-		if err == nil {
-			byEvent[image.Event] = append(byEvent[image.Event], data)
+		known, tags, _ := ledger.KnownChatSticker(ctx, t.Thread, image.Source, raw)
+		kind := image.Kind
+		if sticker.ClassifyMedia(image.Source, raw, known) == "sticker" {
+			kind = "sticker"
 		}
+		if kind == "sticker" {
+			t.UserSentSticker = true
+		}
+		label := sticker.MediaLabel(kind, image.Summary)
+		if len(tags) == 0 {
+			tags = image.KnownTags
+		}
+		if kind == "sticker" && len(tags) > 0 {
+			label += "（已知标签：" + strings.Join(tags, "、") + "）"
+		}
+		addChatImage(byEvent, labels, image.Event, raw, label)
 	}
 	var out []model.Message
 	for _, m := range input {
@@ -206,11 +235,58 @@ func (w Worker) withImages(ctx context.Context, ledger *store.QQStore, t *store.
 			continue
 		}
 		m.ImageData = data[0]
+		if media := labels[m.EventID]; len(media) > 0 {
+			m.Text = annotateImages(m.Text, media)
+		}
 		m.Images = append([]string(nil), data[1:]...)
 		out = append(out, m)
 	}
 	if len(byEvent) == 0 {
 		out = append(out, model.RuntimeMessage("当前消息带有图片，但这次未能读取图片内容。"))
 	}
-	return out
+	return withStickerTurnHint(t, out)
+}
+
+func addChatImage(byEvent, labels map[string][]string, event string, raw []byte, label string) {
+	data, err := store.ChatImageData(raw)
+	if err != nil {
+		return
+	}
+	byEvent[event] = append(byEvent[event], data)
+	labels[event] = append(labels[event], label)
+}
+
+func withStickerTurnHint(t *store.Turn, input []model.Message) []model.Message {
+	if !t.UserSentSticker || t.StickerHintInjected {
+		return input
+	}
+	for _, m := range input {
+		if m.Context != nil && m.Context.StickerHint != "" {
+			t.StickerHintInjected = true
+			return append(input, model.RuntimeMessage("对方本轮发了表情包，可顺着情绪回一张表情，纯图或配极短吐槽，不要描述表情长什么样。"))
+		}
+	}
+	return input
+}
+
+var imagePlaceholder = regexp.MustCompile(`\[(?:图片|表情包(?:: [^\]]*)?)\]`)
+
+func annotateImages(text string, labels []string) string {
+	indices := imagePlaceholder.FindAllStringIndex(text, -1)
+	var out strings.Builder
+	pos := 0
+	for i, label := range labels {
+		if i < len(indices) {
+			out.WriteString(text[pos:indices[i][0]])
+			out.WriteString(label)
+			pos = indices[i][1]
+		} else {
+			break
+		}
+	}
+	out.WriteString(text[pos:])
+	for _, label := range labels[min(len(indices), len(labels)):] {
+		out.WriteString(" " + label)
+	}
+	return out.String()
 }

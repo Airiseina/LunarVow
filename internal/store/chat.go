@@ -31,6 +31,9 @@ type Turn struct {
 	ParticipationScore                       int
 	ParticipationDetail                      string
 	SendMedia                                bool
+	UserSentSticker                          bool
+	StickerHintInjected                      bool
+	GroupNames                               map[string]string
 	received                                 time.Time
 	topic                                    topicReference
 }
@@ -184,7 +187,7 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
  OR (EXISTS(SELECT FROM jsonb_array_elements(trigger.segments) seg WHERE seg->>'type'='at' AND seg#>>'{data,qq}'=e.actor_id AND e.actor_id<>$17::text)))
 ), entries AS (
         SELECT e.seq,0 AS offset_order,'user' AS role,
-            CASE WHEN btrim(q.text_body)='' AND q.segments @> '[{"type":"image"}]' THEN '[图片]' ELSE left(q.text_body,1600) END AS body,
+			left(q.text_body,1600) AS body,
             e.id AS event_id,NULL::uuid AS action_id,tm.topic_id,e.received_at
         FROM events e JOIN LATERAL (
           SELECT hot.text_body,hot.segments FROM qq_messages hot WHERE hot.event_id=e.id AND (hot.text_body<>'' OR hot.segments<>'[]')
@@ -192,31 +195,34 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
         ) q ON true
         LEFT JOIN qq_topic_members tm ON tm.event_id=e.id
         WHERE e.source_id=$1 AND e.thread_id=$2 AND e.seq<=$3 AND $13::boolean IS NOT NULL AND (NOT e.qq_observed OR $4 OR e.id=$5)
-        AND (btrim(q.text_body,E' \t\r\n')<>'' OR q.segments @> '[{"type":"image"}]')
+		AND (btrim(q.text_body,E' \t\r\n')<>'' OR q.segments @> '[{"type":"image"}]' OR q.segments @> '[{"type":"mface"}]' OR q.segments @> '[{"type":"face"}]')
         AND NOT EXISTS(SELECT 1 FROM memory_hidden_events mh WHERE mh.event_id=e.id)
         AND (NOT EXISTS(SELECT 1 FROM event_assignments a WHERE a.event_id=e.id AND a.handler<>'chat')
           OR EXISTS(SELECT 1 FROM tickets k JOIN actions a ON a.ticket_id=k.id JOIN outbox o ON o.action_id=a.id
                     WHERE k.origin_event_id=e.id AND k.workflow='chat.lookup.v1' AND o.status='confirmed'))
         UNION ALL
-        SELECT tr.input_watermark,1,'assistant',left(coalesce(c.segments#>>'{0,data,text}',o.payload#>>'{message,0,data,text}'),1200),
+		SELECT tr.input_watermark,1,'assistant',`+assistantHistoryBody+`,
             first.id,a.id,tm.topic_id,first.received_at FROM turns tr
         JOIN threads th ON th.id=tr.thread_id
         JOIN events first ON first.id=tr.input_event_id LEFT JOIN qq_topic_members tm ON tm.event_id=first.id
         JOIN actions a ON a.turn_id=tr.id JOIN outbox o ON o.action_id=a.id
+		LEFT JOIN qq_media_items m ON m.id=a.qq_media_id
         LEFT JOIN conversation_replies_cold c ON c.action_id=a.id
         WHERE tr.thread_id=$2 AND a.source_id=$1 AND (tr.input_watermark<$3 OR ($18 AND tr.input_watermark=$3)) AND o.status='confirmed'
         AND `+validMemoryReferences+`
         AND NOT EXISTS(SELECT FROM memory_hidden_events mh WHERE mh.event_id=first.id)
         UNION ALL
-        SELECT e.seq,1,'assistant',left(coalesce(c.segments#>>'{0,data,text}',o.payload#>>'{message,0,data,text}'),1200),
+		SELECT e.seq,1,'assistant',`+assistantHistoryBody+`,
             e.id,a.id,tm.topic_id,e.received_at
         FROM tickets k JOIN events e ON e.id=k.origin_event_id JOIN actions a ON a.ticket_id=k.id JOIN outbox o ON o.action_id=a.id
+		LEFT JOIN qq_media_items m ON m.id=a.qq_media_id
         LEFT JOIN qq_topic_members tm ON tm.event_id=e.id LEFT JOIN conversation_replies_cold c ON c.action_id=a.id
         WHERE k.thread_id=$2 AND k.source_id=$1 AND k.workflow='chat.lookup.v1' AND a.turn_id IS NULL AND (e.seq<$3 OR ($18 AND e.seq=$3)) AND o.status='confirmed'
         AND NOT EXISTS(SELECT 1 FROM memory_hidden_events mh WHERE mh.event_id=e.id)
         UNION ALL
-        SELECT e.seq,1,'assistant',left(o.payload#>>'{message,0,data,text}',1200),e.id,a.id,NULL::uuid,e.received_at
+		SELECT e.seq,1,'assistant',nullif(btrim(left(coalesce(o.payload#>>'{message,0,data,text}',''),1200)||`+assistantMediaSuffix+`),''),e.id,a.id,NULL::uuid,e.received_at
         FROM events e JOIN actions a ON a.event_id=e.id JOIN outbox o ON o.action_id=a.id
+		LEFT JOIN qq_media_items m ON m.id=a.qq_media_id
         WHERE NOT $4 AND e.source_id=$1 AND e.thread_id=$2 AND e.seq<$3 AND e.kind IN ('qq_dm_open','qq_group_open','qq_schedule_fire')
           AND a.qq_proactive='dm' AND a.turn_id IS NULL AND o.status='confirmed'
           AND NOT EXISTS(SELECT 1 FROM events newer WHERE newer.thread_id=e.thread_id AND newer.kind='qq_message'
@@ -287,6 +293,37 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 	}
 	if err = rows.Err(); err != nil {
 		return historyWindow{}, err
+	}
+	rows.Close()
+	ids := []string{}
+	for _, c := range candidates {
+		ids = append(ids, c.m.EventID)
+	}
+	social, err := loadSocialContext(ctx, s.Pool, s.SourceID, t.Thread, s.Account, ids, t.GroupNames)
+	if err != nil {
+		return historyWindow{}, err
+	}
+	filtered := candidates[:0]
+	for _, c := range candidates {
+		if t.Message.Kind == "group" && !mainGroupCandidate(t.Proactive, c.trigger, c.quoted, c.hard, c.sameTopic, c.sameActor) {
+			continue
+		}
+		meta := social[c.m.EventID]
+		if c.m.Role == "user" {
+			c.m.Text = renderSocial(c.m.Text, meta, t.Message.Kind == "group")
+			if c.trigger {
+				t.Message.Segments = meta.Segments
+			}
+		} else if t.Message.Kind == "group" && meta.Speaker != "" {
+			c.m.Text = "[你回复 " + meta.Speaker + "]: " + c.m.Text
+		}
+		c.m.OriginalText = c.m.Text
+		filtered = append(filtered, c)
+	}
+	candidates = filtered
+	docs = nil
+	for i, c := range candidates {
+		docs = append(docs, memory.Fact{ID: int64(i + 1), Body: c.m.Text})
 	}
 	if t.Message.Kind == "group" && coldBefore == 0 {
 		lexical := map[int64]float64{}
@@ -363,6 +400,11 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 	}
 	return window, rows.Err()
 }
+
+const assistantMediaSuffix = `CASE WHEN a.qq_media_attached OR EXISTS(SELECT FROM jsonb_array_elements(coalesce(o.payload->'message','[]'::jsonb)) seg WHERE seg->>'type' IN ('image','mface','face')) THEN
+ CASE WHEN coalesce(nullif(m.tag,''),m.tags[1],'')<>'' THEN ' [表情包: '||left(coalesce(nullif(m.tag,''),m.tags[1]),40)||']' ELSE ' [表情包]' END ELSE '' END`
+
+const assistantHistoryBody = `nullif(btrim(left(coalesce(c.segments#>>'{0,data,text}',o.payload#>>'{message,0,data,text}',''),1200)||` + assistantMediaSuffix + `),'')`
 
 func (s *QQStore) TurnRunning(ctx context.Context, t *Turn) bool {
 	var running bool
@@ -452,7 +494,7 @@ func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p 
 		if p.SendMedia && status == "completed" && t.Message.Actor != "anonymous" {
 			if err = pgx.BeginFunc(ctx, tx, func(choice pgx.Tx) error {
 				var pickErr error
-				meta.MediaID, meta.MediaVersion, pickErr = s.chooseStickerByQuery(ctx, choice, t, stickerQuery, text == "" && stickerQuery != "")
+				meta.MediaID, meta.MediaVersion, pickErr = s.chooseStickerByQuery(ctx, choice, t, stickerQuery, text == "" && stickerQuery != "", t.UserSentSticker || stickerCount(t.Message.Segments) > 0)
 				return pickErr
 			}); err != nil {
 				meta.MediaID, meta.MediaVersion = 0, 0

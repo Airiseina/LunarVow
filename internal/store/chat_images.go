@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 
@@ -11,8 +13,11 @@ import (
 )
 
 type ChatImage struct {
-	Event     string
-	Reference qq.Segment
+	Event         string
+	Reference     qq.Segment
+	Source        qq.Segment
+	Kind, Summary string
+	KnownTags     []string
 }
 
 // Only images in this turn's incoming messages enter the visual request.
@@ -38,12 +43,44 @@ func (s *QQStore) ChatImages(ctx context.Context, t *Turn) ([]ChatImage, error) 
 			return nil, err
 		}
 		for _, seg := range segments {
-			if key, ref := sticker.Reference(seg); key != "" && ref.Type == "image" && len(images) < 3 {
-				images = append(images, ChatImage{Event: event, Reference: ref})
+			if ref, ok := sticker.Preview(seg); ok && len(images) < 3 {
+				images = append(images, ChatImage{Event: event, Reference: ref, Source: seg, Kind: sticker.ClassifySegment(seg), Summary: seg.Data["summary"]})
 			}
 		}
 	}
-	return images, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	for i := range images {
+		known, tags, e := s.KnownChatSticker(ctx, t.Thread, images[i].Source, nil)
+		if e != nil {
+			return nil, e
+		}
+		images[i].KnownTags = tags
+		if known {
+			images[i].Kind = "sticker"
+		}
+	}
+	return images, nil
+}
+
+// Only local metadata is consulted; image downloads happen in the worker.
+func (s *QQStore) KnownChatSticker(ctx context.Context, thread string, seg qq.Segment, raw []byte) (bool, []string, error) {
+	key, _ := sticker.Reference(seg)
+	hash := ""
+	if len(raw) > 0 {
+		if clean, err := stickerPixels(raw); err == nil {
+			raw = clean
+		}
+		sum := sha256.Sum256(raw)
+		hash = hex.EncodeToString(sum[:])
+	}
+	var known bool
+	var tags []string
+	err := s.Pool.QueryRow(ctx, `SELECT count(*)>0,coalesce(array_agg(DISTINCT tag) FILTER(WHERE tag<>''),'{}') FROM qq_media_items m LEFT JOIN LATERAL unnest(m.tags) tag ON true
+ WHERE m.source_id=$1 AND m.state='ready' AND (m.thread_id IS NULL OR m.thread_id=$4) AND (($2<>'' AND (m.asset_key=$2 OR m.origin_asset_key=$2)) OR ($3<>'' AND m.content_sha=$3))`, s.SourceID, key, hash, thread).Scan(&known, &tags)
+	return known, tags, err
 }
 
 func ChatImageData(raw []byte) (string, error) {

@@ -30,6 +30,7 @@ type Input struct {
 	Now              string            `json:"current_time,omitempty"`
 	GroupActivity    []Statement       `json:"group_activity,omitempty"`
 	Text             string            `json:"message"`
+	MessageContext   string            `json:"message_context,omitempty"`
 	History          []Statement       `json:"recent_messages,omitempty"`
 	Facts            []KnownFact       `json:"memories,omitempty"`
 }

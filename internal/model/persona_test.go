@@ -57,6 +57,25 @@ func TestChatStablePrefixAndTrailingSources(t *testing.T) {
 	}
 }
 
+func TestGroupNavigationBelongsToCurrentActorAndStickerInstructionsAreScoped(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		session := &ChatContext{Group: true, ActorName: "张三", Navigation: "喜欢烤肉"}
+		if enabled {
+			session.StickerHint = prompt.Sticker + "无语、哈哈"
+		}
+		got := AssembleChat(prompt.DefaultPersona(), "", []Message{{Context: session}, {Role: "user", Text: "吃饭去"}})[0].Text
+		if !strings.Contains(got, "【关于当前发言人·张三】") || strings.Contains(got, "【关于对方】") {
+			t.Fatal(got)
+		}
+		if strings.Contains(got, "不需要每条都发表情，情绪合适或对方要图时再发") != enabled {
+			t.Fatal("sticker hint missing or leaked into media-disabled chat")
+		}
+		if strings.Contains(got, "[[sticker:") != enabled {
+			t.Fatal("sticker examples outside enabled session")
+		}
+	}
+}
+
 func TestGroupCurrentSpeakerStaysInsideUserBoundaryAtProvider(t *testing.T) {
 	for _, withImage := range []bool{false, true} {
 		t.Run(map[bool]string{false: "text", true: "image"}[withImage], func(t *testing.T) {

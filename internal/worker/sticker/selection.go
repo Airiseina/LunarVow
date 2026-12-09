@@ -73,7 +73,8 @@ func ParseTags(raw string) []string {
 }
 func ValidTag(raw string) bool { return utf8.ValidString(raw) && len(ParseTags(raw)) > 0 }
 
-var intent = regexp.MustCompile(`(?i)\[\[sticker:([^\]\r\n]*)\]\]`)
+var intent = regexp.MustCompile(`(?i)\[\[\s*sticker\s*:\s*([^\]\r\n]*?)\s*\]\]`)
+var intentStart = regexp.MustCompile(`(?i)\[\[\s*sticker\s*:`)
 
 func ExtractIntent(reply string) (text, query string) {
 	for _, match := range intent.FindAllStringSubmatch(reply, -1) {
@@ -81,8 +82,8 @@ func ExtractIntent(reply string) (text, query string) {
 	}
 	text = intent.ReplaceAllString(reply, "")
 	// A cut-off completion must never expose the internal marker to a friend.
-	if pos := strings.Index(strings.ToLower(text), "[[sticker:"); pos >= 0 {
-		text = text[:pos]
+	if pos := intentStart.FindStringIndex(text); pos != nil {
+		text = text[:pos[0]]
 	}
 	return strings.TrimSpace(text), query
 }

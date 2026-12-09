@@ -32,6 +32,12 @@ func (s *QQStore) scheduledContext(ctx context.Context, t *Turn) ([]model.Messag
 	}
 	c.FewShot = s.loadFewShotContext(ctx, c.Group, t.Thread, t.ScheduleSummary)
 	c.Expressions = s.loadExpressionsContext(ctx, c.Group, t.Thread, t.ScheduleSummary)
+	if t.SendMedia {
+		c.StickerHint, err = s.stickerHint(ctx, t)
+		if err != nil {
+			return nil, err
+		}
+	}
 	now := time.Now()
 	runtimeState := "北京时间：" + now.In(beijing).Format(time.RFC3339) + "\n" + s.currentMoodLine(ctx, now) + "\n本次约定或由头：" + t.ScheduleSummary
 	input := []model.Message{{Kind: "settings", Context: c}, model.RuntimeMessage(runtimeState)}
@@ -87,21 +93,44 @@ func (s *QQStore) scheduledGroupBackground(ctx context.Context, t *Turn) (string
  AND NOT EXISTS(SELECT FROM events hidden JOIN memory_hidden_events h ON h.event_id=hidden.id
  WHERE hidden.thread_id=tr.thread_id AND hidden.seq BETWEEN e.seq AND tr.input_watermark)
  ), recent AS (
- SELECT * FROM entries WHERE btrim(coalesce(body,''))<>''
+ SELECT * FROM entries WHERE position=0 OR btrim(coalesce(body,''))<>''
  ORDER BY sent_at DESC,seq DESC,position DESC,entry_id DESC LIMIT 6
- ) SELECT sent_at,speaker,body FROM recent ORDER BY sent_at,seq,position,entry_id`, s.SourceID, t.Thread, t.Watermark)
+ ) SELECT sent_at,speaker,coalesce(body,''),entry_id FROM recent ORDER BY sent_at,seq,position,entry_id`, s.SourceID, t.Thread, t.Watermark)
 	if err != nil {
 		return "", err
 	}
 	defer rows.Close()
 	var lines []string
+	type entry struct {
+		sent              time.Time
+		speaker, body, id string
+	}
+	var entries []entry
+	var ids []string
 	for rows.Next() {
-		var sent time.Time
-		var speaker, body string
-		if err = rows.Scan(&sent, &speaker, &body); err != nil {
+		var e entry
+		if err = rows.Scan(&e.sent, &e.speaker, &e.body, &e.id); err != nil {
 			return "", err
 		}
-		lines = append(lines, fmt.Sprintf("[%s %s]: %s", sent.In(beijing).Format("2006-01-02 15:04"), speaker, strings.Join(strings.Fields(body), " ")))
+		entries = append(entries, e)
+		ids = append(ids, e.id)
 	}
-	return strings.Join(lines, "\n"), rows.Err()
+	rows.Close()
+	if rows.Err() != nil {
+		return "", rows.Err()
+	}
+	social, err := loadSocialContext(ctx, s.Pool, s.SourceID, t.Thread, s.Account, ids, t.GroupNames)
+	if err != nil {
+		return "", err
+	}
+	for _, e := range entries {
+		if c, ok := social[e.id]; ok {
+			e.body = renderSocial(e.body, c, true)
+		}
+		if strings.TrimSpace(e.body) == "" {
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("[%s %s]: %s", e.speaker, e.sent.In(beijing).Format("2006-01-02 15:04"), strings.Join(strings.Fields(e.body), " ")))
+	}
+	return strings.Join(lines, "\n"), nil
 }

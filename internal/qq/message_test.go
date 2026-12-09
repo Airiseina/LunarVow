@@ -5,6 +5,15 @@ import (
 	"testing"
 )
 
+func TestNormalizeRetainsMediaSummary(t *testing.T) {
+	for _, kind := range []string{"image", "mface"} {
+		m, reason := NewPolicy("10001", nil).Normalize(fixture(t, map[string]any{"message": []any{map[string]any{"type": kind, "data": map[string]any{"summary": "[无语]", "url": "https://gchat.qpic.cn/preview", "sub_type": 1}}}}))
+		if reason != "" || len(m.Segments) != 1 || m.Segments[0].Data["summary"] != "[无语]" || m.Segments[0].Data["url"] == "" {
+			t.Fatalf("%s: %+v %s", kind, m, reason)
+		}
+	}
+}
+
 func fixture(t *testing.T, changes map[string]any) []byte {
 	t.Helper()
 	e := map[string]any{"post_type": "message", "self_id": 10001, "user_id": 20001, "message_id": -123, "time": 1794144000, "message_type": "group", "group_id": 30001, "sub_type": "normal", "message": []any{map[string]any{"type": "at", "data": map[string]any{"qq": "10001"}}, map[string]any{"type": "text", "data": map[string]any{"text": "hi"}}}}

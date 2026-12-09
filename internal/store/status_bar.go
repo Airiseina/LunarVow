@@ -52,7 +52,12 @@ func (s *QQStore) buildStatusBar(ctx context.Context, t *Turn, session *model.Ch
 		} else if t.Message.ReplyID != "" {
 			trigger = "引用接话"
 		}
-		scene = fmt.Sprintf("场景：群聊 · 近10分钟 %d 人 / %d 条 · %s · %s", actors, messages, trigger, relation)
+		social, e := loadSocialContext(ctx, s.Pool, s.SourceID, t.Thread, s.Account, []string{t.Event}, t.GroupNames)
+		if e != nil {
+			return "", e
+		}
+		c := social[t.Event]
+		scene = fmt.Sprintf("场景：群聊 · 近10分钟 %d 人 / %d 条 · %s\n当前发言人：%s（%s） · 指向：%s\n你的身份：%s", actors, messages, trigger, name, relation, socialDirection(c), botName(t.GroupNames, s.Account))
 	}
 	lines := []string{chatClock(now), scene, fmt.Sprintf("节奏：今日已聊 %d 轮", rounds)}
 	if last != nil {

@@ -184,7 +184,7 @@ func (p Policy) Normalize(raw []byte) (m Message, reason string) {
 	for _, part := range parts {
 		s := Segment{Type: part.Type, Data: map[string]string{}}
 		// Keep only protocol fields needed for context and future media inspection.
-		keys := map[string][]string{"text": {"text"}, "at": {"qq"}, "reply": {"id"}, "image": {"file", "file_id", "url", "sub_type", "type", "emoji_id", "emoji_package_id", "key"}, "file": {"id", "file_id", "name", "size"}, "face": {"id"}, "mface": {"emoji_id", "emoji_package_id", "key"}}
+		keys := map[string][]string{"text": {"text"}, "at": {"qq"}, "reply": {"id"}, "image": {"file", "file_id", "url", "sub_type", "type", "emoji_id", "emoji_package_id", "key", "summary"}, "file": {"id", "file_id", "name", "size"}, "face": {"id"}, "mface": {"emoji_id", "emoji_package_id", "key", "url", "summary"}}
 		for _, k := range keys[part.Type] {
 			raw, ok := part.Data[k]
 			if !ok {

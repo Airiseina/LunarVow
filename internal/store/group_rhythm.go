@@ -95,11 +95,17 @@ func (s *QQStore) inspectGroup(ctx context.Context, tx pgx.Tx, group string, cfg
  EXISTS(SELECT FROM actions a JOIN rsi_deliveries d ON d.action_id=a.id JOIN qq_topic_members prior ON prior.event_id=a.event_id WHERE a.thread_id=e.thread_id AND prior.topic_id=m.topic_id AND d.confirmed_at>now()-interval '10 minutes'),
  (q.text_body ~ $5 AND `+groupQuestionAnswered+`),
  EXISTS(SELECT FROM qq_interests i WHERE i.source_id=e.source_id AND i.active AND strpos(lower(q.text_body),lower(i.label))>0),
- EXISTS(SELECT FROM qq_group_queue dup JOIN qq_messages prior ON prior.event_id=dup.event_id WHERE dup.thread_id=e.thread_id AND dup.seq<e.seq AND prior.text_body=q.text_body AND q.text_body<>'')
+ EXISTS(SELECT FROM qq_group_queue dup JOIN qq_messages prior ON prior.event_id=dup.event_id WHERE dup.thread_id=e.thread_id AND dup.seq<e.seq AND prior.text_body=q.text_body AND q.text_body<>''),
+ (m.quoted_event_id IS NOT NULL AND m.quoted_action_id IS NULL AND EXISTS(SELECT FROM events quoted WHERE quoted.id=m.quoted_event_id AND quoted.actor_id<>e.actor_id)),
+ ARRAY(SELECT CASE WHEN recent.actor_id=$6 OR recent.bot_addressed THEN '' ELSE recent.actor_id END FROM (
+ SELECT prior.actor_id,prior.seq,(coalesce(tm.quoted_action_id IS NOT NULL,false) OR body.segments @> jsonb_build_array(jsonb_build_object('type','at','data',jsonb_build_object('qq',$6::text))) OR EXISTS(SELECT FROM message_anchors anchor WHERE anchor.thread_id=prior.thread_id AND anchor.platform_message_id=body.reply_to_message_id)) AS bot_addressed
+ FROM events prior JOIN qq_messages body ON body.event_id=prior.id LEFT JOIN qq_topic_members tm ON tm.event_id=prior.id
+ WHERE prior.source_id=$1 AND prior.thread_id=e.thread_id AND prior.seq<=e.seq AND prior.received_at>=e.received_at-interval '5 minutes'
+ ORDER BY prior.seq DESC LIMIT 6) recent ORDER BY recent.seq DESC)
  FROM qq_group_queue queue JOIN events e ON e.id=queue.event_id JOIN qq_messages q ON q.event_id=e.id
  LEFT JOIN qq_relations r ON r.source_id=e.source_id AND r.actor_id=e.actor_id LEFT JOIN qq_topic_members m ON m.event_id=e.id
  WHERE e.source_id=$1 AND e.thread_id=$2 AND e.qq_observed AND e.seq>$3 AND e.seq<=$4 AND coalesce(r.score,5)>=0
- AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id) ORDER BY e.seq DESC`, s.SourceID, thread, from, through, groupQuestionPattern)
+ AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id) ORDER BY e.seq DESC`, s.SourceID, thread, from, through, groupQuestionPattern, s.Account)
 	if err != nil {
 		return err
 	}
@@ -110,13 +116,14 @@ func (s *QQStore) inspectGroup(ctx context.Context, tx pgx.Tx, group string, cfg
 		var segments []qq.Segment
 		var c qq.GroupCandidate
 		var repeated bool
-		if err = rows.Scan(&id, &body, &segments, &c.Friend, &c.FriendScore, &c.QuotedBot, &c.SameTopic, &c.Answered, &c.Interest, &repeated); err != nil {
+		var recent []string
+		if err = rows.Scan(&id, &body, &segments, &c.Friend, &c.FriendScore, &c.QuotedBot, &c.SameTopic, &c.Answered, &c.Interest, &repeated, &c.OtherReply, &recent); err != nil {
 			rows.Close()
 			return err
 		}
 		image := false
 		for _, seg := range segments {
-			if seg.Type == "image" {
+			if seg.Type == "image" || seg.Type == "mface" || seg.Type == "face" {
 				image = true
 			}
 			if seg.Type == "at" && seg.Data["qq"] != s.Account && qq.ID(seg.Data["qq"]).Positive() {
@@ -124,6 +131,7 @@ func (s *QQStore) inspectGroup(ctx context.Context, tx pgx.Tx, group string, cfg
 			}
 		}
 		c.Substantial = image || utf8.RuneCountInString(strings.TrimSpace(body)) >= 3
+		c.TwoPartyChatter = qq.TwoPartyChatter(recent)
 		c.Water = repeated || (!image && utf8.RuneCountInString(strings.Trim(body, " 哈呵嗯哦啊好对是!?！？。，、~～\t\n")) == 0)
 		c.SinceBot = time.Duration(since * float64(time.Second))
 		c.RecentReplies = replies

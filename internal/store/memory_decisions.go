@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -76,7 +77,7 @@ func memoryInput(ctx context.Context, q memoryReader, a AccessScope, event, text
 	if a.Kind == "group" {
 		groupRows, e := q.Query(ctx, `SELECT newer.id::text,coalesce(nullif(body.sender_name,''),'群友'),
  CASE WHEN EXISTS(SELECT FROM qq_topic_members tm WHERE tm.event_id=newer.id AND tm.quoted_event_id=original.id)
-      THEN '[回复原消息] ' ELSE '' END || '['||coalesce(nullif(body.sender_name,''),'群友')||'] '||left(body.text_body,300)
+ THEN '[回复原消息] ' ELSE '' END || left(body.text_body,300)
  FROM events newer JOIN qq_messages body ON body.event_id=newer.id
  JOIN events original ON original.id=$3 AND original.source_id=$1 AND original.thread_id=$2
  JOIN qq_group_activity g ON g.thread_id=newer.thread_id
@@ -111,7 +112,54 @@ func memoryInput(ctx context.Context, q memoryReader, a AccessScope, event, text
 		}
 		in.PendingSchedules = append(in.PendingSchedules, b)
 	}
-	return in, scheduleRows.Err()
+	scheduleRows.Close()
+	if scheduleRows.Err() != nil {
+		return in, scheduleRows.Err()
+	}
+	if a.Kind == "group" {
+		var account string
+		if e = q.QueryRow(ctx, `SELECT account_id FROM sources WHERE id=$1`, a.Source).Scan(&account); e != nil {
+			return in, e
+		}
+		ids := []string{event}
+		for _, v := range in.History {
+			ids = append(ids, v.Event)
+		}
+		for _, v := range in.GroupActivity {
+			ids = append(ids, v.Event)
+		}
+		social, e := loadSocialContext(ctx, q, a.Source, a.Thread, account, ids, nil)
+		if e != nil {
+			return in, e
+		}
+		renderMemoryInput(&in, event, social)
+	}
+	return in, nil
+}
+
+func renderMemoryInput(in *memory.Input, event string, social map[string]socialContext) {
+	in.MessageContext = "[" + social[event].Speaker + "]: " + renderSocial(in.Text, social[event], true)
+	for i := range in.History {
+		v := &in.History[i]
+		c := social[v.Event]
+		if v.Role == "assistant" {
+			if c.Speaker != "" {
+				v.Text = "[你回复 " + c.Speaker + "]: " + v.Text
+			}
+		} else {
+			v.Text = "[" + c.Speaker + "]: " + renderSocial(v.Text, c, true)
+		}
+	}
+	for i := range in.GroupActivity {
+		v := &in.GroupActivity[i]
+		c := social[v.Event]
+		prefix := ""
+		if strings.HasPrefix(v.Text, "[回复原消息] ") {
+			prefix = "[回复原消息] "
+			v.Text = strings.TrimPrefix(v.Text, prefix)
+		}
+		v.Text = prefix + "[" + c.Speaker + "]: " + renderSocial(v.Text, c, true)
+	}
 }
 
 func recordMemoryCommand(ctx context.Context, tx pgx.Tx, event, key string) error {

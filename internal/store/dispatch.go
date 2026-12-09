@@ -37,7 +37,7 @@ func (s *QQStore) dispatch(ctx context.Context, tx pgx.Tx, m qq.Message, event, 
 	text := strings.TrimSpace(m.Text)
 	if text == "" {
 		for _, seg := range m.Segments {
-			if seg.Type == "image" {
+			if seg.Type == "image" || seg.Type == "mface" || seg.Type == "face" {
 				if err := s.assignTopic(ctx, tx, m, event, thread); err != nil {
 					return err
 				}

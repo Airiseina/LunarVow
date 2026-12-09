@@ -101,10 +101,11 @@ func TestReverseAuthenticatesReconnectsAndRefreshesRoster(t *testing.T) {
 		go func() {
 			got := client.GroupRoster(ctx, "30001", member, true)
 			cached := client.GroupRoster(ctx, "30001", "99999", false)
-			rosterDone <- got.SenderIsFriend && got.MemberCount == 2 && len(got.FriendMembers) == 1 && got.FriendMembers[0] == member && !cached.SenderIsFriend
+			names := client.GroupNames(ctx, "30001")
+			rosterDone <- got.SenderIsFriend && got.MemberCount == 2 && len(got.FriendMembers) == 1 && got.FriendMembers[0] == member && !cached.SenderIsFriend && names["10001"] == "群星奈" && names[member] == "青禾" && names["99999"] == "阿川"
 		}()
 		reply("get_friend_list", []map[string]string{{"user_id": member}})
-		reply("get_group_member_list", []map[string]string{{"user_id": "10001"}, {"user_id": member}, {"user_id": member}, {"user_id": "99999"}})
+		reply("get_group_member_list", []map[string]string{{"user_id": "10001", "card": "群星奈"}, {"user_id": member, "card": "青禾\n"}, {"user_id": member}, {"user_id": "99999", "nickname": "阿川"}})
 		select {
 		case ok := <-rosterDone:
 			if !ok {

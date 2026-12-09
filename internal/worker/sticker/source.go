@@ -1,6 +1,7 @@
 package sticker
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -19,6 +20,45 @@ import (
 )
 
 const MaxBytes = 5 << 20
+
+// Classification uses protocol and local evidence, never a model call.
+func ClassifySegment(seg qq.Segment) string {
+	if seg.Type == "face" || seg.Type == "mface" || (seg.Type == "image" &&
+		(seg.Data["sub_type"] == "1" || seg.Data["emoji_id"] != "" || seg.Data["emoji_package_id"] != "" || strings.Contains(seg.Data["summary"], "表情"))) {
+		return "sticker"
+	}
+	return "photo"
+}
+
+func ClassifyMedia(seg qq.Segment, raw []byte, knownSticker bool) string {
+	if ClassifySegment(seg) == "sticker" || knownSticker || bytes.HasPrefix(raw, []byte("GIF87a")) || bytes.HasPrefix(raw, []byte("GIF89a")) {
+		return "sticker"
+	}
+	return "photo"
+}
+
+// Preview is separate from Reference: a mall sticker's preview is readable,
+// while its replay contract remains the original mface protocol reference.
+func Preview(seg qq.Segment) (qq.Segment, bool) {
+	if seg.Type == "mface" || seg.Type == "image" {
+		if endpoint := cdn(seg.Data["url"]); endpoint != "" {
+			return qq.Segment{Type: "image", Data: map[string]string{"url": endpoint}}, true
+		}
+	}
+	_, ref := Reference(seg)
+	return ref, ref.Type == "image"
+}
+
+func MediaLabel(kind, summary string) string {
+	if kind != "sticker" {
+		return "[图片]"
+	}
+	summary = strings.Trim(strings.TrimSpace(summary), "[]【】")
+	if summary == "" || summary == "表情" || summary == "动画表情" {
+		return "[表情包]"
+	}
+	return "[表情包: " + Bound(summary, 40) + "]"
+}
 
 var imageFile = regexp.MustCompile(`(?i)^([0-9a-f]{32}(\.(png|jpe?g|gif|webp|image))?|NapCatOneBot-[a-z0-9_=-]{1,400})$`)
 var token = regexp.MustCompile(`^[A-Za-z0-9_+=/-]{1,160}$`)

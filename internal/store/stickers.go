@@ -451,26 +451,30 @@ func (s *QQStore) bookmarkSticker(ctx context.Context, tx pgx.Tx, m qq.Message, 
 	return reply("没有找到同会话中可收藏的表情或图片。")
 }
 
-func (s *QQStore) chooseStickerByQuery(ctx context.Context, tx pgx.Tx, t *Turn, query string, pureSticker bool) (id, version int64, err error) {
+func (s *QQStore) chooseStickerByQuery(ctx context.Context, tx pgx.Tx, t *Turn, query string, pureSticker, userSentSticker bool) (id, version int64, err error) {
 	if query == "" {
 		return
 	}
 	var user string
-	if err = tx.QueryRow(ctx, `SELECT coalesce((SELECT text_body FROM qq_messages WHERE event_id=$1),'')`, t.Event).Scan(&user); err != nil {
+	var segments []qq.Segment
+	if err = tx.QueryRow(ctx, `SELECT text_body,segments FROM qq_messages WHERE event_id=$1`, t.Event).Scan(&user, &segments); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return
 	}
+	userSentSticker = userSentSticker || stickerCount(segments) > 0
+	words := stickerKeywords(query)
 	var tags []string
 	var backend string
 	err = tx.QueryRow(ctx, `SELECT m.id,m.revision,m.tags,m.storage_backend FROM qq_media_items m
  WHERE m.source_id=$1 AND (m.thread_id IS NULL OR m.thread_id=$2) AND m.state='ready' AND coalesce(m.platform_ref->>'type','')<>'image'
- AND (EXISTS(SELECT FROM unnest(m.tags) tag WHERE tag ILIKE '%'||$4||'%' OR $4 ILIKE '%'||tag||'%') OR m.description ILIKE '%'||$4||'%' OR ($6 AND m.taste_score>=6))
+ AND (EXISTS(SELECT FROM unnest(m.tags) tag CROSS JOIN unnest($6::text[]) word WHERE strpos(lower(tag),word)>0 OR strpos(word,lower(tag))>0) OR EXISTS(SELECT FROM unnest($6::text[]) word WHERE strpos(lower(m.description),word)>0) OR m.taste_score>=6)
  AND (SELECT auto_send FROM sticker_global_config)
  AND NOT EXISTS(SELECT FROM qq_media_scopes scope WHERE scope.thread_id=$2 AND NOT scope.send)
  AND NOT EXISTS(SELECT FROM qq_relations r WHERE r.source_id=$1 AND r.actor_id=$3 AND r.media_optout)
  AND (m.asset_key LIKE 'sha:%' OR m.asset_key LIKE 'surf:%' OR EXISTS(SELECT FROM qq_media_origins o WHERE o.media_id=m.id AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=o.event_id)))
  AND ($5 OR NOT EXISTS(SELECT FROM actions a JOIN outbox o ON o.action_id=a.id WHERE a.thread_id=$2 AND (a.qq_media_id IS NOT NULL OR a.qq_media_attached)
-   AND a.created_at>now()-interval '2 minutes' AND o.status IN ('pending','sending','confirmed','unknown','needs_attention')))
- ORDER BY CASE WHEN $4=ANY(m.tags) THEN 0 WHEN EXISTS(SELECT FROM unnest(m.tags) tag WHERE tag ILIKE '%'||$4||'%' OR $4 ILIKE '%'||tag||'%') THEN 1 WHEN m.description ILIKE '%'||$4||'%' THEN 2 ELSE 3 END,random() LIMIT 1`, s.SourceID, t.Thread, t.Message.Actor, query, pureSticker || sticker.Requested(user), pureSticker).Scan(&id, &version, &tags, &backend)
+   AND a.created_at>now()-interval '35 seconds' AND o.status IN ('pending','sending','confirmed','unknown','needs_attention')))
+ ORDER BY CASE WHEN $4=ANY(m.tags) THEN 0 WHEN EXISTS(SELECT FROM unnest(m.tags) tag CROSS JOIN unnest($6::text[]) word WHERE strpos(lower(tag),word)>0 OR strpos(word,lower(tag))>0) THEN 1 WHEN EXISTS(SELECT FROM unnest($6::text[]) word WHERE strpos(lower(m.description),word)>0) THEN 2 ELSE 3 END,
+ (m.last_used_at>now()-interval '10 minutes') ASC NULLS FIRST,random() LIMIT 1`, s.SourceID, t.Thread, t.Message.Actor, query, stickerSkipsCooldown(pureSticker, user, userSentSticker), words).Scan(&id, &version, &tags, &backend)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = nil
 	}

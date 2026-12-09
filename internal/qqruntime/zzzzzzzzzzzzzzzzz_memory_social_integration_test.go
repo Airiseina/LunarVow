@@ -101,7 +101,7 @@ func TestMemorySocialActivityOrderAndQuotedReply(t *testing.T) {
 		if !strings.Contains(statement.Text, texts[i+2]) {
 			t.Fatal("group activity is not chronological", x.Input.GroupActivity)
 		}
-		if strings.HasPrefix(statement.Text, "[回复原消息] ") != (i == 1) {
+		if strings.HasPrefix(statement.Text, "[回复原消息] ") != (i == 1) || strings.Contains(statement.Text, "[回复 群友·9112: ") != (i == 1) {
 			t.Fatal("quote marker does not identify the original reply", x.Input.GroupActivity)
 		}
 	}

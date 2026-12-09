@@ -25,6 +25,24 @@ func TestMemoryExtractionUpdateAndCalendarInstructions(t *testing.T) {
 	}
 }
 
+func TestMemoryAnalyzerReceivesCleanTextAndSocialContext(t *testing.T) {
+	l := &roleLedger{revision: Revision{ID: 1, Bindings: Uniform(Target{Provider: "test", Model: "extract"})}}
+	g := New(l, rsiAdapter(func(_ context.Context, _ Target, messages []Message, _ int) (Result, error) {
+		var in memory.Input
+		if err := json.Unmarshal([]byte(messages[1].Text), &in); err != nil {
+			t.Fatal(err)
+		}
+		if in.Text != "记住：偏好=星露谷" || in.MessageContext != "[张三]: @李四 记住：偏好=星露谷" {
+			t.Fatal("social context or clean text lost", in)
+		}
+		return Result{Text: `{"action":"upsert","key":"偏好","value":"星露谷","visibility":"chat_shareable"}`}, nil
+	}), nil, map[string]bool{"test": true})
+	d, err := g.AnalyzeMemory(t.Context(), "", memory.Input{Kind: "group", Text: "记住：偏好=星露谷", MessageContext: "[张三]: @李四 记住：偏好=星露谷"}, nil)
+	if err != nil || d.Value != "星露谷" || len(l.calls) != 1 {
+		t.Fatal(d, err, l.calls)
+	}
+}
+
 type roleLedger struct {
 	revision Revision
 	calls    []Call
@@ -109,5 +127,28 @@ func TestGroupSpeakerNamesReachProvider(t *testing.T) {
 	_, err := a.Generate(context.Background(), Target{"test", "chat", ""}, []Message{{Role: "system", Text: "群聊"}, {Role: "user", Text: "刚开始玩", Speaker: "青禾"}, {Role: "user", Text: "我也喜欢这个游戏", Speaker: "阿川"}}, 32)
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTimestampedSpeakerPrefixReachesProviderOnce(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Messages []struct{ Content string } }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		if len(req.Messages) != 1 || req.Messages[0].Content != "[青禾 15:04]: 刚开始玩" {
+			t.Errorf("duplicate speaker: %+v", req.Messages)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":"嗯嗯"},"finish_reason":"stop"}]}`))
+	}))
+	defer server.Close()
+	a := TRPC{Client: server.Client(), Providers: map[string]Provider{"test": {server.URL, "local"}}}
+	_, err := a.Generate(t.Context(), Target{"test", "chat", ""}, []Message{{Role: "user", Text: "[青禾 15:04]: 刚开始玩", Speaker: "青禾"}}, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if StripSpeakerPrefix("[青禾 15:04]: 刚开始玩", "青禾") != "刚开始玩" {
+		t.Fatal("query still contains speaker")
 	}
 }

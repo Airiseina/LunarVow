@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"lunarvow/internal/prompt"
+	"lunarvow/internal/qq"
 )
 
 type PersonaSource interface {
@@ -28,6 +29,7 @@ type ChatContext struct {
 	Navigation, Summary, StickerHint string
 	FewShot, Expressions             string
 	ProactivePrompt                  string
+	ActorName                        string
 }
 
 // AssembleChat keeps all reusable instructions and background before history,
@@ -84,7 +86,11 @@ func AssembleChat(p prompt.Persona, style string, input []Message) []Message {
 		prefix.WriteString("\n" + rel)
 	}
 	if session.Navigation != "" {
-		prefix.WriteString("\n【关于对方】\n" + prompt.EscapeText(session.Navigation))
+		heading := "【关于对方】"
+		if session.Group && session.ActorName != "" {
+			heading = "【关于当前发言人·" + qq.CleanName(session.ActorName) + "】"
+		}
+		prefix.WriteString("\n" + heading + "\n" + prompt.EscapeText(session.Navigation))
 	}
 	if session.Summary != "" {
 		prefix.WriteString("\n【之前聊过】\n" + prompt.EscapeText(session.Summary))
@@ -116,4 +122,18 @@ func AssembleChat(p prompt.Persona, style string, input []Message) []Message {
 
 func RuntimeMessage(text string) Message {
 	return Message{Role: "user", Kind: "context", Text: prompt.Background("turn_state", "runtime", "system_data", text)}
+}
+
+func HasSpeakerPrefix(text, speaker string) bool {
+	name := qq.CleanName(speaker)
+	return strings.HasPrefix(text, "["+name+"]: ") || strings.HasPrefix(text, "["+name+" ")
+}
+
+func StripSpeakerPrefix(text, speaker string) string {
+	if HasSpeakerPrefix(text, speaker) {
+		if end := strings.Index(text, "]: "); end >= 0 {
+			return text[end+3:]
+		}
+	}
+	return text
 }

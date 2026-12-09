@@ -186,7 +186,11 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 			}
 			return drop("low_group_score")
 		}
-		if strings.TrimSpace(m.Text) == "" && len(media) == 0 {
+		hasMedia := len(media) > 0
+		for _, seg := range m.Segments {
+			hasMedia = hasMedia || seg.Type == "image" || seg.Type == "mface"
+		}
+		if strings.TrimSpace(m.Text) == "" && !hasMedia {
 			return drop("empty_group_message")
 		}
 
@@ -241,7 +245,7 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 		if m.Observed && strings.TrimSpace(m.Text) == "" {
 			hasImage := false
 			for _, segment := range m.Segments {
-				hasImage = hasImage || segment.Type == "image"
+				hasImage = hasImage || segment.Type == "image" || segment.Type == "mface"
 			}
 			if !hasImage {
 				return true, tx.Commit(ctx)
