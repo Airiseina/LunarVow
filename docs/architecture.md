@@ -48,7 +48,7 @@ flowchart LR
 | 核心原语 | 落地数据表 | 核心职责与可靠性保证 |
 | :--- | :--- | :--- |
 | **Thread & Event Ledger** | `sources`、`threads`、`events`、`qq_ingress_keys`、`message_anchors` | 按 `logical_key` 划分私聊/群聊 `Thread`，以单调递增 `seq` 串行化事件；入站幂等去重；`message_anchors` 锚定平台消息回执 ID 以支撑引用溯源 |
-| **Topic 话题软分轨** | `qq_topics`、`qq_topic_members` | 基于引用链（`reference`）、显式 `@`（`mention`）、词汇重叠（`term_match`）与时间连续性（`continuity`）自动归属话题，避免群聊多线并发串台 |
+| **Topic 话题软分轨** | `qq_topics`、`qq_topic_members` | 入站一次锁定话题 `topic_id`：依次按引用链（`reference`）、群内 `@` 群友（`mention`）、5 分钟词元/连贯打分（`term_match` / `continuity`）与新开话题（`start`）归轨（预留 `supplement`），支撑主对话轨与旁听背景轨物理隔离（详见第 2.4 节） |
 | **Turn 回合租约与纪元** | `turns` | 部分唯一索引 `turns_one_active_per_thread` 强制同会话单活跃回合防抢话；以 `lease_owner`/`lease_until`、`fence`、`input_watermark`、`deadline_at` 与 `memory_epoch` 防止脑裂与过期投递，记忆或权限变更时可精准中止当前回合 |
 | **Router & Assignment** | `event_assignments`、`jobs` | 入站先由 `tRPC-Agent-Go` `StateGraph`（[internal/router/ingress.go](../internal/router/ingress.go)）完成规范化与准入；普通闲聊零路由 Token 直接指派 `chat`；疑似联网请求入队 `chat_lookup_route`，由轻量路由模型决定直走聊天还是签发检索任务 |
 | **Ticket / Mandate / WorkerState** | `tickets`、`mandates`、`worker_states`、`ticket_inputs`、`subscriptions` | 需要外部检索时由 Router 创建 `chat.lookup.v1` **Ticket** 并签发最小权限 **Mandate**（绑定 `requester`、`thread_id`、`capability` 与版本）；隔离 **Search Worker**（[internal/worker/search/search.go](../internal/worker/search/search.go) 的 `StateGraph`）按租约续期、围栏与 `checkpoint` 在事务外执行检索，仅将精简证据（`external_result`）写回并交还原对话 `Turn` 统一作答，原始杂乱网页不污染主上下文 |
@@ -71,8 +71,84 @@ flowchart LR
 2. **低分群（`< 60` 分）未 `@` 普通消息**：保持安静，不入主动队列、不调用 LLM。
 3. **高分群（`≥ 60` 分）未 `@` 普通消息**：仅进入固定容量 50 条的有界队列（`qq_group_queue`，超出淘汰最旧消息正文并保留去重键），绝不走即时直通；定时巡检严格按游标水位 `checked_through` 消费未处理消息并推进水位。
 
-- **Topic 软分轨与群聊人物/对象锚定**：基于引用关系、时间窗、显式 `@` 提及与话题连续性关联当前话题；通过事务外 NapCat 群成员名片缓存（5 分钟 TTL）与库内最新昵称，在主对话、群背景、主动开场与记忆提炼（独立 `message_context` 字段）中统一还原 `@对象`、`[回复 姓名]` 与 Bot `[你回复 姓名]`；直接 `@`/引用触发的主轨迹隔离无关群友，状态栏与画像标题显式锚定当前发言人，配合 L0 跨期情景摘要 `memory_episodes` 防止人物混淆与注意力稀释。
-- **提示词来源边界隔离**：主对话采用单一稳定 `system` 消息（激活人设核心、资料来源协议、RSI 风格规则、可用表情标签、场景规则、三档关系语气、L3 导航与会话摘要）+ 真实 `user`/`assistant` 历史 + 末尾隔离标注的 `turn_context`（L1/L2、管理员知识库、网页摘录、用户附件、运行状态栏）与当前用户消息，防外部素材注入指令。
+- **Topic 软分轨与群聊人物/对象锚定**：采用**入站四级静态归轨 + 回合严格防误并 + 主对话轨（`main`）与旁听背景轨（`group_ambient`）物理隔离**的多阶段分轨策略（完整流程与公式见第 2.4 节）。通过事务外 NapCat 群成员名片缓存（5 分钟 TTL）与库内最新昵称（同群同名追加 `·QQ后4位`），在主对话、群背景、主动开场与记忆提炼（独立 `message_context` 字段）中统一还原 `@对象`、`[回复 姓名]` 与 Bot `[你回复 姓名]`；直接 `@`/引用触发的主轨迹隔离无关群友，状态栏与画像标题显式锚定当前发言人，配合 L0 跨期情景摘要 `memory_episodes` 防止人物混淆与注意力稀释。
+- **提示词来源边界隔离**：主对话采用单一稳定 `system` 消息（激活人设核心、资料来源协议、RSI 风格规则、可用表情标签、场景规则、三档关系语气、L3 导航与会话摘要）+ 真实 `user`/`assistant` 历史 + 末尾隔离标注的 `turn_context`（L1/L2、管理员知识库、网页摘录、用户附件、运行状态栏、`<group_ambient>` 群聊背景）与当前用户消息，防外部素材注入指令。
+
+### 2.4 实时群聊对话话题分轨与双轨隔离策略
+
+针对 QQ 群聊常见的**多话题并发交叉、无关群友旁白插科打诨、跨长间隔引用旧消息接话以及多人同时发言导致人物归属错位**问题，LunarVow 将群聊上下文处理拆分为「入站静态归轨 → 回合并发合并防线 → 双轨历史召回（主对话轨 / 群聊背景轨）→ 下游协同与可观测性」四阶段流水线（核心实现位于 [internal/store/topics.go](../internal/store/topics.go)、[internal/store/chat.go](../internal/store/chat.go)、[internal/store/context.go](../internal/store/context.go) 与 [internal/store/social_context.go](../internal/store/social_context.go)）。
+
+```mermaid
+flowchart TD
+    In["群聊消息入站 (accept / dispatch)"] --> Lock["threads 行级锁串行化 + 准入校验"]
+    Lock --> Assign["assignTopic 四级静态归轨 (qq_topics / qq_topic_members)"]
+    Assign -->|"1. ReplyID 命中同群消息或 Bot 锚点"| R1["basis = reference (挂接 quoted_event_id / quoted_action_id)"]
+    Assign -->|"2. 群内 @ 他人 (3 分钟内有轨发言)"| R2["basis = mention"]
+    Assign -->|"3. 5 分钟内 Top5 话题打分 >= 0.40"| R3["basis = term_match / continuity"]
+    Assign -->|"4. 未命中或跨群引用"| R4["basis = start (新开 topic_id)"]
+    R1 --> Claim["ClaimTurn 回合领取\n(仅合并 3 seq / +-2s 同人 supplement)"]
+    R2 --> Claim
+    R3 --> Claim
+    R4 --> Claim
+    Claim --> Hist["readChatHistory SQL 粗筛 Top 48"]
+    Hist --> Topo["三类硬连接 (hard=true)\n5 层引用拓扑(穿冷表) / 5 分钟 @ 社交图 / 同人 120s"]
+    Topo --> Social["loadSocialContext 还原 @对象 / 回复摘要 / 同名后4位消歧"]
+    Social --> Gate{"mainGroupCandidate 主轨过滤"}
+    Gate -->|"按触发模式筛选主轨"| ReRank["Go 端 BM25 二次重排 (Top 16 / 9000B)\n直接 @ 隔离无关群友 / 巡检保留多人群像"]
+    Gate -->|"未入选主轨且近 10 分钟内"| Amb["groupAmbientRows (最多 8 条 / 120 字)"]
+    ReRank --> MainOut["主对话轨 (Track=main -> 真实 user/assistant 历史)"]
+    Amb --> AmbOut["群聊背景轨 (Track=background -> 末尾 <group_ambient> 不可信边界)"]
+```
+
+#### 阶段一：入站四级静态归轨与不变式（`assignTopic`）
+
+1. **准入与一次性锁定不变式**：
+   - 群聊真实 `@机器人`（文本或含 `image`/`mface`/`face` 媒体段）在 `dispatch()` 内调用 `assignTopic()`，同时清除同群更早 `qq_observed` 待回复标记并触发 `activateGroup()` 激活活跃参与窗口；高分群未 `@` 旁听消息（`m.Observed`，含文本或 `image`/`mface`，纯空文本 `face` 不入队列）同样在入站短事务内归轨并入 50 条 `qq_group_queue`，若命中引用 Bot 已确认回复（`quoted_action_id IS NOT NULL`）则同步激活群活跃窗口。
+   - 入站事务通过 `INSERT INTO threads ... ON CONFLICT DO UPDATE` 持有会话行级锁；`qq_topic_members` 以 `event_id` 为主键，一经写入永久固定，确保跨待处理排队、异步联网检索（`chat.lookup.v1`）与服务重启后话题归属不漂移。
+2. **四级优先级决策树**：
+
+| 优先级 | 归属类型（`basis`） | 判定条件与时间窗 | 数据库约束与兜底行为 |
+| :--- | :--- | :--- | :--- |
+| **1** | `reference` | `ReplyID != ""` 时，调用 `resolveTopicReference` 在同 `source_id` + `thread_id` 且 `e.seq < trigger.seq` 内检索 `qq_messages.platform_message_id` 与 Bot 已确认回复锚点 `message_anchors`（`outbox.status='confirmed'`） | 排除匿名消息、隐藏事件（`memory_hidden_events`）、未成功检索的非 `chat` 分配及歧义多行结果；若原消息尚无话题，先以 `ref.eventID` 补建 `start` 话题再挂接；跨群引用因 `thread_id` 不一致降级新开话题；表约束强制 `(basis='reference') = (quoted_event_id IS NOT NULL)` 及 `quoted_action_id` 必伴随 `quoted_event_id` |
+| **2** | `mention` | 群消息包含非 Bot 自身的 `at` 段时，在同群过去 **3 分钟**（`interval '3 minutes'`、`e.seq < trigger.seq`、未隐藏）查找被 `@` 群友最近一条已有 `topic_id` 的发言 | 按消息段顺序命中首个有效对象即并入其 `topic_id` |
+| **3** | `term_match` / `continuity` | 聚合过去 **5 分钟**（`interval '5 minutes'`）内最近活跃的最多 **5 个**话题（每话题截取前 240 字），计算多因子分数（门槛 `>= 0.40`） | `TopicScore = 0.45×overlap + 0.10×exp(-Δt_topic/180s) + 0.45×exp(-Δt_own/120s)`；`overlap` 由 `memory.TopicTerms` 提取归一化中文相邻双字与 ≥ 4 字符含字母词元（剔除“一下/什么/请问/谢谢/补充”等虚词）按 `shared / len(currentTerms)` 计算；命中且 `overlap > 0` 记 `term_match`，否则记 `continuity`（同人短时连贯补充） |
+| **4** | `start` | 以上均未命中 | 以当前 `event_id` 自身创建新 `qq_topics` 记录并记 `basis = 'start'`（Schema 枚举另预留 `'supplement'` 供同人显式补充合并契约） |
+
+#### 阶段二：回合领取并发合并防线（`ClaimTurn`）
+
+- 私聊允许同一说话人在同话题下连续合并最多 `12` 个 `seq` 的排队消息；**群聊严格收紧合并边界**，避免并发多人群聊消息被吞并成单次回复：
+  - 非主动、非联网回执的群 `@` 回合仅允许合并连续最多 **3** 个 `seq` 内、**同发言人**、**同非空 `topic_id`**、**`basis = 'supplement'`** 且接收时间差在 **`±2 秒`** 以内的后续待处理消息；普通同话题连发或不同群友发言保持独立回合处理。
+- 群聊待处理消息自带防积压过期回收：常规 `@` 触发消息超过 **180 秒**、旁听选中（`qq_observed`）消息超过 **120 秒** 自动退出待处理状态。
+
+#### 阶段三：主对话轨（`main`）与群聊背景轨（`group_ambient`）双轨拆分
+
+1. **三类硬连接拓扑构建（`readChatHistory`）**：
+   - 群聊默认热窗口为触发前 **10 分钟**，但进入以下任一硬连接集合的消息标记为 `hard = true`，且 **`topology` 成员直接穿透 10 分钟窗口限制**：
+     - **5 层引用拓扑树（`topology` 递归 CTE）**：从当前触发事件出发（`depth = 0`），沿 `qq_topic_members.quoted_event_id`、`qq_messages.reply_to_message_id` 与 Bot 已确认 `message_anchors` 向上递归溯源最多 **5 层**（`walk.depth < 5`）并带路径数组防环，自动穿透 `conversation_messages_cold` / `conversation_replies_cold` 冷归档表；
+     - **5 分钟显式 `@` 双向社交图（`social` CTE）**：纳入触发前 **5 分钟** 内所有 `@机器人` 的群消息，以及被当前触发消息 `@` 的群友（排除 Bot 自身）在同时间窗内的发言；
+     - **120 秒同发言人连贯窗**：当前触发者在最近 **120 秒** 内的同群发言。
+2. **两阶段排序与主轨硬过滤（`mainGroupCandidate`）**：
+   - **SQL 粗筛（Top 48）**：按「当前触发消息 > `topology` > `social` > 同发言人 120s > 综合分（`0.35*同话题 + 0.20*同发言人 + 0.25*exp(-Δt/900s) + 0.20*子串匹配`）」截取最多 48 条候选。
+   - **社会关系还原（`loadSocialContext`）**：事务外结合 NapCat 群名片缓存（5 分钟 TTL）与库内最新非匿名昵称（同群同名自动追加 `·QQ后4位` 消歧），还原 `@对象`、`[回复 姓名: "30字摘要"]`、Bot `[你回复 姓名]` 及表情/图片语义标注。
+   - **主轨硬过滤（`mainGroupCandidate`）**：按 `proactive || trigger || quoted || hard || sameTopic || sameActor` 准入。**直接 `@`/引用触发（`proactive=false`）时，与当前话题、当前发言人、引用拓扑及 `@` 社交图均无关的旁边群友发言会被彻底踢出主对话轨**；而高分群巡检旁听（`proactive=true`）保留近 10 分钟多人群像，供模型判断是否自然插话或输出「保持沉默」。
+   - **Go 端 BM25 二次重排与裁剪**：对主轨候选以 `retriever.KeywordScores`（归一化 `BM25 / (1 + BM25)`）替换 SQL 粗筛子串匹配项，按公式：
+
+     $$\text{MainTrackScore} = 0.35 \times \mathbb{I}[\text{同话题}] + 0.20 \times \mathbb{I}[\text{同发言人}] + 0.25 \times e^{-\frac{\Delta t}{900\text{s}}} + 0.20 \times \frac{\text{BM25}}{1+\text{BM25}}$$
+
+     按「触发消息 → `hard` → `MainTrackScore` 降序」截取最多 **16** 条，再按 `seq` 正序排列并受 **9000 字节**预算控制，以 `[发言人 HH:MM]: ...` 写入主对话历史（`Track = "main"`）。
+3. **旁听背景轨（`group_ambient`）物理隔离**：
+   - `groupAmbientRows` 选取同群近 **10 分钟**、截止水位 `greatest(t.Watermark, checked_through)` 内**未入选主对话轨**的最新 **8** 条非匿名、非负分、未隐藏消息（单条截断 120 字，同步经过 `renderSocial` 还原 `@`/`回复`），封装进 `<group_ambient source="group_recent" trust="untrusted">` 并置入 `AssembleChat` 末尾 `【群聊近期背景】`。
+   - 系统提示词（`prompt.Sources`）与背景结构强制将 `group_ambient` 与真实 `user`/`assistant` 主对话历史物理隔离，明确约束“仅用于感知旁听气氛，绝不把背景中他人言行归属到当前发言人”。
+
+#### 阶段四：冷话题回溯、人物锚定与下游闭环
+
+- **同话题冷历史回溯（`summarizeTopic`）**：在非主动私聊场景，当当前消息带有引用或命中回溯关键词（“上次/之前/前面/当时/后来/改到/原话/怎么说的/那次/那时/进展/还记得”）时，以 `coldBefore = hot.firstSeq` 从同一 `topic_id` 下读取早于热历史窗口的最多 **6** 条记录（含冷归档表，单条裁剪 140/240 字符），作为「较早的同话题摘录」注入 L2 记忆区，避免拉长主轨历史。
+- **人物与对象显式锚定**：`buildStatusBar` 注入当前发言人、关系档位、触发来源（`被 @` / `引用接话` / `群巡检主动旁听`）与 `socialDirection`（`@你` / `回复你` / `@他人` / `回复他人` / `群内公开发言`）；`AssembleChat` 将群聊 L3 画像标题锚定为 `【关于当前发言人·姓名】`；`memory_extract` 通过独立 `MessageContext` 与原消息后 10 分钟正序 `GroupActivity`（引用原消息标 `[回复原消息]`）保持人物指向无误。
+- **下游巡检、开场、情景打包与沙盒透视**：
+  - **高分群参与度打分（`inspectGroup` / `ScoreGroupCandidate`）**：延续 Bot 近 10 分钟刚参与的同 `topic_id`（`+25`）、引用 Bot 回复（`+45`）；若同 `topic_id` 或直接引用已出现有效非水回答（`groupQuestionAnswered`，`-40`）、引用他人非 Bot（`-35`）、点对点 `@` 他人（`-35`）或近 5 分钟非指向 Bot 消息呈现 A–B–A 交替互聊（`TwoPartyChatter`，`-20`）则大幅降权。
+  - **高分群主动开场（`qq_group_open`）**：由 `scheduledGroupBackground` 独立读取近 6 条群公开发言作为 `group_ambient`（无个人记忆召回），绝不入 `qq_group_queue` 或推进 `checked_through`。
+  - **L0 跨期情景与夜间压缩**：`RunEpisodeBatch` 按 `topic_id` 聚合同话题消息，当累积满 **8 条** 或 **≥ 2 条且最后发言静默超过 10 分钟** 时自动打包至 `memory_episodes`（群聊固定 `GROUP_ONLY` + `chat_shareable`，记录 `participant_ids`）；夜间压缩 `scopeItems` 联表 `qq_topic_members` 携带 `topic_id` 生成 `topic_summaries`。
+  - **召回沙盒全链路诊断**：管理台「记忆空间 → 召回沙盒」通过 `DiagnoseRecall` 复现真实主轨与背景轨查询，在 `l0_hot` 中逐条展示 `主对话轨 (main)` / `群聊背景 (background)`、`topic_id` 与 `拓扑链 (in_topology)` 命中标记。
 
 ---
 
@@ -96,7 +172,7 @@ flowchart LR
 针对 `≥ 60` 分且未静默的高分群，采用 **「巡检等待间隔（`next_check_at`）↔ 活跃参与回复窗口（`active_until`）」双态节奏**（60–100 分时间曲线、微防抖秒数与参与度门槛支持面板热调）：
 
 - 被真实 `@`、群友引用回复 Bot 消息或巡检间隔到期后进入活跃窗口。
-- 窗口内对游标水位之后的未处理消息执行微防抖聚批 + 纯 Go 多维参与度打分（熟人好友加权、引用接话加权、兴趣命中加权、已有明确回答或他人点对点互 `@` / 引用他人 / 二人交替互聊软降权、近期发言密度动态软衰减，不设单窗口固定回复条数硬上限）。
+- 窗口内对游标水位之后的未处理消息执行微防抖聚批 + 纯 Go 多维参与度打分（熟人好友加权、引用 Bot 回复 `+45`、延续 Bot 近 10 分钟同 `topic_id` `+25`、兴趣命中加权；同话题或直接引用已有有效回答 `groupQuestionAnswered -40`、他人点对点互 `@ -35`、引用他人 `-35`、A–B–A 二人交替互聊 `TwoPartyChatter -20`、近期发言密度动态软衰减，不设单窗口固定回复条数硬上限）。
 - 达标候选带多人群像上下文交由 `chat` 模型自主决定自然接话或输出精确「保持沉默」。
 
 ### 3.3 统一主动聊天与自驱唤醒体系（私聊 + 群聊）
