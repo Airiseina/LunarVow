@@ -198,35 +198,64 @@ func (w Worker) withImages(ctx context.Context, ledger *store.QQStore, t *store.
 	if err != nil || len(images) == 0 {
 		return input
 	}
+	return w.prepareImages(ctx, t, input, active, images, ledger.KnownChatSticker)
+}
+
+func (w Worker) prepareImages(ctx context.Context, t *store.Turn, input []model.Message, active func(context.Context) bool, images []store.ChatImage,
+	knownSticker func(context.Context, string, qq.Segment, []byte) (bool, []string, error)) []model.Message {
 	byEvent := make(map[string][]string)
 	labels := make(map[string][]string)
-	for _, image := range images {
+	remaining := store.MaxChatVisionTurnBytes
+	for _, image := range images[:min(3, len(images))] {
 		if w.Download == nil || !active(ctx) {
 			break
 		}
-		call, cancel := context.WithTimeout(ctx, 20*time.Second)
-		raw, err := w.Download(call, image.Reference)
-		cancel()
-		if err != nil {
-			continue
+		// Raw bytes live only inside this call and are released before downloading
+		// the next image. The maps retain only compact data URLs.
+		data, label, err := w.prepareImage(ctx, t, image, remaining, knownSticker)
+		if err == nil {
+			byEvent[image.Event] = append(byEvent[image.Event], data)
+			labels[image.Event] = append(labels[image.Event], label)
+			encoded := data[strings.IndexByte(data, ',')+1:]
+			remaining -= len(encoded)/4*3 - (len(encoded) - len(strings.TrimRight(encoded, "=")))
 		}
-		known, tags, _ := ledger.KnownChatSticker(ctx, t.Thread, image.Source, raw)
-		kind := image.Kind
-		if sticker.ClassifyMedia(image.Source, raw, known) == "sticker" {
-			kind = "sticker"
-		}
-		if kind == "sticker" {
-			t.UserSentSticker = true
-		}
-		label := sticker.MediaLabel(kind, image.Summary)
-		if len(tags) == 0 {
-			tags = image.KnownTags
-		}
-		if kind == "sticker" && len(tags) > 0 {
-			label += "（已知标签：" + strings.Join(tags, "、") + "）"
-		}
-		addChatImage(byEvent, labels, image.Event, raw, label)
 	}
+	out := attachChatImages(input, byEvent, labels)
+	if len(byEvent) == 0 {
+		out = append(out, model.RuntimeMessage("当前消息带有图片，但这次未能读取图片内容。"))
+	}
+	return withStickerTurnHint(t, out)
+}
+
+func (w Worker) prepareImage(ctx context.Context, t *store.Turn, image store.ChatImage, remaining int,
+	knownSticker func(context.Context, string, qq.Segment, []byte) (bool, []string, error)) (string, string, error) {
+	call, cancel := context.WithTimeout(ctx, 20*time.Second)
+	raw, err := w.Download(call, image.Reference)
+	cancel()
+	if err != nil {
+		return "", "", err
+	}
+	known, tags, _ := knownSticker(ctx, t.Thread, image.Source, raw)
+	kind := image.Kind
+	if sticker.ClassifyMedia(image.Source, raw, known) == "sticker" {
+		kind = "sticker"
+	}
+	if kind == "sticker" {
+		t.UserSentSticker = true
+	}
+	label := sticker.MediaLabel(kind, image.Summary)
+	if len(tags) == 0 {
+		tags = image.KnownTags
+	}
+	if kind == "sticker" && len(tags) > 0 {
+		label += "（已知标签：" + strings.Join(tags, "、") + "）"
+	}
+	data, err := store.PrepareChatVisionImage(ctx, raw, remaining)
+	raw = nil
+	return data, label, err
+}
+
+func attachChatImages(input []model.Message, byEvent, labels map[string][]string) []model.Message {
 	var out []model.Message
 	for _, m := range input {
 		data := byEvent[m.EventID]
@@ -241,10 +270,7 @@ func (w Worker) withImages(ctx context.Context, ledger *store.QQStore, t *store.
 		m.Images = append([]string(nil), data[1:]...)
 		out = append(out, m)
 	}
-	if len(byEvent) == 0 {
-		out = append(out, model.RuntimeMessage("当前消息带有图片，但这次未能读取图片内容。"))
-	}
-	return withStickerTurnHint(t, out)
+	return out
 }
 
 func addChatImage(byEvent, labels map[string][]string, event string, raw []byte, label string) {

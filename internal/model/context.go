@@ -55,6 +55,22 @@ func AssembleChat(p prompt.Persona, style string, input []Message) []Message {
 			continue
 		}
 		if m.Role == "user" || m.Role == "assistant" {
+			if m.Kind == "group_transcript" {
+				// Preserve per-event image attachment while rendering the observed
+				// group as a single third-person record, without assistant turns.
+				m.Role, m.Speaker = "user", ""
+				if len(dialogue) > 0 && dialogue[len(dialogue)-1].Kind == "group_transcript" {
+					block := &dialogue[len(dialogue)-1]
+					block.Text += "\n" + m.Text
+					if m.ImageData != "" {
+						block.Images = append(block.Images, m.ImageData)
+					}
+					block.Images = append(block.Images, m.Images...)
+				} else {
+					dialogue = append(dialogue, m)
+				}
+				continue
+			}
 			m.Kind = "dialogue"
 			dialogue = append(dialogue, m)
 		}

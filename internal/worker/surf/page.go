@@ -181,11 +181,18 @@ func DownloadImage(ctx context.Context, raw string) ([]byte, error) {
 
 // DownloadMedia downloads a public image suitable for stickers or avatars while preserving GIF/WebP bytes.
 func DownloadMedia(ctx context.Context, raw, referer string) ([]byte, error) {
-	data, e := downloadRawImage(ctx, raw, referer, 4<<20)
+	return DownloadMediaWithLimit(ctx, raw, referer, 4<<20)
+}
+
+func DownloadMediaWithLimit(ctx context.Context, raw, referer string, limit int64) ([]byte, error) {
+	if limit <= 0 || limit == 1<<63-1 {
+		return nil, errors.New("invalid image limit")
+	}
+	data, e := downloadRawImage(ctx, raw, referer, limit)
 	if e != nil {
 		return nil, e
 	}
-	if e = ValidateMediaImage(data); e != nil {
+	if e = validateMediaImage(data, limit); e != nil {
 		return nil, e
 	}
 	return data, nil
@@ -217,6 +224,9 @@ func downloadRawImage(ctx context.Context, raw, referer string, maxBytes int64) 
 	if resp.StatusCode != 200 {
 		return nil, errors.New("http " + resp.Status)
 	}
+	if resp.ContentLength > maxBytes {
+		return nil, errors.New("image too large")
+	}
 	data, e := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if e != nil {
 		return nil, e
@@ -228,7 +238,11 @@ func downloadRawImage(ctx context.Context, raw, referer string, maxBytes int64) 
 }
 
 func ValidateMediaImage(data []byte) error {
-	if len(data) > 4<<20 {
+	return validateMediaImage(data, 4<<20)
+}
+
+func validateMediaImage(data []byte, limit int64) error {
+	if int64(len(data)) > limit {
 		return errors.New("image too large")
 	}
 	switch http.DetectContentType(data) {

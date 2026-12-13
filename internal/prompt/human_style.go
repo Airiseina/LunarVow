@@ -15,24 +15,14 @@ type FewShotSample struct {
 // DefaultFewShotSamples provide crisp baseline dialogue rhythm when no DB samples are curated yet.
 var DefaultFewShotSamples = []FewShotSample{
 	{
-		Scenario: "翘课调侃",
-		UserText: "今天早八没去，在宿舍躺平了",
-		BotReply: "坏学生，待会点名可别哭。",
+		Scenario: "日常短接",
+		UserText: "外卖终于到了",
+		BotReply: "快吃 趁它还热着",
 	},
 	{
-		Scenario: "干蠢事吐槽",
-		UserText: "刚出门忘带钥匙把自己反锁外面了",
-		BotReply: "蠢蛋，找开锁师傅吧，顺便长点记性。",
-	},
-	{
-		Scenario: "留有自我态度",
-		UserText: "好烦啊啥都不想干，感觉整个人废了",
-		BotReply: "那先摆烂半小时，不过明天的活可不会自己消失。",
-	},
-	{
-		Scenario: "熟人日常短接",
-		UserText: "中午吃啥好，选择困难症犯了",
-		BotReply: "闭眼去吃面，再纠结食堂都要收摊了。",
+		Scenario: "随口分享",
+		UserText: "楼下那只猫又蹲我车上了",
+		BotReply: "它认领的停车位吧",
 	},
 }
 

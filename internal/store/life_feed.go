@@ -89,10 +89,10 @@ func (s ExternalPlugins) AddLifeFeed(ctx context.Context, id string, f LifeFeed)
 		return 0, false, ErrPluginDisabled
 	}
 	var fid int64
-	err = tx.QueryRow(ctx, `INSERT INTO bot_life_feeds(source_id,origin,plugin_id,idempotency_key,kind,title,url,raw_text,raw_meta,images,trigger_event,occurred_at) VALUES($1,'plugin',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING RETURNING id`, s.SourceID, id, f.IdempotencyKey, f.Kind, f.Title, f.URL, f.Text, f.Meta, f.Images, f.TriggerEvent, f.OccurredAt).Scan(&fid)
+	err = tx.QueryRow(ctx, `INSERT INTO bot_life_feeds(source_id,origin,plugin_id,idempotency_key,kind,title,url,raw_text,raw_meta,images,trigger_event,occurred_at,canonical_url) VALUES($1,'plugin',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING RETURNING id`, s.SourceID, id, f.IdempotencyKey, f.Kind, f.Title, f.URL, f.Text, f.Meta, f.Images, f.TriggerEvent, f.OccurredAt, CanonicalFeedURL(f.URL)).Scan(&fid)
 	duplicate := errors.Is(err, pgx.ErrNoRows)
 	if duplicate {
-		err = tx.QueryRow(ctx, `SELECT id FROM bot_life_feeds WHERE source_id=$1 AND plugin_id=$2 AND origin='plugin' AND idempotency_key=$3`, s.SourceID, id, f.IdempotencyKey).Scan(&fid)
+		err = tx.QueryRow(ctx, `SELECT id FROM bot_life_feeds WHERE source_id=$1 AND ((plugin_id=$2 AND origin='plugin' AND idempotency_key=$3) OR (canonical_url=$4 AND $4<>'')) ORDER BY id LIMIT 1`, s.SourceID, id, f.IdempotencyKey, CanonicalFeedURL(f.URL)).Scan(&fid)
 	}
 	if err != nil {
 		return 0, false, err

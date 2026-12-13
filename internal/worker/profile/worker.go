@@ -225,6 +225,14 @@ func (w Worker) execute(ctx context.Context, a Action) error {
 				return w.finish(ctx, a, "failed", "decision_failed", false)
 			}
 
+			if a.Action == "send_qzone_msg" && decision.Action == a.Action && decision.FeedID > 0 {
+				for _, f := range material.Feeds {
+					if f.ID == decision.FeedID {
+						a.FeedID = f.ID
+						break
+					}
+				}
+			}
 			if a.Action == "qzone_interact" {
 				var feed napcat.QzoneFeed
 				_ = json.Unmarshal(a.Params, &feed)

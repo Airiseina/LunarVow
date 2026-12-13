@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"lunarvow/internal/calendar"
 	"lunarvow/internal/diagnostics"
 	"lunarvow/internal/model"
 	"lunarvow/internal/napcat"
@@ -35,6 +36,8 @@ import (
 )
 
 type Runtime struct {
+	WeatherCity     string
+	RSSURLs         []string
 	ExternalPlugins *pluginhost.ExternalService
 	Signals         *BackgroundSignals
 	Client          *napcat.Client
@@ -71,6 +74,9 @@ func (r Runtime) Run(ctx context.Context) {
 			ledger, _ = store.OpenQQ(attempt, r.Pool, r.Policy.Account)
 			if ledger != nil {
 				ledger.AdminID = r.AdminID
+				ledger.WeatherCity = r.WeatherCity
+				ledger.Weather = &calendar.Weather{}
+				ledger.OnGroupWake = r.Signals.WakeGroups
 				ledger.Memory = r.Memory
 				ledger.Blobs = r.Blobs
 				ledger.RSI = r.RSI
@@ -194,13 +200,13 @@ func (r Runtime) Run(ctx context.Context) {
 			}
 			scheduler.RunLifeFeed(ctx, store.ExternalPlugins{Pool: r.Pool, SourceID: ledger.SourceID, AdminID: r.AdminID}, summarize, r.Log, r.Signals.LifeFeed)
 		}()
-		participation := scheduler.Participation{Ledger: ledger, Policy: r.Policy, Client: r.Client, Log: r.Log}
+		participation := scheduler.Participation{Ledger: ledger, Policy: r.Policy, Client: r.Client, Log: r.Log, GroupWake: r.Signals.Groups}
 		for _, run := range []func(context.Context){participation.Schedules, participation.GroupOpen, participation.CalendarScan, func(c context.Context) {
 			var pullSources scheduler.SurfPlugins
 			if r.ExternalPlugins != nil {
 				pullSources = r.ExternalPlugins
 			}
-			scheduler.RunSurf(c, ledger, surf.Worker{Lookup: r.Lookup, Queries: r.Chat.SurfQueries}, r.Log, scheduler.SurfSignals{Manual: r.Signals.Surf, LifeFeed: r.Signals.WakeLifeFeed, Plugins: pullSources, TagSticker: r.Chat.StickerTag, ReviewAvatar: r.Chat.ReviewProfileAvatar})
+			scheduler.RunSurf(c, ledger, surf.Worker{RSSURLs: r.RSSURLs, RSS: &surf.RSSFetcher{}, Lookup: r.Lookup, Queries: r.Chat.SurfQueries}, r.Log, scheduler.SurfSignals{Manual: r.Signals.Surf, LifeFeed: r.Signals.WakeLifeFeed, Plugins: pullSources, TagSticker: r.Chat.StickerTag, ReviewAvatar: r.Chat.ReviewProfileAvatar})
 		}} {
 			done := make(chan struct{})
 			chatDone = append(chatDone, done)
@@ -286,11 +292,17 @@ func (r Runtime) Run(ctx context.Context) {
 		defer cancel()
 		var response napcat.Response
 		if json.Unmarshal(raw, &response) == nil && strings.HasPrefix(response.Echo, "action:") {
-			id := strings.TrimPrefix(response.Echo, "action:")
-			if !validUUID(id) {
+			id, part, ok := parseActionEcho(response.Echo)
+			if !ok {
 				return nil
 			}
 			state, code, receipt := response.Outcome()
+			if part {
+				if state == "confirmed" {
+					return ledger.RecordBubbleReceipt(attempt, id, receipt)
+				}
+				return nil
+			}
 			return ledger.Finish(attempt, id, 0, state, code, receipt)
 		}
 		_, err := ingress.Invoke(attempt, raw)
@@ -479,7 +491,7 @@ func (r Runtime) chatLoop(ctx context.Context, ledger *store.QQStore, allowProac
 	defer imageClient.CloseIdleConnections()
 	generator := chat.Worker{ReadFile: r.Client.TextFile, Gateway: r.Chat, Policy: r.Policy, Friends: r.Client.FriendIDs, GroupNames: r.Client.GroupNames, Log: r.Log, RSI: r.RSI,
 		Download: func(ctx context.Context, ref qq.Segment) ([]byte, error) {
-			return sticker.Download(ctx, imageClient, ref, r.Client.ImageURL)
+			return sticker.DownloadWithLimit(ctx, imageClient, ref, r.Client.ImageURL, sticker.MaxChatImageBytes)
 		}}
 	for ctx.Err() == nil {
 		db, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -537,6 +549,7 @@ func (r Runtime) sendLoop(ctx context.Context, ledger *store.QQStore) {
 		decoder := json.NewDecoder(strings.NewReader(string(delivery.Payload)))
 		decoder.UseNumber()
 		state, code, receipt := "not_sent", "invalid_payload", ""
+		var receipts []string
 		friend := true
 		if delivery.Proactive == "dm" && delivery.ExpiresAt != nil && time.Now().Before(*delivery.ExpiresAt) {
 			read, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -612,12 +625,12 @@ func (r Runtime) sendLoop(ctx context.Context, ledger *store.QQStore) {
 				part++
 				return r.Client.Send(call, operation, payload, echo)
 			}
-			state, code, receipt = sendDeliveryBubbles(send, delivery, params, mediaSegment, sendPart, pause, markMedia, r.Log)
+			state, code, receipt, receipts = sendDeliveryBubbles(send, delivery, params, mediaSegment, sendPart, pause, markMedia, r.Log)
 			cancel()
 		}
 		// Persist uncertainty even during shutdown; the process is allowed 12 s in Compose.
 		finishCtx, finishCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		err = ledger.Finish(finishCtx, delivery.ActionID, delivery.Fence, state, code, receipt)
+		err = ledger.Finish(finishCtx, delivery.ActionID, delivery.Fence, state, code, receipt, receipts...)
 		finishCancel()
 		if err != nil {
 			r.Log.Warn("QQ 发送结果保存失败", "code", "database_unavailable")

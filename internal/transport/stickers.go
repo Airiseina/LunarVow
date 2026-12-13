@@ -90,8 +90,8 @@ func registerStickers(admin *gin.RouterGroup, library *store.Library) {
 				return
 			}
 			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, store.MaxStickerBytes+(64<<10))
-			if err := c.Request.ParseMultipartForm(store.MaxStickerBytes); err != nil {
-				c.String(http.StatusBadRequest, "请选择不超过 5 MiB 的图片。")
+			if err := c.Request.ParseMultipartForm(store.MaxStickerBytes + (64 << 10)); err != nil {
+				c.String(http.StatusBadRequest, "请选择不超过 10 MiB 的图片。")
 				return
 			}
 			defer c.Request.MultipartForm.RemoveAll()
@@ -125,9 +125,11 @@ func registerStickers(admin *gin.RouterGroup, library *store.Library) {
 			if fileErr == nil {
 				defer file.Close()
 				raw, readErr := io.ReadAll(io.LimitReader(file, store.MaxStickerBytes+1))
-				if readErr == nil {
-					err = library.ImportSticker(ctx, form.Get("kind"), target, form.Get("tag"), raw, true, form.Get("description"))
+				if readErr != nil || len(raw) > store.MaxStickerBytes {
+					c.String(http.StatusBadRequest, "请选择不超过 10 MiB 的图片。")
+					return
 				}
+				err = library.ImportSticker(ctx, form.Get("kind"), target, form.Get("tag"), raw, true, form.Get("description"))
 			}
 		}
 		if err != nil {

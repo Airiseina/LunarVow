@@ -251,15 +251,15 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	options := transport.Options{
 		SendMediaEnabled: cfg.QQ.SendMedia,
 		Search:           searches,
-		Models:    &transport.ModelAdmin{Store: modelStore, Gateway: gateway, Providers: names, Sources: providerStore},
-		Tasks:     &store.Tasks{Pool: pool},
-		Library:   &store.Library{Pool: pool, Account: cfg.QQ.AccountID, Blobs: blobs, Memory: mem},
-		Relations: &store.Relations{Pool: pool, Account: cfg.QQ.AccountID, QQAdminID: cfg.QQ.AdminID},
-		Plugins:   plugins,
-		RSI:       rsiService,
-		Personas:  personaStore,
-		Trace:     ring,
-		Console:   &store.Console{Pool: pool, Account: cfg.QQ.AccountID, AdminID: cfg.QQ.AdminID, RSI: rsiService, Memory: mem, Blobs: blobs},
+		Models:           &transport.ModelAdmin{Store: modelStore, Gateway: gateway, Providers: names, Sources: providerStore},
+		Tasks:            &store.Tasks{Pool: pool},
+		Library:          &store.Library{Pool: pool, Account: cfg.QQ.AccountID, Blobs: blobs, Memory: mem},
+		Relations:        &store.Relations{Pool: pool, Account: cfg.QQ.AccountID, QQAdminID: cfg.QQ.AdminID},
+		Plugins:          plugins,
+		RSI:              rsiService,
+		Personas:         personaStore,
+		Trace:            ring,
+		Console:          &store.Console{Pool: pool, Account: cfg.QQ.AccountID, AdminID: cfg.QQ.AdminID, RSI: rsiService, Memory: mem, Blobs: blobs},
 	}
 	options.HarvestFeedImages = func(c context.Context, feedID int64) (store.SurfImageHarvestReport, error) {
 		ledger, err := options.Console.Ledger(c)
@@ -347,7 +347,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		qqDone := make(chan struct{})
 		go func() {
 			defer close(qqDone)
-			qqruntime.Runtime{
+			qqruntime.Runtime{WeatherCity: cfg.QQ.WeatherCity, RSSURLs: cfg.Surf.RSSURLs,
 				Client: qqClient, Pool: pool, Policy: policy, Log: log, Chat: gateway, Lookup: lookup, Memory: mem,
 				AdminID: cfg.QQ.AdminID, RSI: rsiService, Blobs: blobs, Signals: background, ExternalPlugins: options.ExternalPlugins,
 			}.Run(qqCtx)

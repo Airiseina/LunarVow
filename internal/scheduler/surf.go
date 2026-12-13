@@ -19,12 +19,15 @@ type SurfSignals struct {
 }
 
 func RunSurf(ctx context.Context, s *store.QQStore, w surf.Worker, log *slog.Logger, signals ...SurfSignals) {
+	if len(w.RSSURLs) > 0 && w.RSS == nil {
+		w.RSS = &surf.RSSFetcher{}
+	}
 	var signal SurfSignals
 	if len(signals) > 0 {
 		signal = signals[0]
 	}
 	repeatWake(ctx, 30*time.Second, signal.Manual, func(manual bool) {
-		if w.Lookup == nil && signal.Plugins == nil {
+		if w.Lookup == nil && len(w.RSSURLs) == 0 && signal.Plugins == nil {
 			if manual {
 				log.Warn("自主上网未执行", "code", "surf_unavailable", "reason", "search_unconfigured")
 			}

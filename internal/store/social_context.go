@@ -17,19 +17,44 @@ type socialContext struct {
 	Account                               string
 }
 
-func displayMember(names map[string]string, id string) string {
-	if name := qq.CleanName(names[id]); name != "" {
+func displayMember(names map[string]string, id string, fallback ...string) string {
+	name := qq.CleanName(names[id])
+	if name == "" && len(fallback) > 0 {
+		name = qq.CleanName(fallback[0])
+	}
+	if name != "" {
+		for other, value := range names {
+			if other != id && qq.CleanName(value) == name {
+				return name + "·" + memberSuffix(id)
+			}
+		}
 		return name
 	}
+	return "群友·" + memberSuffix(id)
+}
+
+func memberSuffix(id string) string {
 	r := []rune(id)
-	return "群友·" + string(r[max(0, len(r)-4):])
+	return string(r[max(0, len(r)-4):])
 }
 
 func botName(names map[string]string, account string) string {
 	if name := qq.CleanName(names[account]); name != "" {
-		return name
+		return displayMember(names, account)
 	}
 	return "星奈"
+}
+
+func addressedToBot(c socialContext) bool {
+	if c.QuoteBot {
+		return true
+	}
+	for _, seg := range c.Segments {
+		if seg.Type == "at" && qq.NormalizeMention(seg.Data["qq"]) == c.Account {
+			return true
+		}
+	}
+	return false
 }
 
 // renderSocial is shared by dialogue, ambient context and extraction input.
@@ -46,13 +71,13 @@ func renderSocial(body string, c socialContext, group bool) string {
 			if !group {
 				continue
 			}
-			id := seg.Data["qq"]
+			id := qq.NormalizeMention(seg.Data["qq"])
 			if id == c.Account {
 				mentions = append(mentions, "@你("+botName(c.Names, c.Account)+")")
 			} else if id == "all" {
 				mentions = append(mentions, "@全体成员")
 			} else if qq.ID(id).Positive() {
-				mentions = append(mentions, "@"+displayMember(c.Names, id))
+				mentions = append(mentions, "@"+displayMember(c.Names, id, seg.Data["name"]))
 			}
 		}
 	}
@@ -83,13 +108,13 @@ func socialDirection(c socialContext) string {
 		if seg.Type != "at" {
 			continue
 		}
-		id := seg.Data["qq"]
+		id := qq.NormalizeMention(seg.Data["qq"])
 		if id == c.Account {
 			directions = append(directions, "@你")
 		} else if id == "all" {
 			directions = append(directions, "@全体成员")
 		} else if qq.ID(id).Positive() {
-			directions = append(directions, "@"+displayMember(c.Names, id))
+			directions = append(directions, "@"+displayMember(c.Names, id, seg.Data["name"]))
 		}
 	}
 	if c.Quoted {
@@ -147,7 +172,9 @@ func loadSocialContext(ctx context.Context, q memoryReader, source, thread, acco
  SELECT true,$4::text,left(coalesce(cold.segments#>>'{0,data,text}',o.payload#>>'{message,0,data,text}',''),120)
  FROM actions a JOIN outbox o ON o.action_id=a.id LEFT JOIN conversation_replies_cold cold ON cold.action_id=a.id
  WHERE a.source_id=$1 AND a.thread_id=$2 AND o.status='confirmed'
- AND (a.id=tm.quoted_action_id OR o.platform_message_id=q.reply_to_message_id)
+ AND (a.id=tm.quoted_action_id OR EXISTS(SELECT FROM message_anchors anchor
+  WHERE anchor.source_id=$1 AND anchor.thread_id=$2 AND anchor.platform_message_id=q.reply_to_message_id
+  AND anchor.action_id=a.id) OR o.platform_message_id=q.reply_to_message_id)
  AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=a.event_id)
  ) refs ORDER BY bot DESC LIMIT 1
  ) ref ON true
@@ -167,14 +194,28 @@ func loadSocialContext(ctx context.Context, q memoryReader, source, thread, acco
 		if err = json.Unmarshal(raw, &c.Segments); err != nil {
 			return nil, err
 		}
-		if c.Speaker == "" {
-			c.Speaker = displayMember(names, c.Actor)
-		}
 		result[id] = c
 	}
 	rows.Close()
 	if rows.Err() != nil {
 		return nil, rows.Err()
+	}
+	// Protocol names are only a display fallback, after roster and actual speech.
+	for _, c := range result {
+		for _, seg := range c.Segments {
+			id := qq.NormalizeMention(seg.Data["qq"])
+			if seg.Type == "at" && qq.ID(id).Positive() && names[id] == "" {
+				if name := qq.CleanName(seg.Data["name"]); name != "" {
+					names[id] = name
+				}
+			}
+		}
+	}
+	for id, c := range result {
+		if c.Speaker != "匿名群友" {
+			c.Speaker = displayMember(names, c.Actor, c.Speaker)
+		}
+		result[id] = c
 	}
 	var keys []string
 	for _, c := range result {

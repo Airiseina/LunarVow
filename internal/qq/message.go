@@ -184,7 +184,7 @@ func (p Policy) Normalize(raw []byte) (m Message, reason string) {
 	for _, part := range parts {
 		s := Segment{Type: part.Type, Data: map[string]string{}}
 		// Keep only protocol fields needed for context and future media inspection.
-		keys := map[string][]string{"text": {"text"}, "at": {"qq"}, "reply": {"id"}, "image": {"file", "file_id", "url", "sub_type", "type", "emoji_id", "emoji_package_id", "key", "summary"}, "file": {"id", "file_id", "name", "size"}, "face": {"id"}, "mface": {"emoji_id", "emoji_package_id", "key", "url", "summary"}}
+		keys := map[string][]string{"text": {"text"}, "at": {"qq", "name"}, "reply": {"id"}, "image": {"file", "file_id", "url", "sub_type", "type", "emoji_id", "emoji_package_id", "key", "summary"}, "file": {"id", "file_id", "name", "size"}, "face": {"id"}, "mface": {"emoji_id", "emoji_package_id", "key", "url", "summary"}}
 		for _, k := range keys[part.Type] {
 			raw, ok := part.Data[k]
 			if !ok {
@@ -206,8 +206,12 @@ func (p Policy) Normalize(raw []byte) (m Message, reason string) {
 		if part.Type == "file" {
 			text.WriteString(" [文件：" + CleanName(s.Data["name"]) + "] ")
 		}
-		if part.Type == "at" && s.Data["qq"] == p.Account {
-			m.Mentioned = true
+		if part.Type == "at" {
+			s.Data["qq"] = NormalizeMention(s.Data["qq"])
+			s.Data["name"] = CleanName(s.Data["name"])
+			if s.Data["qq"] == p.Account {
+				m.Mentioned = true
+			}
 		}
 		if part.Type == "reply" && m.ReplyID == "" {
 			var id ID
@@ -232,6 +236,23 @@ func (p Policy) Normalize(raw []byte) (m Message, reason string) {
 	sum := sha256.Sum256([]byte(m.ThreadKey + ":message:" + m.MessageID))
 	m.DedupKey = hex.EncodeToString(sum[:])
 	return m, ""
+}
+
+// NormalizeMention accepts only all or a positive decimal QQ number.
+// Display names never participate in admission or identity checks.
+func NormalizeMention(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "all" {
+		return value
+	}
+	if value == "" || strings.IndexFunc(value, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+		return ""
+	}
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || n <= 0 {
+		return ""
+	}
+	return strconv.FormatInt(n, 10)
 }
 
 func CleanName(name string) string {

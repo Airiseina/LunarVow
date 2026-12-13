@@ -465,20 +465,24 @@ func (s *QQStore) ProfileMaterial(ctx context.Context, target string) (m profile
 	if err != nil {
 		return m, err
 	}
-	rows, err = s.Pool.Query(ctx, `SELECT left(f.summary||' '||f.impression,600),
+	rows, err = s.Pool.Query(ctx, `SELECT f.id,f.title,f.url,f.summary,f.impression,left(f.summary||' '||f.impression,600),
  ARRAY(SELECT image FROM jsonb_array_elements_text(f.images) AS images(image))
- FROM bot_life_feeds f WHERE f.source_id=$1 AND f.state='ready' AND f.interest_score>=7 ORDER BY f.summarized_at DESC LIMIT (SELECT profile_context_limit FROM life_feed_config)`, s.SourceID)
+ FROM bot_life_feeds f WHERE f.source_id=$1 AND f.state='ready' AND f.interest_score>=7 AND NOT EXISTS(SELECT FROM bot_feed_deliveries d WHERE d.source_id=f.source_id AND d.feed_id=f.id AND d.channel_kind='qzone') ORDER BY f.summarized_at DESC LIMIT (SELECT profile_context_limit FROM life_feed_config)`, s.SourceID)
 	if err != nil {
 		return m, err
 	}
 	for rows.Next() {
 		var text string
 		var imgs []string
-		if err = rows.Scan(&text, &imgs); err != nil {
+		var feed profile.FeedMaterial
+		if err = rows.Scan(&feed.ID, &feed.Title, &feed.URL, &feed.Summary, &feed.Impression, &text, &imgs); err != nil {
 			rows.Close()
 			return m, err
 		}
-		m.Self = append(m.Self, text)
+		if !PublicFeedURL(feed.URL) {
+			feed.URL = ""
+		}
+		m.Feeds = append(m.Feeds, feed)
 		for _, img := range imgs {
 			m.ImageHints[img] = text
 		}
@@ -491,7 +495,7 @@ func (s *QQStore) ProfileMaterial(ctx context.Context, target string) (m profile
 	}
 	rows, err = s.Pool.Query(ctx, `SELECT subject,left(fact_key||': '||full_body,600),id,revision FROM memory_fact_contents m WHERE source_id=$1 AND active AND external_allowed AND visibility_level='chat_shareable'
  AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=m.source_event_id)
- AND ((subject='bot_self' AND visibility='BOT_PUBLIC') OR (subject=$2 AND $2<>'' AND visibility IN ('PRIVATE','GROUP_ONLY') AND `+admittedMemoryFact+`
+ AND ((subject='bot_self' AND visibility='BOT_PUBLIC' AND NOT EXISTS(SELECT FROM bot_life_feeds f JOIN bot_feed_deliveries d ON d.feed_id=f.id AND d.source_id=f.source_id AND d.channel_kind='qzone' WHERE f.promoted_memory_id=m.id AND f.source_id=m.source_id)) OR (subject=$2 AND $2<>'' AND visibility IN ('PRIVATE','GROUP_ONLY') AND `+admittedMemoryFact+`
  AND EXISTS(SELECT FROM qq_relations r WHERE r.source_id=$1 AND r.actor_id=$2 AND r.score>=60))) ORDER BY valid_from DESC LIMIT 20`, s.SourceID, target)
 	if err != nil {
 		return m, err
@@ -545,6 +549,7 @@ func (s *QQStore) ProfileMaterial(ctx context.Context, target string) (m profile
 	if e != nil {
 		return m, e
 	}
+	m.LifeState = s.publicLifeState(ctx, time.Now())
 	return m, nil
 }
 func (s *QQStore) ProfileMaterialCurrent(ctx context.Context, versions []profile.FactVersion) (bool, error) {
@@ -722,6 +727,11 @@ func (s *QQStore) FinishProfile(ctx context.Context, a profile.Action, state, co
 	tag, err := tx.Exec(ctx, `UPDATE bot_profile_actions SET state=$3,error_code=$4,error_text=$4,done_at=$5,payload_summary=CASE WHEN $6<>'' AND action IN ('get_qzone_feeds','set_qq_avatar') THEN $6 ELSE payload_summary END WHERE id=$1 AND source_id=$2 AND state='running'`, a.ID, s.SourceID, state, code, now, a.Summary)
 	if err != nil || tag.RowsAffected() == 0 {
 		return false, err
+	}
+	if state == "done" && a.Action == "send_qzone_msg" && a.FeedID > 0 {
+		if _, err = tx.Exec(ctx, `INSERT INTO bot_feed_deliveries(source_id,feed_id,channel_kind,target_id,delivered_at) SELECT $1,id,'qzone','bot_self',$3 FROM bot_life_feeds WHERE source_id=$1 AND id=$2 ON CONFLICT DO NOTHING`, s.SourceID, a.FeedID, now); err != nil {
+			return false, err
+		}
 	}
 	opened := false
 	if state == "failed" || state == "done" {

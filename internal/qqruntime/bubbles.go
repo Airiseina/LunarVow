@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"strconv"
+	"strings"
 	"time"
 
 	"lunarvow/internal/napcat"
@@ -18,6 +19,23 @@ type bubblePart struct {
 	media   bool
 }
 type sendCommand func(context.Context, string, map[string]any, string) (napcat.Response, bool, error)
+
+func parseActionEcho(echo string) (id string, part, ok bool) {
+	if !strings.HasPrefix(echo, "action:") {
+		return "", false, false
+	}
+	id, suffix, part := strings.Cut(strings.TrimPrefix(echo, "action:"), ":part-")
+	if !validUUID(id) {
+		return "", false, false
+	}
+	if part {
+		n, err := strconv.Atoi(suffix)
+		if err != nil || n < 1 || strconv.Itoa(n) != suffix {
+			return "", false, false
+		}
+	}
+	return id, part, true
+}
 
 func deliveryParts(d *store.QQDelivery, params map[string]any, media any) []bubblePart {
 	hasAt := false
@@ -47,13 +65,13 @@ func deliveryParts(d *store.QQDelivery, params map[string]any, media any) []bubb
 
 // The burst has one ledger outcome. A confirmed earlier bubble is sufficient to
 // finish it, even when a later bubble fails, so recovery never replays that text.
-func sendDeliveryBubbles(ctx context.Context, d *store.QQDelivery, params map[string]any, media any, send sendCommand, wait func(context.Context, time.Duration) bool, markMedia func(bool) error, log *slog.Logger) (state, code, receipt string) {
+func sendDeliveryBubbles(ctx context.Context, d *store.QQDelivery, params map[string]any, media any, send sendCommand, wait func(context.Context, time.Duration) bool, markMedia func(bool) error, log *slog.Logger) (state, code, receipt string, receipts []string) {
 	parts := deliveryParts(d, params, media)
 	state, code = "not_sent", "empty_reply"
 	confirmed := ""
-	partial := func() (string, string, string) {
+	partial := func() (string, string, string, []string) {
 		log.WarnContext(ctx, "部分气泡已送达，结束本轮发送", "action_id", d.ActionID, "code", code)
-		return "confirmed", "partial_delivery", confirmed
+		return "confirmed", "partial_delivery", confirmed, receipts
 	}
 	for i, part := range parts {
 		if i > 0 {
@@ -66,7 +84,7 @@ func sendDeliveryBubbles(ctx context.Context, d *store.QQDelivery, params map[st
 				if confirmed != "" {
 					return partial()
 				}
-				return state, code, ""
+				return state, code, "", receipts
 			}
 		}
 		if part.media && markMedia != nil {
@@ -75,7 +93,7 @@ func sendDeliveryBubbles(ctx context.Context, d *store.QQDelivery, params map[st
 				if confirmed != "" {
 					return partial()
 				}
-				return state, code, ""
+				return state, code, "", receipts
 			}
 		}
 		echo := "action:" + d.ActionID
@@ -95,6 +113,7 @@ func sendDeliveryBubbles(ctx context.Context, d *store.QQDelivery, params map[st
 		}
 		if state == "confirmed" {
 			confirmed = receipt
+			receipts = append(receipts, receipt)
 			continue
 		}
 		// An uncertain pure-image send can still receive a late confirmation.
@@ -108,7 +127,7 @@ func sendDeliveryBubbles(ctx context.Context, d *store.QQDelivery, params map[st
 		if confirmed != "" {
 			return partial()
 		}
-		return state, code, receipt
+		return state, code, receipt, receipts
 	}
-	return state, code, receipt
+	return state, code, receipt, receipts
 }

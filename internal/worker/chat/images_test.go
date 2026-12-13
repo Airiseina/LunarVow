@@ -2,12 +2,105 @@ package chat
 
 import (
 	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
 	"image"
 	"image/png"
 	"lunarvow/internal/model"
+	"lunarvow/internal/prompt"
+	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
+	"strings"
 	"testing"
 )
+
+func TestObservedCandidateImagesSurviveTranscriptAssembly(t *testing.T) {
+	input := []model.Message{
+		{Role: "user", Kind: "group_transcript", EventID: "old", Text: "【客观第三人称群聊实录】\n[小北 10:00]: [图片]"},
+		{Role: "assistant", Kind: "group_transcript", EventID: "old", Text: "[星奈(你) 10:00]: BOT_ONLY_ANSWER"},
+		{Role: "user", Kind: "group_transcript", EventID: "current", Text: "[小南 10:01]: @小北 [图片]\n对方并未 @你/引用你，请以第三人群友视角判断。"},
+	}
+	withImages := attachChatImages(input, map[string][]string{"old": {"old-image"}, "current": {"current-image", "current-image-2"}},
+		map[string][]string{"old": {"[图片]"}, "current": {"[表情包（无语）]", "[图片]"}})
+	if withImages[1].ImageData != "" || len(withImages[1].Images) != 0 || withImages[1].Role != "assistant" {
+		t.Fatal("reply inherited its triggering user's image", withImages[1])
+	}
+	if withImages[2].ImageData != "current-image" || !strings.Contains(withImages[2].Text, "[表情包（无语）]") {
+		t.Fatal(withImages)
+	}
+	got := model.AssembleChat(prompt.DefaultPersona(), "", withImages)
+	if len(got) != 2 || got[1].Role != "user" || got[1].ImageData != "old-image" ||
+		len(got[1].Images) != 2 || got[1].Images[0] != "current-image" || got[1].Images[1] != "current-image-2" {
+		t.Fatal("candidate image lost during transcript merge", got)
+	}
+	images := append([]string{got[1].ImageData}, got[1].Images...)
+	oldImages := 0
+	for _, data := range images {
+		if data == "old-image" {
+			oldImages++
+		}
+	}
+	if oldImages != 1 {
+		t.Fatal("historical image was attached more than once", images)
+	}
+}
+
+func TestImagesArePreparedSeriallyWithTurnBudget(t *testing.T) {
+	// Header-only WebP fixtures exercise request budgeting without allocating
+	// decoded pixels; WebP remains encoded through the standard library pipeline.
+	raw := make([]byte, 2<<20)
+	copy(raw, "RIFF")
+	binary.LittleEndian.PutUint32(raw[4:], uint32(len(raw)-8))
+	copy(raw[8:], "WEBPVP8 ")
+	binary.LittleEndian.PutUint32(raw[16:], 10)
+	copy(raw[23:], []byte{0x9d, 1, 0x2a})
+	binary.LittleEndian.PutUint16(raw[26:], 640)
+	binary.LittleEndian.PutUint16(raw[28:], 480)
+	copy(raw[30:], "JUNK")
+	binary.LittleEndian.PutUint32(raw[34:], uint32(len(raw)-38))
+	var order []string
+	worker := Worker{Download: func(context.Context, qq.Segment) ([]byte, error) {
+		order = append(order, "download")
+		return raw, nil
+	}}
+	known := func(context.Context, string, qq.Segment, []byte) (bool, []string, error) {
+		order = append(order, "classify")
+		return false, nil, nil
+	}
+	images := []store.ChatImage{{Event: "a"}, {Event: "a"}, {Event: "a"}, {Event: "a"}}
+	input := []model.Message{{Role: "user", EventID: "a", Text: "[图片] [图片] [图片]"}}
+	out := worker.prepareImages(t.Context(), &store.Turn{}, input, func(context.Context) bool { return true }, images, known)
+	if strings.Join(order, ",") != "download,classify,download,classify,download,classify" {
+		t.Fatal("images were not processed one at a time or cap exceeded", order)
+	}
+	if len(out) != 1 || out[0].ImageData == "" || len(out[0].Images) != 0 {
+		t.Fatal("turn budget failed", len(out), len(out[0].Images))
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.SplitN(out[0].ImageData, ",", 2)[1])
+	if err != nil || len(decoded) > store.MaxChatVisionTurnBytes {
+		t.Fatal(len(decoded), err)
+	}
+	var small bytes.Buffer
+	if err := png.Encode(&small, image.NewRGBA(image.Rect(0, 0, 16, 16))); err != nil {
+		t.Fatal(err)
+	}
+	order = nil
+	worker.Download = func(context.Context, qq.Segment) ([]byte, error) {
+		order = append(order, "download")
+		return small.Bytes(), nil
+	}
+	out = worker.prepareImages(t.Context(), &store.Turn{}, input, func(context.Context) bool { return true }, images, known)
+	if len(out) != 1 || out[0].ImageData == "" || len(out[0].Images) != 2 || strings.Join(order, ",") != "download,classify,download,classify,download,classify" {
+		t.Fatal("three-image sequential path failed", order)
+	}
+	worker.Download = func(context.Context, qq.Segment) ([]byte, error) { return nil, errors.New("unavailable") }
+	out = worker.prepareImages(t.Context(), &store.Turn{}, input, func(context.Context) bool { return true }, images, known)
+	if len(out) != 2 || !strings.Contains(out[1].Text, "未能读取图片内容") {
+		t.Fatal("missing failure hint", out)
+	}
+}
 
 func TestImageDecodeFailureKeepsLabelsAligned(t *testing.T) {
 	byEvent, labels := map[string][]string{}, map[string][]string{}

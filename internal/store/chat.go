@@ -8,6 +8,7 @@ import (
 	"lunarvow/internal/memory/retriever"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -147,6 +148,7 @@ type historyWindow struct {
 	hasQuote                    bool
 	hasTrigger                  bool
 	triggerText, triggerSpeaker string
+	triggerDirection            string
 }
 
 func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64, includeLatestReply ...bool) (historyWindow, error) {
@@ -176,8 +178,10 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
   SELECT tm.quoted_event_id AS event_id WHERE tm.quoted_event_id IS NOT NULL
   UNION SELECT original.id FROM qq_messages target JOIN events original ON original.id=target.event_id
    WHERE target.platform_message_id=q.reply_to_message_id AND original.thread_id=$2 AND original.source_id=$1
-  UNION SELECT a.event_id FROM message_anchors anchor JOIN outbox o ON o.platform_message_id=anchor.platform_message_id
-   JOIN actions a ON a.id=o.action_id WHERE anchor.thread_id=$2 AND anchor.source_id=$1 AND anchor.platform_message_id=q.reply_to_message_id AND o.status='confirmed'
+  UNION SELECT a.event_id FROM message_anchors anchor
+   JOIN actions a ON (a.id=anchor.action_id OR (anchor.action_id IS NULL AND EXISTS(SELECT FROM outbox legacy WHERE legacy.action_id=a.id AND legacy.platform_message_id=anchor.platform_message_id)))
+    AND a.thread_id=anchor.thread_id AND a.source_id=anchor.source_id
+   JOIN outbox o ON o.action_id=a.id WHERE anchor.thread_id=$2 AND anchor.source_id=$1 AND anchor.platform_message_id=q.reply_to_message_id AND o.status='confirmed'
  ) ref WHERE walk.depth<5 AND NOT ref.event_id=ANY(walk.path)
 ), social AS (
  SELECT e.id FROM events e JOIN qq_messages q ON q.event_id=e.id
@@ -233,10 +237,7 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
           FROM entries WHERE body IS NOT NULL
         )
         SELECT role,body,seq,quoted,event_id=$5 AND action_id IS NULL,
-          CASE WHEN $4 AND role='user' THEN (SELECT CASE WHEN q.anonymous THEN '匿名群友' WHEN q.sender_name='' THEN '群友·'||right(e.actor_id,4)
-            ELSE q.sender_name||CASE WHEN EXISTS(SELECT FROM qq_messages dup JOIN events other ON other.id=dup.event_id
-              WHERE other.thread_id=e.thread_id AND other.actor_id<>e.actor_id AND dup.sender_name=q.sender_name)
-              THEN '·'||right(e.actor_id,4) ELSE '' END END FROM qq_messages q JOIN events e ON e.id=q.event_id WHERE e.id=chosen.event_id)
+          CASE WHEN $4 THEN coalesce((SELECT CASE WHEN q.anonymous THEN '匿名群友' ELSE q.sender_name END FROM qq_messages q WHERE q.event_id=chosen.event_id),'')
             ELSE '' END,event_id::text,received_at,
  (event_id IN(SELECT event_id FROM topology) OR event_id IN(SELECT id FROM social) OR EXISTS(SELECT FROM events e WHERE e.id=chosen.event_id AND e.actor_id=$14 AND e.received_at>=$15::timestamptz-interval '120 seconds')),
  coalesce(topic_id=NULLIF($6,'')::uuid,false),EXISTS(SELECT FROM events e WHERE e.id=chosen.event_id AND e.actor_id=$14),coalesce(topic_id::text,'') FROM (
@@ -310,12 +311,16 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 		}
 		meta := social[c.m.EventID]
 		if c.m.Role == "user" {
+			if t.Message.Kind == "group" {
+				c.m.Speaker = meta.Speaker
+			}
 			c.m.Text = renderSocial(c.m.Text, meta, t.Message.Kind == "group")
 			if c.trigger {
 				t.Message.Segments = meta.Segments
 			}
-		} else if t.Message.Kind == "group" && meta.Speaker != "" {
-			c.m.Text = "[你回复 " + meta.Speaker + "]: " + c.m.Text
+		} else {
+			c.m.Text = projectAssistantHistory(c.m.Text, c.m.Speaker, meta)
+			c.m.Speaker = ""
 		}
 		c.m.OriginalText = c.m.Text
 		filtered = append(filtered, c)
@@ -379,6 +384,7 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 			window.hasTrigger = true
 			window.triggerText = m.OriginalText
 			window.triggerSpeaker = m.Speaker
+			window.triggerDirection = socialDirection(social[m.EventID])
 		}
 	}
 	for i, j := 0, len(window.messages)-1; i < j; i, j = i+1, j-1 {
@@ -398,7 +404,76 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 			}
 		}
 	}
+	if t.Proactive && t.Message.Kind == "group" && coldBefore == 0 && window.hasTrigger {
+		current := social[t.Event]
+		window.messages = groupTranscript(window.messages, botName(current.Names, s.Account), window.triggerSpeaker, window.triggerDirection, addressedToBot(current))
+	}
 	return window, rows.Err()
+}
+
+func projectAssistantHistory(text, originalSpeaker string, meta socialContext) string {
+	speakers := []string{originalSpeaker, qq.CleanName(originalSpeaker), meta.Speaker}
+	if meta.Actor != "" {
+		speakers = append(speakers, "群友·"+memberSuffix(meta.Actor))
+		if originalSpeaker != "" {
+			speakers = append(speakers, originalSpeaker+"·"+memberSuffix(meta.Actor))
+		}
+	}
+	return cleanAssistantHistory(text, speakers...)
+}
+
+// Only the exact historical recipient annotation is removed, in this read
+// projection. The immutable reply ledger and ordinary user text are untouched.
+func cleanAssistantHistory(text string, speakers ...string) string {
+	for {
+		cleaned := false
+		for _, speaker := range speakers {
+			if speaker == "" {
+				continue
+			}
+			prefix := "[你回复 " + speaker + "]"
+			if !strings.HasPrefix(text, prefix) {
+				continue
+			}
+			rest := strings.TrimLeft(strings.TrimPrefix(text, prefix), " \t")
+			if strings.HasPrefix(rest, ":") {
+				rest = strings.TrimPrefix(rest, ":")
+			} else if strings.HasPrefix(rest, "：") {
+				rest = strings.TrimPrefix(rest, "：")
+			} else {
+				continue
+			}
+			text = strings.TrimLeft(rest, " \t")
+			cleaned = true
+			break
+		}
+		if !cleaned {
+			return text
+		}
+	}
+}
+
+// Each record retains its event identity until image attachment. AssembleChat
+// joins these records into one objective transcript input after images load.
+func groupTranscript(history []model.Message, bot, speaker, direction string, addressed bool) []model.Message {
+	for i := range history {
+		m := &history[i]
+		if m.Role == "assistant" {
+			m.Speaker = bot + "(你)"
+			m.Text = "[" + m.Speaker + " " + m.Timestamp.In(beijing).Format("15:04") + "]: " + m.Text
+		}
+		m.Kind = "group_transcript"
+	}
+	if len(history) > 0 {
+		history[0].Text = "【客观第三人称群聊实录】\n" + history[0].Text
+		last := &history[len(history)-1]
+		instruction := "对方并未 @你/引用你，请以第三人群友视角判断是否自然插嘴或输出「保持沉默」。"
+		if addressed {
+			instruction = "对方正在与你接话，请结合群聊实录判断是否自然回应或输出「保持沉默」。"
+		}
+		last.Text += "\n【当前候选消息】发言人：" + speaker + "；实际对象：" + direction + "。" + instruction
+	}
+	return history
 }
 
 const assistantMediaSuffix = `CASE WHEN a.qq_media_attached OR EXISTS(SELECT FROM jsonb_array_elements(coalesce(o.payload->'message','[]'::jsonb)) seg WHERE seg->>'type' IN ('image','mface','face')) THEN

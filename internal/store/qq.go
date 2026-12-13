@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"lunarvow/internal/calendar"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/redline"
 	"lunarvow/internal/storage"
@@ -24,14 +25,19 @@ type QQStore struct {
 	Pool              *pgxpool.Pool
 	SourceID, Account string
 	AdminID           string
+	WeatherCity       string
+	Weather           *calendar.Weather
 	Memory            MemoryServices
 	Blobs             storage.BlobStore
 	RSI               *RSI
 	StickerPatrol     sticker.PatrolFunc
+	// Wired before ingress starts; the callback sends a nonblocking scheduler signal.
+	OnGroupWake func()
+	groupWakes  *groupWakeHistory
 }
 
 func OpenQQ(ctx context.Context, pool *pgxpool.Pool, account string) (*QQStore, error) {
-	s := &QQStore{Pool: pool, Account: account}
+	s := &QQStore{Pool: pool, Account: account, groupWakes: &groupWakeHistory{}}
 	err := pool.QueryRow(ctx, `INSERT INTO sources(kind,account_id) VALUES('qq_onebot11',$1)
  ON CONFLICT(kind,account_id) DO UPDATE SET account_id=EXCLUDED.account_id RETURNING id::text`, account).Scan(&s.SourceID)
 	return s, err
@@ -55,6 +61,11 @@ func (s *QQStore) AcceptChat(ctx context.Context, m qq.Message, p qq.Policy, in 
 	return s.accept(ctx, m, p, &in)
 }
 func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *ChatIngress) (bool, error) {
+	var wake *groupWakeStamp
+	var wakeThread string
+	var notifyGroup bool
+	// The thread row serializes ingress. Publish wake stamps and notifications
+	// only after the short evaluation window has committed.
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -263,7 +274,18 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 					var quoted bool
 					err = tx.QueryRow(ctx, `SELECT coalesce((SELECT quoted_action_id IS NOT NULL FROM qq_topic_members WHERE event_id=$1),false)`, event).Scan(&quoted)
 					if err == nil && quoted {
+						// An explicit reply to the bot is independent of implicit
+						// continuation age, topic coverage and one-anchor limits.
 						err = s.activateGroup(ctx, tx, thread)
+						notifyGroup = err == nil
+					} else if err == nil {
+						botName := ""
+						if in != nil {
+							botName = in.BotName
+						}
+						wake, err = s.wakeCoolingGroup(ctx, tx, thread, event, m, botName)
+						wakeThread = thread
+						notifyGroup = err == nil && wake != nil
 					}
 				}
 			}
@@ -287,6 +309,12 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return false, err
+	}
+	if wake != nil {
+		s.rememberGroupWake(wakeThread, *wake)
+	}
+	if notifyGroup && s.OnGroupWake != nil {
+		s.OnGroupWake()
 	}
 	slog.InfoContext(ctx, "QQ 消息已入库", "event", event, "thread", thread, "actor", m.Actor, "kind", m.Kind, "observed", m.Observed, "seq", seq)
 	return true, nil
@@ -501,7 +529,7 @@ func (s *QQStore) TaskDeliveryActive(ctx context.Context, d *QQDelivery) (bool, 
 
 // Finish is monotonic: a timeout cannot overwrite a confirmed late receipt.
 // A platform receipt may resolve unknown/needs_attention, but never enqueue again.
-func (s *QQStore) Finish(ctx context.Context, action string, fence int64, state, code, messageID string) error {
+func (s *QQStore) Finish(ctx context.Context, action string, fence int64, state, code, messageID string, bubbleIDs ...string) error {
 	slog.InfoContext(ctx, "QQ 出站回执", "action", action, "state", state, "code", code)
 	switch state {
 	case "confirmed", "unknown", "not_sent":
@@ -529,8 +557,24 @@ func (s *QQStore) Finish(ctx context.Context, action string, fence int64, state,
 	if fence != 0 && actualFence != fence {
 		return nil
 	}
+	if state == "confirmed" {
+		if err = s.recordBubbleAnchors(ctx, tx, action, append(append([]string(nil), bubbleIDs...), messageID)); err != nil {
+			return err
+		}
+	} else if current != "confirmed" && fence != 0 {
+		// A part echo may arrive while the synchronous sender is still waiting.
+		// Its anchor proves partial delivery even if that wait later times out.
+		var confirmed string
+		err = tx.QueryRow(ctx, `SELECT platform_message_id FROM message_anchors WHERE action_id=$1 ORDER BY created_at,platform_message_id LIMIT 1`, action).Scan(&confirmed)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if confirmed != "" {
+			state, code, messageID = "confirmed", "partial_delivery", confirmed
+		}
+	}
 	if !deliveryFinishAllowed(current, state, code, fence != 0) {
-		return nil
+		return tx.Commit(ctx)
 	}
 	if current != "sending" && state == "unknown" {
 		return nil
@@ -569,6 +613,9 @@ func (s *QQStore) Finish(ctx context.Context, action string, fence int64, state,
 		if _, err = tx.Exec(ctx, `SELECT id FROM threads WHERE id=$1 FOR UPDATE`, thread); err != nil {
 			return err
 		}
+		if err = s.recordFeedDelivery(ctx, tx, action); err != nil {
+			return err
+		}
 		if err = s.recordScheduleDelivery(ctx, tx, action); err != nil {
 			return err
 		}
@@ -576,11 +623,6 @@ func (s *QQStore) Finish(ctx context.Context, action string, fence int64, state,
 			return err
 		}
 		if err = s.recordInteraction(ctx, tx, action); err != nil {
-			return err
-		}
-		if _, err = tx.Exec(ctx, `INSERT INTO message_anchors(source_id,thread_id,platform_message_id,turn_id,reply_kind,ticket_id)
-			SELECT $1,$2,$3,turn_id,CASE WHEN ticket_id IS NOT NULL THEN 'task_'||task_reply_kind WHEN turn_id IS NULL THEN 'a2_fixed' ELSE 'chat_turn' END,ticket_id
-			FROM actions WHERE id=$4 ON CONFLICT DO NOTHING`, s.SourceID, thread, messageID, action); err != nil {
 			return err
 		}
 	}
@@ -594,6 +636,49 @@ func (s *QQStore) Finish(ctx context.Context, action string, fence int64, state,
 	}
 	if state == "confirmed" && current != state {
 		s.NudgeMood(ctx, 0.03, 0.02, 0.01, "")
+	}
+	return nil
+}
+
+func (s *QQStore) recordBubbleAnchors(ctx context.Context, tx pgx.Tx, action string, ids []string) error {
+	for _, id := range ids {
+		if !qq.ID(id).ValidMessage() {
+			return errors.New("bubble anchor requires a platform message ID")
+		}
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO message_anchors(source_id,thread_id,platform_message_id,turn_id,reply_kind,ticket_id,action_id)
+ SELECT source_id,thread_id,receipt,turn_id,
+ CASE WHEN ticket_id IS NOT NULL THEN 'task_'||task_reply_kind WHEN turn_id IS NULL THEN 'a2_fixed' ELSE 'chat_turn' END,ticket_id,id
+ FROM actions CROSS JOIN unnest($3::text[]) receipt WHERE id=$1 AND source_id=$2 ON CONFLICT DO NOTHING`, action, s.SourceID, ids)
+	return err
+}
+
+// RecordBubbleReceipt records part echoes without finishing an in-flight burst.
+// Once the sender has finished, a late successful part can resolve uncertainty.
+func (s *QQStore) RecordBubbleReceipt(ctx context.Context, action, messageID string) error {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var state string
+	var fence int64
+	err = tx.QueryRow(ctx, `SELECT o.status,o.fence FROM outbox o JOIN actions a ON a.id=o.action_id
+ WHERE a.id=$1 AND a.source_id=$2 FOR UPDATE OF o`, action, s.SourceID).Scan(&state, &fence)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err = s.recordBubbleAnchors(ctx, tx, action, []string{messageID}); err != nil {
+		return err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return err
+	}
+	if state == "unknown" || state == "needs_attention" || state == "not_sent" {
+		return s.Finish(ctx, action, fence, "confirmed", "partial_delivery", messageID)
 	}
 	return nil
 }
@@ -698,4 +783,21 @@ func QQSummary(ctx context.Context, pool *pgxpool.Pool, account string) (qq.Summ
 // Only the fenced burst sender may promote that partial delivery to confirmed.
 func deliveryFinishAllowed(current, state, code string, fenced bool) bool {
 	return current == "sending" || current == "unknown" || current == "needs_attention" || (current == "not_sent" && state == "confirmed" && code == "partial_delivery" && fenced)
+}
+
+// Called only from confirmed Finish, in the same short delivery transaction.
+func (s *QQStore) recordFeedDelivery(ctx context.Context, tx pgx.Tx, action string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO bot_feed_deliveries(source_id,feed_id,channel_kind,target_id)
+ SELECT e.source_id,CASE WHEN e.kind='qq_group_open' THEN e.open_feed_id ELSE b.feed_id END,
+ CASE WHEN e.kind='qq_group_open' THEN 'group_open' ELSE 'external_event' END,
+ CASE WHEN th.kind='group' THEN th.group_id ELSE 'dm:'||coalesce(th.owner_id,e.actor_id) END
+ FROM actions a JOIN turns tr ON tr.id=a.turn_id JOIN events e ON e.id=tr.input_event_id JOIN threads th ON th.id=e.thread_id
+ LEFT JOIN bot_schedules b ON b.fired_event_id=e.id AND b.kind='external_event'
+ WHERE a.id=$1 AND e.source_id=$2 AND ((e.kind='qq_group_open' AND e.open_feed_id IS NOT NULL) OR b.feed_id IS NOT NULL)
+ ON CONFLICT DO NOTHING`, action, s.SourceID)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE qq_group_activity g SET last_open_angle=CASE WHEN e.kind='qq_group_open' THEN e.open_angle ELSE 'life_feed' END FROM actions a JOIN turns tr ON tr.id=a.turn_id JOIN events e ON e.id=tr.input_event_id LEFT JOIN bot_schedules b ON b.fired_event_id=e.id AND b.kind='external_event' WHERE a.id=$1 AND e.source_id=$2 AND g.thread_id=e.thread_id AND ((e.kind='qq_group_open' AND e.open_angle IS NOT NULL) OR b.feed_id IS NOT NULL)`, action, s.SourceID)
+	return err
 }

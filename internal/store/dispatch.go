@@ -28,6 +28,7 @@ func assign(ctx context.Context, tx pgx.Tx, event, actor, handler string, ticket
 }
 
 type ChatIngress struct {
+	BotName       string // Group card read before the database transaction.
 	LookupEnabled bool
 	AdminID       string
 	Roster        qq.GroupRoster

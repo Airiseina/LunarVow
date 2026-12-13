@@ -2,11 +2,9 @@ package store
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"net/http"
 	"strings"
 	"time"
 
@@ -56,7 +54,7 @@ func (s *QQStore) EvaluateAndCaptureSticker(ctx context.Context, download func(c
 	if err != nil {
 		return false, err
 	}
-	clean, err := stickerPixels(raw)
+	clean, err := stickerPixelsContext(ctx, raw)
 	if err != nil {
 		return false, err
 	}
@@ -77,7 +75,10 @@ func (s *QQStore) EvaluateAndCaptureSticker(ctx context.Context, download func(c
 			err := s.Pool.QueryRow(call, `SELECT EXISTS(SELECT FROM qq_media_items m WHERE m.id=$1 AND m.source_id=$2 AND m.revision=$3 AND m.capture_attempts=$4 AND `+captureAllowed+`)`, id, s.SourceID, revision, attempt).Scan(&ok)
 			return err == nil && ok
 		}
-		image := "data:" + http.DetectContentType(clean) + ";base64," + base64.StdEncoding.EncodeToString(clean)
+		image, err := stickerVisionData(ctx, clean)
+		if err != nil {
+			return false, err
+		}
 		label, err := tagger(ctx, image, active)
 		if err != nil {
 			return false, err

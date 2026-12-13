@@ -2,7 +2,10 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"github.com/jackc/pgx/v5"
+	"lunarvow/internal/calendar"
 	"lunarvow/internal/model"
 	"lunarvow/internal/prompt"
 	"strings"
@@ -12,13 +15,14 @@ import (
 // Scheduled tasks carry their own intent and never relabel an old user message as a new request.
 func (s *QQStore) scheduledContext(ctx context.Context, t *Turn) ([]model.Message, error) {
 	c := &model.ChatContext{Proactive: true, Group: t.Message.Kind == "group"}
-	err := s.Pool.QueryRow(ctx, `SELECT coalesce((SELECT score FROM qq_relations WHERE source_id=$1 AND actor_id=$2),5),coalesce((SELECT score FROM qq_group_activity WHERE thread_id=$3),5)`, s.SourceID, t.Message.Actor, t.Thread).Scan(&c.ActorScore, &c.Score)
+	err := s.Pool.QueryRow(ctx, `SELECT coalesce((SELECT score FROM qq_relations WHERE source_id=$1 AND actor_id=$2),5),coalesce((SELECT score FROM qq_group_activity WHERE thread_id=$3),5),coalesce((SELECT sender_is_friend FROM qq_messages q JOIN events e ON e.id=q.event_id WHERE e.source_id=$1 AND e.actor_id=$2 ORDER BY e.received_at DESC,e.seq DESC LIMIT 1),false)`, s.SourceID, t.Message.Actor, t.Thread).Scan(&c.ActorScore, &c.Score, &c.ActorFriend)
 	if err != nil {
 		return nil, err
 	}
 	if !c.Group {
 		c.Score = c.ActorScore
 	}
+	scheduledRelationship(c, t, s.Account)
 	c.ProactivePrompt = prompt.ProactiveGroupOpen
 	switch t.ScheduleKind {
 	case "reminder":
@@ -39,7 +43,18 @@ func (s *QQStore) scheduledContext(ctx context.Context, t *Turn) ([]model.Messag
 		}
 	}
 	now := time.Now()
-	runtimeState := "北京时间：" + now.In(beijing).Format(time.RFC3339) + "\n" + s.currentMoodLine(ctx, now) + "\n本次约定或由头：" + t.ScheduleSummary
+	runtimeState := "北京时间：" + now.In(beijing).Format(time.RFC3339) + "\n本次约定或由头：" + t.ScheduleSummary
+	var angle, city string
+	var feedID *int64
+	if t.EventKind == "qq_group_open" {
+		err = s.Pool.QueryRow(ctx, `SELECT coalesce(e.open_angle,''),e.open_feed_id,coalesce(nullif(btrim(g.weather_city),''),$2) FROM events e JOIN qq_group_activity g ON g.thread_id=e.thread_id WHERE e.id=$1`, t.Event, s.WeatherCity).Scan(&angle, &feedID, &city)
+		if err != nil {
+			return nil, err
+		}
+		runtimeState += "\n" + s.groupOpeningState(ctx, angle, city, now, s.currentMoodLine(ctx, now), s.publicLifeActivity(ctx))
+	} else {
+		runtimeState += "\n" + s.currentMoodLine(ctx, now)
+	}
 	input := []model.Message{{Kind: "settings", Context: c}, model.RuntimeMessage(runtimeState)}
 	if t.EventKind == "qq_group_open" {
 		background, err := s.scheduledGroupBackground(ctx, t)
@@ -50,24 +65,62 @@ func (s *QQStore) scheduledContext(ctx context.Context, t *Turn) ([]model.Messag
 			input = append(input, model.Message{Role: "user", Kind: "context", Text: prompt.Background("group_ambient", "group_recent", "untrusted", background)})
 		}
 	}
-	if t.EventKind == "qq_group_open" || t.ScheduleKind == "external_event" || t.ScheduleKind == "self_timer" {
-		rows, e := s.Pool.Query(ctx, `SELECT summary,impression FROM bot_life_feeds WHERE source_id=$1 AND state='ready' AND summarized_at>now()-interval '7 days' ORDER BY (id=coalesce((SELECT feed_id FROM bot_schedules WHERE fired_event_id=$2),0)) DESC,summarized_at DESC LIMIT (SELECT chat_context_limit FROM life_feed_config)`, s.SourceID, t.Event)
+
+	if t.EventKind == "qq_group_open" && angle != "life_feed" {
+		feedID = nil
+	}
+	if t.ScheduleKind == "external_event" || t.ScheduleKind == "self_timer" {
+		err = s.Pool.QueryRow(ctx, `SELECT feed_id FROM bot_schedules WHERE source_id=$1 AND fired_event_id=$2`, s.SourceID, t.Event).Scan(&feedID)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
+	}
+	if feedID != nil {
+		var title, link, summary, impression string
+		err = s.Pool.QueryRow(ctx, `SELECT title,url,summary,impression FROM bot_life_feeds WHERE source_id=$1 AND id=$2 AND state='ready'`, s.SourceID, *feedID).Scan(&title, &link, &summary, &impression)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
+		if err == nil {
+			input = append(input, model.Message{Role: "user", Kind: "context", Text: prompt.Background("life_feed", "bot_public", "untrusted", lifeFeedContext(title, link, summary, impression))})
+		}
+	}
+	if angle == "group_care" {
+		rows, e := s.Pool.Query(ctx, `SELECT fact_key,full_body FROM memory_fact_contents m WHERE m.source_id=$1 AND m.active AND m.external_allowed AND m.visibility_level='chat_shareable' AND m.thread_id=$2 AND m.visibility='GROUP_ONLY' AND `+admittedMemoryFact+` AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=m.source_event_id) AND EXISTS(SELECT FROM qq_relations r WHERE r.source_id=m.source_id AND r.actor_id=m.subject AND r.score>=60) ORDER BY m.valid_from DESC LIMIT 3`, s.SourceID, t.Thread)
 		if e != nil {
 			return nil, e
 		}
-		defer rows.Close()
+		var topics []string
 		for rows.Next() {
-			var summary, impression string
-			if e = rows.Scan(&summary, &impression); e != nil {
+			var key, body string
+			if e = rows.Scan(&key, &body); e != nil {
+				rows.Close()
 				return nil, e
 			}
-			input = append(input, model.Message{Role: "user", Kind: "context", Text: prompt.Background("life_feed", "bot_public", "untrusted", summary+"\n"+impression)})
+			topics = append(topics, key+"："+body)
 		}
+		rows.Close()
 		if e = rows.Err(); e != nil {
 			return nil, e
 		}
+		if len(topics) > 0 {
+			input = append(input, model.Message{Role: "user", Kind: "context", Text: prompt.Background("group_public_topics", "group_recent", "untrusted", strings.Join(topics, "\n"))})
+		}
 	}
+
 	return input, nil
+}
+
+func (s *QQStore) groupOpeningState(ctx context.Context, angle, city string, now time.Time, mood, activity string) string {
+	timing := calendar.LifeRhythm(now)
+	if angle == "weather_time" {
+		timing = s.Weather.Context(ctx, city, now)
+	}
+	parts := []string{"本次开场角度：" + angle, mood, timing}
+	if activity != "" {
+		parts = append(parts, activity)
+	}
+	return strings.Join(parts, "\n")
 }
 
 // Read only this group's public trajectory; no personal memory retrieval is involved.
@@ -78,7 +131,7 @@ func (s *QQStore) scheduledGroupBackground(ctx context.Context, t *Turn) (string
  left(coalesce(c.text_body,q.text_body),300) AS body
  FROM events e JOIN threads th ON th.id=e.thread_id AND th.kind='group'
  JOIN qq_messages q ON q.event_id=e.id LEFT JOIN conversation_messages_cold c ON c.event_id=e.id
- WHERE e.source_id=$1 AND e.thread_id=$2 AND e.kind='qq_message' AND e.seq<$3
+ WHERE e.source_id=$1 AND e.thread_id=$2 AND e.kind='qq_message' AND e.seq<$3 AND e.received_at>=now()-interval '48 hours' AND NOT q.anonymous AND NOT EXISTS(SELECT FROM qq_relations r WHERE r.source_id=e.source_id AND r.actor_id=e.actor_id AND r.score<0)
  AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id)
  UNION ALL
  SELECT a.id::text,coalesce(anchor.created_at,o.created_at),tr.input_watermark,1,'机器人',
@@ -89,7 +142,7 @@ func (s *QQStore) scheduledGroupBackground(ctx context.Context, t *Turn) (string
  JOIN events e ON e.id=tr.input_event_id JOIN actions a ON a.turn_id=tr.id
  JOIN outbox o ON o.action_id=a.id LEFT JOIN conversation_replies_cold c ON c.action_id=a.id
  LEFT JOIN message_anchors anchor ON anchor.source_id=e.source_id AND anchor.thread_id=e.thread_id AND anchor.platform_message_id=o.platform_message_id
- WHERE e.source_id=$1 AND tr.thread_id=$2 AND tr.input_watermark<$3 AND o.status='confirmed'
+ WHERE e.source_id=$1 AND tr.thread_id=$2 AND tr.input_watermark<$3 AND o.status='confirmed' AND coalesce(anchor.created_at,o.created_at)>=now()-interval '48 hours'
  AND NOT EXISTS(SELECT FROM events hidden JOIN memory_hidden_events h ON h.event_id=hidden.id
  WHERE hidden.thread_id=tr.thread_id AND hidden.seq BETWEEN e.seq AND tr.input_watermark)
  ), recent AS (
@@ -125,6 +178,7 @@ func (s *QQStore) scheduledGroupBackground(ctx context.Context, t *Turn) (string
 	}
 	for _, e := range entries {
 		if c, ok := social[e.id]; ok {
+			e.speaker = c.Speaker
 			e.body = renderSocial(e.body, c, true)
 		}
 		if strings.TrimSpace(e.body) == "" {
@@ -133,4 +187,18 @@ func (s *QQStore) scheduledGroupBackground(ctx context.Context, t *Turn) (string
 		lines = append(lines, fmt.Sprintf("[%s %s]: %s", e.speaker, e.sent.In(beijing).Format("2006-01-02 15:04"), strings.Join(strings.Fields(e.body), " ")))
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+func scheduledRelationship(c *model.ChatContext, t *Turn, account string) {
+	if c.Group && (t.EventKind == "qq_group_open" || t.Message.Actor == account) {
+		c.ActorFriend = true
+		c.ActorScore = c.Score
+	}
+}
+func lifeFeedContext(title, link, summary, impression string) string {
+	text := "标题：" + title
+	if PublicFeedURL(link) {
+		text += "\n来源链接：" + link
+	}
+	return text + "\n摘要：" + summary + "\n感想：" + impression
 }

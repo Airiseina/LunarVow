@@ -5,6 +5,27 @@ import (
 	"testing"
 )
 
+func TestNormalizeMentionIdentityAndDisplayFallback(t *testing.T) {
+	for _, tc := range []struct {
+		value, want string
+		mentioned   bool
+	}{
+		{" 10001 ", "10001", true}, {"0010001", "10001", true},
+		{" all ", "all", false}, {"20002", "20002", false},
+		{"+10001", "", false}, {"10001.0", "", false}, {"零", "", false},
+	} {
+		m, reason := NewPolicy("10001", nil).Normalize(fixture(t, map[string]any{"message": []any{
+			map[string]any{"type": "at", "data": map[string]any{"qq": tc.value, "name": " 星奈\n\u200b "}},
+		}}))
+		if reason != "" || m.Mentioned != tc.mentioned || m.Segments[0].Data["qq"] != tc.want || m.Segments[0].Data["name"] != "星奈" {
+			t.Fatalf("%q: %+v %s", tc.value, m, reason)
+		}
+		if m.Observed == m.Mentioned {
+			t.Fatal("display name affected actual @ admission", m)
+		}
+	}
+}
+
 func TestNormalizeRetainsMediaSummary(t *testing.T) {
 	for _, kind := range []string{"image", "mface"} {
 		m, reason := NewPolicy("10001", nil).Normalize(fixture(t, map[string]any{"message": []any{map[string]any{"type": kind, "data": map[string]any{"summary": "[无语]", "url": "https://gchat.qpic.cn/preview", "sub_type": 1}}}}))

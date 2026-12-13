@@ -43,6 +43,7 @@ type MoodState struct {
 	Reason          string    `json:"reason"`
 	HalfLifeMinutes int       `json:"half_life_minutes"`
 	UpdatedAt       time.Time `json:"updated_at"`
+	ReasonUpdatedAt time.Time `json:"reason_updated_at"`
 }
 
 // --- Item 3: Expression patterns ---
@@ -125,8 +126,15 @@ func DecayMood(st MoodState, now time.Time) MoodState {
 		Snark:           clampFloat(baseSnark+(st.Snark-baseSnark)*factor, 0, 1),
 		HalfLifeMinutes: halfLife,
 		UpdatedAt:       st.UpdatedAt,
+		ReasonUpdatedAt: st.ReasonUpdatedAt,
 	}
-	if factor >= 0.25 && strings.TrimSpace(st.Reason) != "" {
+	reasonAt := st.ReasonUpdatedAt
+	if reasonAt.IsZero() {
+		reasonAt = st.UpdatedAt
+	}
+	reasonFactor := math.Pow(0.5, max(0, now.Sub(reasonAt).Minutes())/float64(halfLife))
+	if reasonFactor >= 0.25 && strings.TrimSpace(st.Reason) != "" {
+		out.ReasonUpdatedAt = reasonAt
 		out.Reason = strings.TrimSpace(st.Reason)
 	}
 	if factor >= 0.35 && strings.TrimSpace(st.Label) != "" {
@@ -169,8 +177,8 @@ func FormatMoodLine(st MoodState, now time.Time, recentActivity string) string {
 
 func (s *QQStore) currentMoodLine(ctx context.Context, now time.Time) string {
 	var st MoodState
-	err := s.Pool.QueryRow(ctx, `SELECT label,valence,energy,snark,reason,half_life_minutes,updated_at FROM bot_mood_state WHERE source_id=$1`, s.SourceID).
-		Scan(&st.Label, &st.Valence, &st.Energy, &st.Snark, &st.Reason, &st.HalfLifeMinutes, &st.UpdatedAt)
+	err := s.Pool.QueryRow(ctx, `SELECT label,valence,energy,snark,reason,half_life_minutes,updated_at,coalesce(reason_updated_at,updated_at) FROM bot_mood_state WHERE source_id=$1`, s.SourceID).
+		Scan(&st.Label, &st.Valence, &st.Energy, &st.Snark, &st.Reason, &st.HalfLifeMinutes, &st.UpdatedAt, &st.ReasonUpdatedAt)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return FormatMoodLine(MoodState{}, now, "")
 	}
@@ -186,8 +194,8 @@ func (s *QQStore) NudgeMood(ctx context.Context, dValence, dEnergy, dSnark float
 	}
 	now := time.Now()
 	var st MoodState
-	err := s.Pool.QueryRow(ctx, `SELECT label,valence,energy,snark,reason,half_life_minutes,updated_at FROM bot_mood_state WHERE source_id=$1`, s.SourceID).
-		Scan(&st.Label, &st.Valence, &st.Energy, &st.Snark, &st.Reason, &st.HalfLifeMinutes, &st.UpdatedAt)
+	err := s.Pool.QueryRow(ctx, `SELECT label,valence,energy,snark,reason,half_life_minutes,updated_at,coalesce(reason_updated_at,updated_at) FROM bot_mood_state WHERE source_id=$1`, s.SourceID).
+		Scan(&st.Label, &st.Valence, &st.Energy, &st.Snark, &st.Reason, &st.HalfLifeMinutes, &st.UpdatedAt, &st.ReasonUpdatedAt)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return
 	}
@@ -199,14 +207,15 @@ func (s *QQStore) NudgeMood(ctx context.Context, dValence, dEnergy, dSnark float
 	cur.Label = describeMood(cur.Valence, cur.Energy, cur.Snark, baseLabel)
 	if r := strings.TrimSpace(reason); r != "" {
 		cur.Reason = memory.Bound(r, 60)
+		cur.ReasonUpdatedAt = now
 	}
 	if cur.HalfLifeMinutes < 30 {
 		cur.HalfLifeMinutes = 180
 	}
-	_, _ = s.Pool.Exec(ctx, `INSERT INTO bot_mood_state(source_id,label,valence,energy,snark,reason,half_life_minutes,updated_at)
- VALUES($1,$2,$3,$4,$5,$6,$7,now())
- ON CONFLICT(source_id) DO UPDATE SET label=EXCLUDED.label,valence=EXCLUDED.valence,energy=EXCLUDED.energy,snark=EXCLUDED.snark,reason=EXCLUDED.reason,half_life_minutes=EXCLUDED.half_life_minutes,updated_at=now()`,
-		s.SourceID, cur.Label, cur.Valence, cur.Energy, cur.Snark, cur.Reason, cur.HalfLifeMinutes)
+	_, _ = s.Pool.Exec(ctx, `INSERT INTO bot_mood_state(source_id,label,valence,energy,snark,reason,half_life_minutes,updated_at,reason_updated_at)
+ VALUES($1,$2,$3,$4,$5,$6,$7,now(),$8)
+ ON CONFLICT(source_id) DO UPDATE SET label=EXCLUDED.label,valence=EXCLUDED.valence,energy=EXCLUDED.energy,snark=EXCLUDED.snark,reason=EXCLUDED.reason,half_life_minutes=EXCLUDED.half_life_minutes,updated_at=now(),reason_updated_at=EXCLUDED.reason_updated_at`,
+		s.SourceID, cur.Label, cur.Valence, cur.Energy, cur.Snark, cur.Reason, cur.HalfLifeMinutes, nullableMoodReasonTime(cur))
 }
 
 // --- Chat context loaders for Few-shot, Expressions, and Jargon ---
@@ -241,38 +250,38 @@ func (s *QQStore) loadFewShotContext(ctx context.Context, isGroup bool, thread, 
    AND (source_event_id IS NULL OR NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=source_event_id))
  ORDER BY CASE WHEN scope_key=$2 THEN 0 ELSE 1 END,score DESC,id DESC LIMIT 24`, s.SourceID, localScope)
 	if err != nil {
-		return prompt.FormatFewShot(prompt.DefaultFewShotSamples)
+		return fewShotContext(nil, localScope, query)
 	}
 	defer rows.Close()
-	type cand struct {
-		id       int64
-		scope    string
-		sample   prompt.FewShotSample
-		score    int
-		priority int
-	}
-	var all []cand
-	qTerms := memory.TopicTerms(query)
+	var all []FewShotRecord
 	for rows.Next() {
-		var c cand
-		if err := rows.Scan(&c.id, &c.scope, &c.sample.Scenario, &c.sample.UserText, &c.sample.BotReply, &c.score); err != nil {
+		var c FewShotRecord
+		if err := rows.Scan(&c.ID, &c.ScopeKey, &c.Scenario, &c.UserText, &c.BotReply, &c.Score); err != nil {
 			break
 		}
-		p := c.score * 2
-		if c.scope == localScope && localScope != "global" {
-			p += 3
-		}
-		p += overlapScore(qTerms, c.sample.Scenario+" "+c.sample.UserText) * 4
-		c.priority = p
 		all = append(all, c)
 	}
+	return fewShotContext(all, localScope, query)
+}
+
+const styleContextLimit = 2
+
+func fewShotContext(all []FewShotRecord, localScope, query string) string {
 	if len(all) == 0 {
-		return prompt.FormatFewShot(prompt.DefaultFewShotSamples)
+		return prompt.FormatFewShot(prompt.DefaultFewShotSamples[:min(styleContextLimit, len(prompt.DefaultFewShotSamples))])
 	}
-	sort.SliceStable(all, func(i, j int) bool { return all[i].priority > all[j].priority })
-	selected := make([]prompt.FewShotSample, 0, min(4, len(all)))
-	for _, c := range all[:min(4, len(all))] {
-		selected = append(selected, c.sample)
+	qTerms := memory.TopicTerms(query)
+	priority := func(c FewShotRecord) int {
+		p := c.Score*2 + overlapScore(qTerms, c.Scenario+" "+c.UserText)*4
+		if c.ScopeKey == localScope && localScope != "global" {
+			p += 3
+		}
+		return p
+	}
+	sort.SliceStable(all, func(i, j int) bool { return priority(all[i]) > priority(all[j]) })
+	selected := make([]prompt.FewShotSample, 0, min(styleContextLimit, len(all)))
+	for _, c := range all[:min(styleContextLimit, len(all))] {
+		selected = append(selected, prompt.FewShotSample{Scenario: c.Scenario, UserText: c.UserText, BotReply: c.BotReply})
 	}
 	return prompt.FormatFewShot(selected)
 }
@@ -286,32 +295,50 @@ func (s *QQStore) loadExpressionsContext(ctx context.Context, isGroup bool, thre
 		return ""
 	}
 	defer rows.Close()
+	var records []ExpressionRecord
+	for rows.Next() {
+		var r ExpressionRecord
+		if err := rows.Scan(&r.ScopeKey, &r.Situation, &r.StyleNote, &r.Example, &r.Support); err != nil {
+			break
+		}
+		records = append(records, r)
+	}
+	return expressionsContext(records, localScope, query)
+}
+
+func expressionsContext(records []ExpressionRecord, localScope, query string) string {
 	type cand struct {
-		hint     prompt.ExpressionHint
-		priority int
+		hint               prompt.ExpressionHint
+		priority           int
+		relevance, support int
 	}
 	var all []cand
 	qTerms := memory.TopicTerms(query)
-	for rows.Next() {
-		var scope string
-		var support int
-		var h prompt.ExpressionHint
-		if err := rows.Scan(&scope, &h.Situation, &h.StyleNote, &h.Example, &support); err != nil {
-			break
-		}
-		p := min(support, 10)
-		if scope == localScope && localScope != "global" {
+	for _, r := range records {
+		h := prompt.ExpressionHint{Situation: r.Situation, StyleNote: r.StyleNote, Example: r.Example}
+		relevance := overlapScore(qTerms, h.Situation+" "+h.StyleNote)
+		p := min(r.Support, 10)
+		if r.ScopeKey == localScope && localScope != "global" {
 			p += 3
 		}
-		p += overlapScore(qTerms, h.Situation+" "+h.StyleNote) * 4
-		all = append(all, cand{hint: h, priority: p})
+		p += relevance * 4
+		all = append(all, cand{hint: h, priority: p, relevance: relevance, support: r.Support})
 	}
 	if len(all) == 0 {
 		return ""
 	}
-	sort.SliceStable(all, func(i, j int) bool { return all[i].priority > all[j].priority })
-	selected := make([]prompt.ExpressionHint, 0, min(4, len(all)))
-	for _, c := range all[:min(4, len(all))] {
+	sort.SliceStable(all, func(i, j int) bool {
+		if (all[i].relevance > 0) != (all[j].relevance > 0) {
+			return all[i].relevance > 0
+		}
+		return all[i].priority > all[j].priority
+	})
+	selected := make([]prompt.ExpressionHint, 0, min(styleContextLimit, len(all)))
+	for _, c := range all[:min(styleContextLimit, len(all))] {
+		// A single weak, unrelated habit is plenty; matched habits come first.
+		if len(selected) > 0 && c.relevance == 0 && c.support < 3 {
+			continue
+		}
 		selected = append(selected, c.hint)
 	}
 	return prompt.FormatExpressions(selected)
@@ -582,8 +609,8 @@ func (s *RSI) InspectHumanStyle(ctx context.Context) (MoodState, []FewShotRecord
 	}
 	now := time.Now()
 	var mood MoodState
-	if e := s.Pool.QueryRow(ctx, `SELECT label,valence,energy,snark,reason,half_life_minutes,updated_at FROM bot_mood_state WHERE source_id=$1`, src).
-		Scan(&mood.Label, &mood.Valence, &mood.Energy, &mood.Snark, &mood.Reason, &mood.HalfLifeMinutes, &mood.UpdatedAt); e != nil {
+	if e := s.Pool.QueryRow(ctx, `SELECT label,valence,energy,snark,reason,half_life_minutes,updated_at,coalesce(reason_updated_at,updated_at) FROM bot_mood_state WHERE source_id=$1`, src).
+		Scan(&mood.Label, &mood.Valence, &mood.Energy, &mood.Snark, &mood.Reason, &mood.HalfLifeMinutes, &mood.UpdatedAt, &mood.ReasonUpdatedAt); e != nil {
 		mood = DecayMood(MoodState{}, now)
 	} else {
 		mood = DecayMood(mood, now)
@@ -693,10 +720,10 @@ func (s *RSI) SetMood(ctx context.Context, label, reason string, valence, energy
 		label = describeMood(valence, energy, snark, base)
 	}
 	reason = memory.Bound(strings.TrimSpace(reason), 80)
-	_, err = s.Pool.Exec(ctx, `INSERT INTO bot_mood_state(source_id,label,valence,energy,snark,reason,half_life_minutes,updated_at)
- VALUES($1,$2,$3,$4,$5,$6,$7,now())
- ON CONFLICT(source_id) DO UPDATE SET label=EXCLUDED.label,valence=EXCLUDED.valence,energy=EXCLUDED.energy,snark=EXCLUDED.snark,reason=EXCLUDED.reason,half_life_minutes=EXCLUDED.half_life_minutes,updated_at=now()`,
-		src, label, valence, energy, snark, reason, halfLife)
+	_, err = s.Pool.Exec(ctx, `INSERT INTO bot_mood_state(source_id,label,valence,energy,snark,reason,half_life_minutes,updated_at,reason_updated_at)
+ VALUES($1,$2,$3,$4,$5,$6,$7,now(),$8)
+ ON CONFLICT(source_id) DO UPDATE SET label=EXCLUDED.label,valence=EXCLUDED.valence,energy=EXCLUDED.energy,snark=EXCLUDED.snark,reason=EXCLUDED.reason,half_life_minutes=EXCLUDED.half_life_minutes,updated_at=now(),reason_updated_at=EXCLUDED.reason_updated_at`,
+		src, label, valence, energy, snark, reason, halfLife, nullableMoodReasonTime(MoodState{Reason: reason, ReasonUpdatedAt: time.Now()}))
 	if err == nil {
 		_, _ = s.Pool.Exec(ctx, `INSERT INTO audit_log(actor_id,operation,object_kind,object_key,reason) VALUES($1,'update','bot_mood','state',$2)`, actor, label)
 	}
@@ -777,4 +804,11 @@ func (s *RSI) SetJargonState(ctx context.Context, id int64, state, actor string)
 		_, _ = s.Pool.Exec(ctx, `INSERT INTO audit_log(actor_id,operation,object_kind,object_key,reason) VALUES($1,$2,'jargon',$3,'admin review')`, actor, state, fmt.Sprint(id))
 	}
 	return err
+}
+
+func nullableMoodReasonTime(st MoodState) *time.Time {
+	if st.Reason == "" || st.ReasonUpdatedAt.IsZero() {
+		return nil
+	}
+	return &st.ReasonUpdatedAt
 }

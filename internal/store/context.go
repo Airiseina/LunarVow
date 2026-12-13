@@ -31,6 +31,7 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		return copy.PrepareContext(ctx, t)
 	}
 	scope := s.scope(t.Thread, t.Message)
+	scope.Event = t.Event
 	epoch, err := currentMemory(ctx, s.Pool, scope, false)
 	if err != nil {
 		return nil, err
@@ -46,9 +47,9 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 	}
 	followup := ""
 	dmOpen := t.Proactive && t.Message.Kind == "dm"
-	session := &model.ChatContext{Group: t.Message.Kind == "group", Proactive: t.Proactive, ActorName: t.Message.DisplayName}
+	session := &model.ChatContext{Group: t.Message.Kind == "group", Proactive: t.Proactive, ActorName: hot.triggerSpeaker}
 	if session.ActorName == "" {
-		session.ActorName = hot.triggerSpeaker
+		session.ActorName = t.Message.DisplayName
 	}
 	err = s.Pool.QueryRow(ctx, `SELECT coalesce((SELECT score FROM qq_relations WHERE source_id=$1 AND actor_id=$2),5),
  coalesce((SELECT score FROM qq_group_activity WHERE thread_id=$3),5),
@@ -343,7 +344,11 @@ func memoryFactLineAt(f memory.Fact, actor string, now time.Time) string {
 	if label != "" {
 		label = "[" + label + "] "
 	}
-	return "- " + label + f.Key + "：" + f.Body
+	line := "- " + label + f.Key + "：" + f.Body
+	if f.Subject == "bot_self" && PublicFeedURL(f.SourceURL) {
+		line += "\n来源链接：" + f.SourceURL
+	}
+	return line
 }
 
 func (s *QQStore) summarizeTopic(ctx context.Context, t *Turn, hot historyWindow, query string) string {
@@ -570,6 +575,7 @@ func (s *QQStore) groupAmbientRows(ctx context.Context, t *Turn, hot historyWind
 		return nil, err
 	}
 	for i := range result {
+		result[i].Speaker = social[eventIDs[i]].Speaker
 		result[i].Body = renderSocial(result[i].Body, social[eventIDs[i]], true)
 	}
 	for i, j := 0, len(result)-1; i < j; i, j = i+1, j-1 {

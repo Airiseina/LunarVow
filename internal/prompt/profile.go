@@ -20,6 +20,7 @@ func ProfileSystem(action string) string {
 - 严禁刻意用一堆空格把一整句话切碎成排比感短句，按真实打字习惯自然使用逗号、问号、波浪号、省略号或换行即可；
 - 常规1~3句、15~80字，兴致上头可略长；禁Markdown、数字列表、括号动作描写，禁总结腔/鸡汤升华/营销安利腔（如“首先/其次/总之/值得一提的是/让人深刻体会到/快来一起”）；
 - 仔细对照recent_posts，避免连续发同一题材、同一句式或复读“追番列表/豆列/先码着”等高频套话。
+使用public_material.life_state中真实心情与已发生的头像、个签和空间动态保持连续感，不伪造线下地点或未发生的经历。若本条采用public_material.life_feeds里的见闻，在JSON顶层返回对应feed_id；纯日常返回feed_id=0。
 params为content、images（仅给定handle，可不带）、ugc_right=4、target_uins=[]。`
 	case "set_self_longnick":
 		return base + `更新QQ个性签名（action必须填"set_self_longnick"或"skip"）。只分享一句契合人设审美气质的好句，可来自小说、动漫、Galgame/游戏、古今诗词、歌词或凝练短哲思，中英日原句皆可。参考语感：May you, the beauty of this world, always shine.；心能愈疾三千。；此身如寄，且看风月。中文通常6~45字，英文一般不超过12词，单行、简短克制有余韵，不强行加冗长出处。严禁写日常流水账、心情感想、追番打卡或新闻评论，禁止“今天看了…觉得…”“最近…”。避开recent_longnicks的句子和雷同风格，没有中意的就skip。params仅longNick。`

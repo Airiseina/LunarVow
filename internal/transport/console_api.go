@@ -323,13 +323,21 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 		})
 		admin.POST("/groups", func(c *gin.Context) {
 			var in struct {
-				ID    string `json:"id"`
-				Muted bool   `json:"muted"`
+				ID          string  `json:"id"`
+				Muted       *bool   `json:"muted"`
+				WeatherCity *string `json:"weather_city"`
 			}
 			if !apiInput(c, &in) {
 				return
 			}
-			apiResult(c, gin.H{"saved": true}, a.SetControls(c.Request.Context(), in.ID, nil, nil, &in.Muted, actor))
+			var err error
+			if in.Muted != nil {
+				err = a.SetControls(c.Request.Context(), in.ID, nil, nil, in.Muted, actor)
+			}
+			if err == nil && in.WeatherCity != nil {
+				err = a.SetGroupWeatherCity(c.Request.Context(), in.ID, *in.WeatherCity)
+			}
+			apiResult(c, gin.H{"saved": true}, err)
 		})
 		admin.POST("/relations", func(c *gin.Context) {
 			var in struct {
@@ -364,34 +372,34 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 		admin.GET("/rsi", func(c *gin.Context) { v, err := a.Inspect(c.Request.Context()); apiResult(c, v, err) })
 		admin.POST("/rsi", func(c *gin.Context) {
 			var in struct {
-				Operation string  `json:"operation"`
-				Key       string  `json:"key"`
-				Body      string  `json:"body"`
-				Revision  int64   `json:"revision"`
-				ID        int64   `json:"id"`
-				State     string  `json:"state"`
-				Auto      *bool   `json:"auto"`
-				Gate      *bool   `json:"gate"`
-				Enable    *bool   `json:"enabled"`
-				ScopeKey  string  `json:"scope_key"`
+				Operation     string  `json:"operation"`
+				Key           string  `json:"key"`
+				Body          string  `json:"body"`
+				Revision      int64   `json:"revision"`
+				ID            int64   `json:"id"`
+				State         string  `json:"state"`
+				Auto          *bool   `json:"auto"`
+				Gate          *bool   `json:"gate"`
+				Enable        *bool   `json:"enabled"`
+				ScopeKey      string  `json:"scope_key"`
 				Scenario      string  `json:"scenario"`
 				UserText      string  `json:"user_text"`
 				BotReply      string  `json:"bot_reply"`
 				SourceEventID string  `json:"source_event_id"`
 				Score         int     `json:"score"`
-				Label     string  `json:"label"`
-				Reason    string  `json:"reason"`
-				Valence   float64 `json:"valence"`
-				Energy    float64 `json:"energy"`
-				Snark     float64 `json:"snark"`
-				HalfLife  int     `json:"half_life_minutes"`
-				Situation string  `json:"situation"`
-				StyleNote string  `json:"style_note"`
-				Example   string  `json:"example"`
-				Term      string  `json:"term"`
-				Meaning   string  `json:"meaning"`
-				UsageHint string  `json:"usage_hint"`
-				ThreadID  string  `json:"thread_id"`
+				Label         string  `json:"label"`
+				Reason        string  `json:"reason"`
+				Valence       float64 `json:"valence"`
+				Energy        float64 `json:"energy"`
+				Snark         float64 `json:"snark"`
+				HalfLife      int     `json:"half_life_minutes"`
+				Situation     string  `json:"situation"`
+				StyleNote     string  `json:"style_note"`
+				Example       string  `json:"example"`
+				Term          string  `json:"term"`
+				Meaning       string  `json:"meaning"`
+				UsageHint     string  `json:"usage_hint"`
+				ThreadID      string  `json:"thread_id"`
 			}
 			if !apiInput(c, &in) {
 				return
@@ -542,8 +550,8 @@ func registerLibraryAPI(admin *gin.RouterGroup, a *store.Library, sendMediaEnv b
 	})
 	admin.POST("/stickers/upload", func(c *gin.Context) {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, store.MaxStickerBytes+(64<<10))
-		if c.Request.ParseMultipartForm(store.MaxStickerBytes) != nil {
-			c.Status(400)
+		if c.Request.ParseMultipartForm(store.MaxStickerBytes+(64<<10)) != nil {
+			c.JSON(400, gin.H{"error": "请选择不超过 10 MiB 的图片。"})
 			return
 		}
 		defer c.Request.MultipartForm.RemoveAll()
@@ -554,8 +562,8 @@ func registerLibraryAPI(admin *gin.RouterGroup, a *store.Library, sendMediaEnv b
 		}
 		defer file.Close()
 		raw, err := io.ReadAll(io.LimitReader(file, store.MaxStickerBytes+1))
-		if err != nil {
-			c.Status(400)
+		if err != nil || len(raw) > store.MaxStickerBytes {
+			c.JSON(400, gin.H{"error": "请选择不超过 10 MiB 的图片。"})
 			return
 		}
 		apiResult(c, gin.H{"saved": true}, a.ImportSticker(c.Request.Context(), c.PostForm("kind"), c.PostForm("target"), c.PostForm("tag"), raw, true, c.PostForm("description")))

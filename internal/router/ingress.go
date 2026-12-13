@@ -58,6 +58,9 @@ func NewIngress(ctx context.Context, ledger *store.QQStore, client *napcat.Clien
 			if allowed {
 				read, stop := context.WithTimeout(ctx, time.Second)
 				in.Roster = client.GroupRoster(read, m.Group, m.Actor, seed)
+				if m.Observed {
+					in.BotName = client.GroupNames(read, m.Group)[policy.Account]
+				}
 				stop()
 			}
 		}

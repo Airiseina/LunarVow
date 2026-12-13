@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/jackc/pgx/v5"
+	"lunarvow/internal/memory"
 	"lunarvow/internal/task"
 	"math/rand/v2"
 	"strings"
@@ -101,7 +102,7 @@ func (s *QQStore) FinishSurf(ctx context.Context, now time.Time, slot int, hits 
 	defer tx.Rollback(ctx)
 	for _, h := range hits {
 		key := fmt.Sprintf("surf:%s:%d:%x", dayStart(now).Format("2006-01-02"), slot, sha256.Sum256([]byte(h.URL)))
-		if _, err = tx.Exec(ctx, `INSERT INTO bot_life_feeds(source_id,origin,idempotency_key,kind,title,url,raw_text,images,occurred_at) VALUES($1,'surf',$2,'article',$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, s.SourceID, key, h.Title, h.URL, h.Snippet, surfImages(h.Images), h.PublishedAt); err != nil {
+		if _, err = tx.Exec(ctx, `INSERT INTO bot_life_feeds(source_id,origin,idempotency_key,kind,title,url,raw_text,images,occurred_at,canonical_url) VALUES($1,'surf',$2,'article',$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING`, s.SourceID, key, h.Title, h.URL, memory.Bound(h.Snippet, 16384), surfImages(h.Images), h.PublishedAt, CanonicalFeedURL(h.URL)); err != nil {
 			return err
 		}
 	}

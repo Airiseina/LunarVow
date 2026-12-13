@@ -19,7 +19,8 @@ import (
 	"lunarvow/internal/qq"
 )
 
-const MaxBytes = 5 << 20
+const MaxBytes = 10 << 20
+const MaxChatImageBytes = 20 << 20
 
 // Classification uses protocol and local evidence, never a model call.
 func ClassifySegment(seg qq.Segment) string {
@@ -129,6 +130,13 @@ func Reference(in qq.Segment) (key string, ref qq.Segment) {
 }
 
 func Download(ctx context.Context, client *http.Client, ref qq.Segment, resolve func(context.Context, string) (string, error)) ([]byte, error) {
+	return DownloadWithLimit(ctx, client, ref, resolve, MaxBytes)
+}
+
+func DownloadWithLimit(ctx context.Context, client *http.Client, ref qq.Segment, resolve func(context.Context, string) (string, error), limit int64) ([]byte, error) {
+	if limit <= 0 || limit == 1<<63-1 {
+		return nil, errors.New("invalid QQ image limit")
+	}
 	endpoint := cdn(ref.Data["url"])
 	if endpoint == "" && imageFile.MatchString(ref.Data["file"]) && resolve != nil {
 		raw, err := resolve(ctx, ref.Data["file"])
@@ -187,11 +195,11 @@ func Download(ctx context.Context, client *http.Client, ref qq.Segment, resolve 
 		return nil, errors.New("QQ image unavailable")
 	}
 	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK || res.ContentLength > MaxBytes || strings.HasPrefix(res.Header.Get("Content-Type"), "text/") {
+	if res.StatusCode != http.StatusOK || res.ContentLength > limit || strings.HasPrefix(res.Header.Get("Content-Type"), "text/") {
 		return nil, errors.New("invalid QQ image")
 	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, MaxBytes+1))
-	if err != nil || len(body) == 0 || len(body) > MaxBytes {
+	body, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if err != nil || len(body) == 0 || int64(len(body)) > limit {
 		return nil, errors.New("invalid QQ image size")
 	}
 	return body, nil

@@ -33,14 +33,16 @@ const (
 // Authorization is shared by chat, diagnostics, embeddings and derived products.
 // Mentioned peers must be verified high-affinity friends with history in this group.
 const authorizedFacts = `WITH mention_context AS MATERIALIZED (
- SELECT $8::text || coalesce((SELECT string_agg('@'||(part->'data'->>'qq'),' ') FROM jsonb_array_elements(q.segments) part WHERE part->>'type'='at'),'')
+ SELECT ($8::text[])[1] || coalesce((SELECT string_agg('@'||(part->'data'->>'qq'),' ') FROM jsonb_array_elements(q.segments) part WHERE part->>'type'='at'),'')
  || coalesce((SELECT ' @'||origin.actor_id||' '||left(coalesce(c.text_body,body.text_body),500)
   FROM events origin JOIN qq_messages body ON body.event_id=origin.id
   LEFT JOIN conversation_messages_cold c ON c.event_id=origin.id
   WHERE origin.source_id=$1 AND origin.thread_id=$2 AND body.platform_message_id=q.reply_to_message_id
   AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=origin.id) LIMIT 1),'') AS text
  FROM events e JOIN qq_messages q ON q.event_id=e.id
- WHERE $4='group' AND $8::text<>'' AND e.source_id=$1 AND e.thread_id=$2 AND e.actor_id=$3 AND q.text_body=$8::text AND NOT q.anonymous
+ WHERE $4='group' AND e.source_id=$1 AND e.thread_id=$2 AND e.actor_id=$3 AND NOT q.anonymous
+ AND CASE WHEN ($8::text[])[2]<>'' THEN e.id=NULLIF(($8::text[])[2],'')::uuid
+ ELSE ($8::text[])[1]<>'' AND q.text_body=($8::text[])[1] END
  ORDER BY e.seq DESC LIMIT 1
 ), mentioned AS MATERIALIZED (
  SELECT r.actor_id FROM qq_relations r WHERE $4='group' AND r.source_id=$1 AND r.score>=60 AND r.actor_id<>$3
@@ -49,11 +51,11 @@ const authorizedFacts = `WITH mention_context AS MATERIALIZED (
   AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id))
  AND (EXISTS(SELECT FROM events e JOIN qq_messages q ON q.event_id=e.id WHERE e.source_id=$1 AND e.thread_id=$2
   AND e.actor_id=r.actor_id AND q.sender_is_friend AND NOT q.anonymous AND length(btrim(q.sender_name))>=2
-  AND strpos(lower(coalesce((SELECT text FROM mention_context),$8::text)),lower(q.sender_name))>0)
+  AND strpos(lower(coalesce((SELECT text FROM mention_context),($8::text[])[1])),lower(q.sender_name))>0)
  OR EXISTS(SELECT FROM memory_fact_contents n WHERE n.source_id=$1 AND n.subject=r.actor_id AND n.active AND n.external_allowed
   AND n.visibility_level='chat_shareable' AND n.fact_key='称呼' AND (n.visibility='PRIVATE' OR n.thread_id=$2)
-  AND length(btrim(n.full_body))>=2 AND strpos(lower(coalesce((SELECT text FROM mention_context),$8::text)),lower(n.full_body))>0)
- OR EXISTS(SELECT FROM regexp_matches(coalesce((SELECT text FROM mention_context),$8::text),'@([0-9]+)','g') hit WHERE hit[1]=r.actor_id))
+  AND length(btrim(n.full_body))>=2 AND strpos(lower(coalesce((SELECT text FROM mention_context),($8::text[])[1])),lower(n.full_body))>0)
+ OR EXISTS(SELECT FROM regexp_matches(coalesce((SELECT text FROM mention_context),($8::text[])[1]),'@([0-9]+)','g') hit WHERE hit[1]=r.actor_id))
  ORDER BY r.actor_id LIMIT 3
 ), permitted AS MATERIALIZED (
  SELECT m.* FROM memory_fact_contents m WHERE m.source_id=$1 AND m.active AND m.external_allowed
@@ -96,7 +98,9 @@ func scopeArgs(a AccessScope, query string) []any {
 	case hasPhrase(query, "过去一年", "近一年"):
 		days = 365
 	}
-	return []any{a.Source, a.Thread, a.Actor, a.Kind, a.Group, "", days, query}
+	// Keep the query and its optional trigger identity together; later retrieval
+	// parameters retain their shared positions across lexical, vector and L2 reads.
+	return []any{a.Source, a.Thread, a.Actor, a.Kind, a.Group, "", days, []string{query, a.Event}}
 }
 
 func (s *QQStore) recall(ctx context.Context, a AccessScope, query string, epoch int64, queryVector ...*[]float32) ([]memory.Fact, []string, error) {
@@ -157,6 +161,9 @@ func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, e
 			facts = nil
 			for _, id := range ids {
 				if f, ok := byID[id]; ok {
+					if f.Subject != "bot_self" || !PublicFeedURL(f.SourceURL) {
+						f.SourceURL = ""
+					}
 					facts = append(facts, f)
 				}
 			}
@@ -323,7 +330,7 @@ func (s *QQStore) recallFacts(ctx context.Context, args []any, selection string)
   (SELECT nullif(btrim(q.sender_name),'') FROM events e JOIN qq_messages q ON q.event_id=e.id
    WHERE e.source_id=$1 AND e.thread_id=$2 AND e.actor_id=permitted.subject AND NOT q.anonymous
    AND nullif(btrim(q.sender_name),'') IS NOT NULL ORDER BY e.seq DESC LIMIT 1),
-  subject),(SELECT embedding FROM memory_embeddings v WHERE v.memory_id=permitted.id AND v.revision=permitted.revision AND v.space=`+spaceParameter+`) FROM permitted `+selection, args...)
+  subject),(SELECT embedding FROM memory_embeddings v WHERE v.memory_id=permitted.id AND v.revision=permitted.revision AND v.space=`+spaceParameter+`),coalesce(f.feed_url,'') FROM permitted LEFT JOIN LATERAL (SELECT f.url AS feed_url FROM bot_life_feeds f WHERE permitted.subject='bot_self' AND f.source_id=permitted.source_id AND f.promoted_memory_id=permitted.id ORDER BY f.id DESC LIMIT 1) f ON true `+selection, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -331,8 +338,11 @@ func (s *QQStore) recallFacts(ctx context.Context, args []any, selection string)
 	var facts []memory.Fact
 	for rows.Next() {
 		var f memory.Fact
-		if err = rows.Scan(&f.ID, &f.Revision, &f.Key, &f.Body, &f.Weight, &f.Format, &f.Kind, &f.Visibility, &f.ValidFrom, &f.Subject, &f.SubjectName, &f.Embedding); err != nil {
+		if err = rows.Scan(&f.ID, &f.Revision, &f.Key, &f.Body, &f.Weight, &f.Format, &f.Kind, &f.Visibility, &f.ValidFrom, &f.Subject, &f.SubjectName, &f.Embedding, &f.SourceURL); err != nil {
 			return nil, err
+		}
+		if f.Subject != "bot_self" || !PublicFeedURL(f.SourceURL) {
+			f.SourceURL = ""
 		}
 		facts = append(facts, f)
 	}

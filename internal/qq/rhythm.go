@@ -31,6 +31,7 @@ func PatrolInterval(score int, c GroupRhythm) time.Duration {
 }
 
 type GroupCandidate struct {
+	BotFollowUp, CalledBot, Question                                                   bool
 	OtherReply, TwoPartyChatter                                                        bool
 	QuotedBot, SameTopic, Friend, Substantial, Interest, Water, OtherMention, Answered bool
 	FriendScore, RecentReplies                                                         int
@@ -41,7 +42,7 @@ func ScoreGroupCandidate(c GroupCandidate) (int, string) {
 	score := 0
 	details := []string{}
 	add := func(label string, n int) { score += n; details = append(details, fmt.Sprintf("%s%+d", label, n)) }
-	add("活跃窗口", 35)
+	add("活跃窗口", 15)
 	if c.QuotedBot {
 		add("引用机器人", 45)
 	}
@@ -50,13 +51,22 @@ func ScoreGroupCandidate(c GroupCandidate) (int, string) {
 	}
 	if c.Friend {
 		if c.FriendScore >= 60 {
-			add("熟悉好友", 20)
+			add("熟悉好友", 16)
 		} else {
 			add("好友", 8)
 		}
 	}
 	if c.Substantial {
-		add("实质内容", 15)
+		add("实质内容", 12)
+	}
+	if c.Question {
+		add("实质提问", 20)
+	}
+	if c.BotFollowUp {
+		add("紧接机器人续话", 20)
+	}
+	if c.CalledBot {
+		add("直接喊名", 25)
 	}
 	if c.Interest {
 		add("公开兴趣", 15)
@@ -65,9 +75,8 @@ func ScoreGroupCandidate(c GroupCandidate) (int, string) {
 		add("水词或重复", -60)
 	}
 	if c.OtherMention {
-		add("他人点对点对话", -35)
-	}
-	if c.OtherReply {
+		add("他人点对点对话", -60)
+	} else if c.OtherReply {
 		add("引用他人", -35)
 	}
 	if c.TwoPartyChatter {
@@ -76,15 +85,17 @@ func ScoreGroupCandidate(c GroupCandidate) (int, string) {
 	if c.Answered {
 		add("问题已有回答", -40)
 	}
-	if c.SinceBot < 12*time.Second {
-		add("刚刚发言", -28)
-	} else if c.SinceBot < 30*time.Second {
-		add("近期发言", -16)
-	} else if c.SinceBot < time.Minute {
-		add("近期发言", -8)
+	if !c.BotFollowUp && !c.QuotedBot && !c.CalledBot {
+		if c.SinceBot < 12*time.Second {
+			add("刚刚发言", -28)
+		} else if c.SinceBot < 30*time.Second {
+			add("近期发言", -16)
+		} else if c.SinceBot < time.Minute {
+			add("近期发言", -8)
+		}
 	}
 	if c.RecentReplies > 0 {
-		add("两分钟发言密度", -8*c.RecentReplies)
+		add("两分钟发言密度", -12*c.RecentReplies)
 	}
 	return score, strings.Join(details, "；")
 }

@@ -64,10 +64,11 @@ func (s *QQStore) ScheduleGroupOpen(ctx context.Context, p qq.Policy, now time.T
 	}
 	var thread, group string
 	var score int
-	err = tx.QueryRow(ctx, `SELECT t.id::text,t.group_id,g.score FROM threads t JOIN qq_group_activity g ON g.thread_id=t.id JOIN sources s ON s.account_id=$2 AND s.id=$1 AND s.enabled WHERE t.logical_key='qq:'||$2||':group:'||t.group_id AND ($3='' OR t.group_id=$3) AND NOT t.group_id=ANY($4::text[]) AND ($5='' OR t.group_id=$5) AND g.score>=60 AND NOT g.proactive_optout AND coalesce(g.muted_until<=$6,true)
+	var lastAngle string
+	err = tx.QueryRow(ctx, `SELECT t.id::text,t.group_id,g.score,coalesce(g.last_open_angle,'') FROM threads t JOIN qq_group_activity g ON g.thread_id=t.id JOIN sources s ON s.account_id=$2 AND s.id=$1 AND s.enabled WHERE t.logical_key='qq:'||$2||':group:'||t.group_id AND ($3='' OR t.group_id=$3) AND NOT t.group_id=ANY($4::text[]) AND ($5='' OR t.group_id=$5) AND g.score>=60 AND NOT g.proactive_optout AND coalesce(g.muted_until<=$6,true)
  AND ($7 OR g.next_open_after<=$6 AND NOT EXISTS(SELECT FROM events e WHERE e.thread_id=t.id AND e.kind='qq_message' AND e.received_at>$6::timestamptz-$8::int*interval '1 minute'))
  AND NOT EXISTS(SELECT FROM events WHERE thread_id=t.id AND chat_pending) AND NOT EXISTS(SELECT FROM turns WHERE thread_id=t.id AND status IN ('running','queued')) AND NOT EXISTS(SELECT FROM actions a JOIN outbox o ON o.action_id=a.id WHERE a.thread_id=t.id AND o.status IN ('pending','sending'))
- ORDER BY (SELECT max(received_at) FROM events WHERE thread_id=t.id AND kind='qq_group_open') ASC NULLS FIRST,g.score DESC,t.id FOR UPDATE OF t SKIP LOCKED LIMIT 1`, s.SourceID, s.Account, target, disabledGroupIDs(p), p.TrialGroup, now, manual, c.MinIdleMinutes).Scan(&thread, &group, &score)
+ ORDER BY (SELECT max(received_at) FROM events WHERE thread_id=t.id AND kind='qq_group_open') ASC NULLS FIRST,g.score DESC,t.id FOR UPDATE OF t SKIP LOCKED LIMIT 1`, s.SourceID, s.Account, target, disabledGroupIDs(p), p.TrialGroup, now, manual, c.MinIdleMinutes).Scan(&thread, &group, &score, &lastAngle)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return skip("暂无符合条件的群")
 	}
@@ -80,11 +81,20 @@ func (s *QQStore) ScheduleGroupOpen(ctx context.Context, p qq.Policy, now time.T
 	if !manual && rand.Float64() >= .04+float64(score-60)*.002 {
 		return skip("本轮概率心跳保持安静")
 	}
+	var feedID *int64
+	err = tx.QueryRow(ctx, `SELECT f.id FROM bot_life_feeds f WHERE f.source_id=$1 AND f.state='ready' AND f.interest_score>=7 AND f.summarized_at>=now()-interval '7 days' AND NOT EXISTS(SELECT FROM bot_feed_deliveries d WHERE d.source_id=f.source_id AND d.feed_id=f.id AND d.target_id=$2 AND d.channel_kind IN ('group_open','external_event')) ORDER BY f.interest_score DESC,f.summarized_at DESC LIMIT 1`, s.SourceID, group).Scan(&feedID)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", "", err
+	}
+	angle := chooseOpenAngle(lastAngle, feedID != nil, rand.IntN)
+	if angle != "life_feed" {
+		feedID = nil
+	}
 	expires := now.Add(2 * time.Minute)
 	if !manual {
 		expires = minTime(expires, end)
 	}
-	_, err = tx.Exec(ctx, `WITH position AS(UPDATE threads SET next_seq=next_seq+1 WHERE id=$2 RETURNING next_seq-1 seq) INSERT INTO events(source_id,thread_id,seq,actor_id,dedup_key,kind,occurred_at,received_at,chat_pending,proactive_until,proactive_manual) SELECT $1,$2,seq,$3,'qq-group-open:'||$2::text||':'||seq,'qq_group_open',$4,$4,true,$5,$6 FROM position`, s.SourceID, thread, s.Account, now, expires, manual)
+	_, err = tx.Exec(ctx, `WITH position AS(UPDATE threads SET next_seq=next_seq+1 WHERE id=$2 RETURNING next_seq-1 seq) INSERT INTO events(source_id,thread_id,seq,actor_id,dedup_key,kind,occurred_at,received_at,chat_pending,proactive_until,proactive_manual,open_angle,open_feed_id) SELECT $1,$2,seq,$3,'qq-group-open:'||$2::text||':'||seq,'qq_group_open',$4,$4,true,$5,$6,$7,$8 FROM position`, s.SourceID, thread, s.Account, now, expires, manual, angle, feedID)
 	if err != nil {
 		return "", "", err
 	}
@@ -97,4 +107,19 @@ func (s *QQStore) ScheduleGroupOpen(ctx context.Context, p qq.Policy, now time.T
 func dayStart(now time.Time) time.Time {
 	n := now.In(beijing)
 	return time.Date(n.Year(), n.Month(), n.Day(), 0, 0, 0, 0, beijing)
+}
+
+// Mildly prefer personal everyday openings; avoid the last delivered angle.
+func chooseOpenAngle(last string, hasFeed bool, pick func(int) int) string {
+	choices := []string{"mood_life", "mood_life", "group_care", "weather_time"}
+	if hasFeed {
+		choices = append(choices, "life_feed", "life_feed")
+	}
+	filtered := choices[:0]
+	for _, a := range choices {
+		if a != last {
+			filtered = append(filtered, a)
+		}
+	}
+	return filtered[pick(len(filtered))]
 }

@@ -132,6 +132,7 @@ type Request struct {
 	DedupKey string          `json:"dedup_key,omitempty"`
 }
 type Action struct {
+	FeedID     int64           `json:"-"`
 	Mode       string          `json:"mode"`
 	DMFollowup *DMFollowup     `json:"-"`
 	FeedTime   int64           `json:"-"`
@@ -157,7 +158,16 @@ type Breaker struct {
 	OpenedAt *time.Time `json:"opened_at"`
 	Reason   string     `json:"reason"`
 }
+type FeedMaterial struct {
+	ID         int64  `json:"id"`
+	Title      string `json:"title"`
+	URL        string `json:"url"`
+	Summary    string `json:"summary"`
+	Impression string `json:"impression"`
+}
 type Material struct {
+	Feeds            []FeedMaterial             `json:"life_feeds"`
+	LifeState        string                     `json:"life_state"`
 	AvatarCandidates []string                   `json:"-"`
 	ImageHints       map[string]string          `json:"-"`
 	AvatarReviews    map[string]Review          `json:"-"`
@@ -177,6 +187,7 @@ type DMFollowup struct {
 	Summary string `json:"summary"`
 }
 type Decision struct {
+	FeedID     int64           `json:"feed_id,omitempty"`
 	DMFollowup *DMFollowup     `json:"dm_followup,omitempty"`
 	Action     string          `json:"action"`
 	Params     json.RawMessage `json:"params"`

@@ -3,10 +3,8 @@ package store
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"net/http"
 
 	"lunarvow/internal/qq"
 	"lunarvow/internal/worker/sticker"
@@ -68,14 +66,24 @@ func (s *QQStore) ChatImages(ctx context.Context, t *Turn) ([]ChatImage, error) 
 // Only local metadata is consulted; image downloads happen in the worker.
 func (s *QQStore) KnownChatSticker(ctx context.Context, thread string, seg qq.Segment, raw []byte) (bool, []string, error) {
 	key, _ := sticker.Reference(seg)
-	hash := ""
-	if len(raw) > 0 {
-		if clean, err := stickerPixels(raw); err == nil {
-			raw = clean
+	if key != "" {
+		known, tags, err := s.knownChatSticker(ctx, thread, key, "")
+		if err != nil || known {
+			return known, tags, err
 		}
-		sum := sha256.Sum256(raw)
-		hash = hex.EncodeToString(sum[:])
 	}
+	if len(raw) == 0 || len(raw) > MaxStickerBytes {
+		return false, nil, nil
+	}
+	clean, err := stickerPixelsContext(ctx, raw)
+	if err != nil {
+		return false, nil, nil
+	}
+	sum := sha256.Sum256(clean)
+	return s.knownChatSticker(ctx, thread, "", hex.EncodeToString(sum[:]))
+}
+
+func (s *QQStore) knownChatSticker(ctx context.Context, thread, key, hash string) (bool, []string, error) {
 	var known bool
 	var tags []string
 	err := s.Pool.QueryRow(ctx, `SELECT count(*)>0,coalesce(array_agg(DISTINCT tag) FILTER(WHERE tag<>''),'{}') FROM qq_media_items m LEFT JOIN LATERAL unnest(m.tags) tag ON true
@@ -84,11 +92,7 @@ func (s *QQStore) KnownChatSticker(ctx context.Context, thread string, seg qq.Se
 }
 
 func ChatImageData(raw []byte) (string, error) {
-	clean, err := stickerPixels(raw)
-	if err != nil {
-		return "", err
-	}
-	return "data:" + http.DetectContentType(clean) + ";base64," + base64.StdEncoding.EncodeToString(clean), nil
+	return PrepareChatVisionImage(context.Background(), raw)
 }
 
 // Text attachments stay in this turn and are never imported into the knowledge library.

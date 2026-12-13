@@ -16,12 +16,14 @@ import (
 )
 
 type Worker struct {
+	RSSURLs []string
+	RSS     *RSSFetcher
 	Lookup  task.Lookup
 	Queries func(context.Context, task.SurfContext) ([]string, error)
 }
 
 func (w Worker) Run(ctx context.Context, enabled bool, tags task.SurfContext, maxItems ...int) ([]task.Hit, error) {
-	if !enabled || w.Lookup == nil || w.Queries == nil {
+	if !enabled || ((w.Lookup == nil || w.Queries == nil) && len(w.RSSURLs) == 0) {
 		return nil, nil
 	}
 	limit := 2
@@ -30,12 +32,62 @@ func (w Worker) Run(ctx context.Context, enabled bool, tags task.SurfContext, ma
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(45+max(0, limit-2)*5)*time.Second)
 	defer cancel()
-	queries, err := w.Queries(ctx, tags)
-	if err != nil {
-		return nil, err
-	}
 	hits := []task.Hit{}
 	seen := map[string]bool{}
+	hasSearch := w.Lookup != nil && w.Queries != nil
+	if len(w.RSSURLs) > 0 {
+		fetcher := w.RSS
+		if fetcher == nil {
+			fetcher = &RSSFetcher{}
+		}
+		rssLimit := limit
+		if hasSearch && limit >= 2 {
+			rssLimit = max(1, limit/2)
+		}
+		start := fetcher.sourceStart(len(w.RSSURLs))
+		batches := make([][]task.Hit, len(w.RSSURLs))
+		for i := range w.RSSURLs {
+			raw := w.RSSURLs[(start+i)%len(w.RSSURLs)]
+			found, e := fetcher.Fetch(ctx, raw)
+			if e != nil {
+				continue
+			}
+			batches[i] = found
+		}
+		// Take one fresh item per source per pass, rotating the first source each run.
+		for len(hits) < rssLimit {
+			added := false
+			for i := range batches {
+				for len(batches[i]) > 0 {
+					h := batches[i][0]
+					batches[i] = batches[i][1:]
+					if seen[h.URL] || !fetcher.claim(h.URL) {
+						continue
+					}
+					seen[h.URL] = true
+					hits = append(hits, h)
+					added = true
+					break
+				}
+				if len(hits) >= rssLimit {
+					break
+				}
+			}
+			if !added {
+				break
+			}
+		}
+	}
+	if !hasSearch || len(hits) >= limit {
+		return hits, nil
+	}
+	queries, err := w.Queries(ctx, tags)
+	if err != nil {
+		if len(hits) > 0 {
+			return hits, nil
+		}
+		return nil, err
+	}
 	var lookupErr error
 	searched := false
 	slog.InfoContext(ctx, "自主搜索开始", "queries", min(2, len(queries)), "limit", limit)
@@ -72,7 +124,7 @@ func (w Worker) Run(ctx context.Context, enabled bool, tags task.SurfContext, ma
 			}
 		}
 	}
-	if !searched && lookupErr != nil {
+	if !searched && lookupErr != nil && len(hits) == 0 {
 		return nil, lookupErr
 	}
 	return hits, nil
@@ -129,6 +181,7 @@ func publicClient() (*http.Client, *http.Transport) {
 
 	return &client, tr
 }
+
 const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 func setBrowserHeaders(req *http.Request, accept, referer string) {

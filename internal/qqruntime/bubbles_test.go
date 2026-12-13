@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -40,8 +41,10 @@ func TestBubbleDeliveryShapesAndEchoes(t *testing.T) {
 					if echo != main {
 						t.Fatal("last part lost main echo", echo)
 					}
-				} else if !strings.HasPrefix(echo, main+":part-") || validUUID(strings.TrimPrefix(echo, "action:")) {
-					t.Fatal("part can finalize the action", echo)
+				}
+				id, part, ok := parseActionEcho(echo)
+				if !ok || id != d.ActionID || part != (calls < tc.count) {
+					t.Fatal("echo lost its action or part identity", echo)
 				}
 				raw, _ := json.Marshal(p["message"])
 				var segments []struct {
@@ -66,7 +69,7 @@ func TestBubbleDeliveryShapesAndEchoes(t *testing.T) {
 					t.Fatal("short written period remains")
 				}
 				zero := 0
-				return napcat.Response{Status: "ok", Retcode: &zero, Data: json.RawMessage(`{"message_id":12345}`)}, true, nil
+				return napcat.Response{Status: "ok", Retcode: &zero, Data: json.RawMessage(`{"message_id":` + strconv.Itoa(12345+calls) + `}`)}, true, nil
 			}
 			wait := func(_ context.Context, delay time.Duration) bool {
 				pauses++
@@ -79,11 +82,25 @@ func TestBubbleDeliveryShapesAndEchoes(t *testing.T) {
 				}
 				return true
 			}
-			state, _, receipt := sendDeliveryBubbles(t.Context(), d, params, media, send, wait, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-			if state != "confirmed" || receipt != "12345" || calls != tc.count || pauses != tc.count-1 {
+			state, _, receipt, receipts := sendDeliveryBubbles(t.Context(), d, params, media, send, wait, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if state != "confirmed" || receipt != strconv.Itoa(12345+tc.count) || calls != tc.count || pauses != tc.count-1 || len(receipts) != tc.count {
 				t.Fatal(state, receipt, calls, pauses)
 			}
+			for i, id := range receipts {
+				if id != strconv.Itoa(12346+i) {
+					t.Fatal("confirmed bubble overwritten", receipts)
+				}
+			}
 		})
+	}
+}
+
+func TestActionEchoParserRejectsMalformedParts(t *testing.T) {
+	const id = "01234567-0123-0123-0123-012345678901"
+	for _, echo := range []string{"action:" + id + ":part-0", "action:" + id + ":part--1", "action:" + id + ":part-01", "action:" + id + ":part-1:extra", "action:" + id + ":oops", "other:" + id} {
+		if _, _, ok := parseActionEcho(echo); ok {
+			t.Fatal("invalid echo accepted", echo)
+		}
 	}
 }
 
@@ -116,8 +133,8 @@ func TestPartialBubbleDeliveryNeverRequestsReplay(t *testing.T) {
 				}
 				return nil
 			}
-			state, code, receipt := sendDeliveryBubbles(t.Context(), d, map[string]any{}, media, send, wait, mark, slog.New(slog.NewTextHandler(io.Discard, nil)))
-			if state != "confirmed" || code != "partial_delivery" || receipt != "123" {
+			state, code, receipt, receipts := sendDeliveryBubbles(t.Context(), d, map[string]any{}, media, send, wait, mark, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if state != "confirmed" || code != "partial_delivery" || receipt != "123" || len(receipts) != 1 {
 				t.Fatal("confirmed text could replay", state, code, receipt)
 			}
 		})
@@ -142,7 +159,7 @@ func TestUncertainStickerRetainsLateReceiptAccounting(t *testing.T) {
 		var attached []bool
 		mark := func(v bool) error { attached = append(attached, v); return nil }
 		wait := func(context.Context, time.Duration) bool { return true }
-		state, _, _ := sendDeliveryBubbles(t.Context(), d, map[string]any{}, map[string]string{"type": "face"}, send, wait, mark, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		state, _, _, _ := sendDeliveryBubbles(t.Context(), d, map[string]any{}, map[string]string{"type": "face"}, send, wait, mark, slog.New(slog.NewTextHandler(io.Discard, nil)))
 		if pure {
 			if state != "unknown" || len(attached) != 1 || !attached[0] {
 				t.Fatal("late pure-sticker receipt lost its media", state, attached)

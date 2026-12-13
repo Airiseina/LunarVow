@@ -8,13 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"lunarvow/internal/worker/surf"
 	"lunarvow/internal/worker/sticker"
+	"lunarvow/internal/worker/surf"
 )
 
 type SurfImageItemReport struct {
@@ -116,14 +115,14 @@ func (s *QQStore) HarvestSurfImages(ctx context.Context, source string, candidat
 			report.Items = append(report.Items, SurfImageItemReport{URL: c.URL, Outcome: "skipped", Reason: "外层超时中止"})
 			break
 		}
-		raw, err := surf.DownloadMedia(ctx, c.URL, c.Referer)
+		raw, err := surf.DownloadMediaWithLimit(ctx, c.URL, c.Referer, MaxStickerBytes)
 		if err != nil {
 			report.FailedDownloads++
 			report.Items = append(report.Items, SurfImageItemReport{URL: c.URL, Outcome: "download_failed", Reason: err.Error()})
 			continue
 		}
 		report.Downloaded++
-		clean, err := stickerPixels(raw)
+		clean, err := stickerPixelsContext(ctx, raw)
 		if err != nil {
 			report.RejectedStickers++
 			report.Items = append(report.Items, SurfImageItemReport{URL: c.URL, Outcome: "rejected", Reason: "图片解码校验失败：" + err.Error(), Bytes: len(raw)})
@@ -150,7 +149,11 @@ func (s *QQStore) HarvestSurfImages(ctx context.Context, source string, candidat
 			report.Items = append(report.Items, SurfImageItemReport{URL: c.URL, Outcome: "skipped", Reason: "未配置视觉模型（vision）", Bytes: len(clean)})
 			continue
 		}
-		imageData := "data:" + http.DetectContentType(clean) + ";base64," + base64.StdEncoding.EncodeToString(clean)
+		imageData, err := stickerVisionData(ctx, clean)
+		if err != nil {
+			report.Items = append(report.Items, SurfImageItemReport{URL: c.URL, Outcome: "vision_failed", Reason: err.Error(), Bytes: len(clean)})
+			continue
+		}
 		rawTag, err := tagger(ctx, imageData, nil)
 		if err != nil {
 			report.Items = append(report.Items, SurfImageItemReport{URL: c.URL, Outcome: "vision_failed", Reason: "视觉鉴图失败：" + err.Error(), Bytes: len(clean)})

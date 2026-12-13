@@ -14,7 +14,6 @@ import (
 	"image/jpeg"
 	"image/png"
 	"log/slog"
-	"net/http"
 	"strings"
 	"time"
 
@@ -128,7 +127,7 @@ func (l Library) ImportSticker(ctx context.Context, kind, target, tag string, ra
 	if !validStickerTag(tag) {
 		return ErrSticker
 	}
-	clean, err := stickerPixels(raw)
+	clean, err := stickerPixelsContext(ctx, raw)
 	if err != nil {
 		return err
 	}
@@ -238,6 +237,10 @@ func (l Library) UpdateSticker(ctx context.Context, id int64, tag string, revoke
 }
 
 func stickerPixels(raw []byte) ([]byte, error) {
+	return stickerPixelsContext(context.Background(), raw)
+}
+
+func stickerPixelsContext(ctx context.Context, raw []byte) ([]byte, error) {
 	if len(raw) == 0 || len(raw) > MaxStickerBytes {
 		return nil, ErrSticker
 	}
@@ -245,6 +248,11 @@ func stickerPixels(raw []byte) ([]byte, error) {
 	if err != nil || (format != "png" && format != "jpeg" && format != "gif") || config.Width <= 0 || config.Height <= 0 || config.Width > 16_000_000/config.Height {
 		return nil, ErrSticker
 	}
+	release, err := acquireImageDecode(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	if format == "gif" {
 		if !gifWithinBudget(raw) {
 			return nil, ErrSticker
@@ -253,7 +261,7 @@ func stickerPixels(raw []byte) ([]byte, error) {
 		if err != nil {
 			return nil, ErrSticker
 		}
-		var clean bytes.Buffer
+		clean := cappedImageBuffer{limit: MaxStickerBytes}
 		if err = gif.EncodeAll(&clean, animation); err != nil || clean.Len() > MaxStickerBytes {
 			return nil, ErrSticker
 		}
@@ -264,7 +272,7 @@ func stickerPixels(raw []byte) ([]byte, error) {
 		return nil, ErrSticker
 	}
 	// Encode only pixels. Embedded metadata and any trailing bytes are discarded.
-	var clean bytes.Buffer
+	clean := cappedImageBuffer{limit: MaxStickerBytes}
 	if format == "jpeg" {
 		err = jpeg.Encode(&clean, img, &jpeg.Options{Quality: 86})
 	} else {
@@ -285,7 +293,7 @@ func gifWithinBudget(raw []byte) bool {
 	if raw[10]&0x80 != 0 {
 		pos += 3 << (uint(raw[10]&7) + 1)
 	}
-	frames, pixels := 0, 0
+	frames, pixels := 0, int64(0)
 	for pos < len(raw) {
 		switch raw[pos] {
 		case 0x3b:
@@ -299,8 +307,8 @@ func gifWithinBudget(raw []byte) bool {
 			width := int(binary.LittleEndian.Uint16(raw[pos+5 : pos+7]))
 			height := int(binary.LittleEndian.Uint16(raw[pos+7 : pos+9]))
 			frames++
-			pixels += width * height
-			if frames > 256 || pixels > 32_000_000 {
+			pixels += int64(width) * int64(height)
+			if width <= 0 || height <= 0 || frames > 384 || pixels > 64_000_000 {
 				return false
 			}
 			packed := raw[pos+9]
@@ -563,7 +571,11 @@ func (s *QQStore) ClaimStickerVision(ctx context.Context, lease ...time.Duration
 		_ = s.CompleteStickerVision(ctx, job, "", err)
 		return nil, err
 	}
-	job.Data = "data:" + http.DetectContentType(raw) + ";base64," + base64.StdEncoding.EncodeToString(raw)
+	job.Data, err = stickerVisionData(ctx, raw)
+	if err != nil {
+		_ = s.CompleteStickerVision(ctx, job, "", err)
+		return nil, err
+	}
 	return job, nil
 }
 

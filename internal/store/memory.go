@@ -11,7 +11,7 @@ import (
 	"lunarvow/internal/trace"
 )
 
-type AccessScope struct{ Source, Thread, Actor, Kind, Group string }
+type AccessScope struct{ Source, Thread, Actor, Kind, Group, Event string }
 
 // All long-term memory entry points require both the original admission decision
 // and current eligibility. Later increases never promote old conversations.
@@ -33,7 +33,7 @@ func (s *QQStore) memoryEligible(ctx context.Context, q taskQuery, event string)
 }
 
 func (s *QQStore) scope(thread string, m qq.Message) AccessScope {
-	return AccessScope{s.SourceID, thread, m.Actor, m.Kind, m.Group}
+	return AccessScope{Source: s.SourceID, Thread: thread, Actor: m.Actor, Kind: m.Kind, Group: m.Group}
 }
 func currentMemory(ctx context.Context, q taskQuery, a AccessScope, lock bool) (int64, error) {
 	var epoch int64

@@ -146,9 +146,12 @@ func (s SeaweedFSBlobStore) request(ctx context.Context, method, key string, dat
 	if method != http.MethodGet {
 		return nil, nil
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, (5<<20)+1))
-	if err != nil || len(raw) > 5<<20 {
-		return nil, errors.New("SeaweedFS 图片读取失败或超过 5 MiB")
+	if resp.ContentLength > 10<<20 {
+		return nil, errors.New("SeaweedFS 图片读取失败或超过 10 MiB")
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, (10<<20)+1))
+	if err != nil || len(raw) > 10<<20 {
+		return nil, errors.New("SeaweedFS 图片读取失败或超过 10 MiB")
 	}
 	return raw, nil
 }

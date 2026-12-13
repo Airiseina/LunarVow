@@ -26,8 +26,20 @@ func TestStickerPreservesAnimationWithinBudget(t *testing.T) {
 	if err != nil || len(decoded.Image) != 2 || decoded.Delay[1] != 9 || decoded.LoopCount != 3 || decoded.Image[1].ColorIndexAt(0, 0) != 1 {
 		t.Fatal("animated sticker was flattened", err)
 	}
-	animation.Image = make([]*image.Paletted, 257)
-	animation.Delay = make([]int, 257)
+	animation.Image = make([]*image.Paletted, 300)
+	animation.Delay = make([]int, 300)
+	for i := range animation.Image {
+		animation.Image[i] = first
+	}
+	raw.Reset()
+	if err = gif.EncodeAll(&raw, animation); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = stickerPixels(raw.Bytes()); err != nil {
+		t.Fatal("legal 300-frame animation rejected", err)
+	}
+	animation.Image = make([]*image.Paletted, 385)
+	animation.Delay = make([]int, 385)
 	for i := range animation.Image {
 		animation.Image[i] = first
 	}

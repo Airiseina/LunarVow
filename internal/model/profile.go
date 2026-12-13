@@ -34,7 +34,7 @@ func (g *Gateway) ProfileDecision(ctx context.Context, action string, payload js
 	if action == "qzone_interact" && material.AllowedActions == nil {
 		material.AllowedActions = []string{}
 	}
-	publicMaterial := map[string]any{"bot_public": material.Self, "friend_chat_shareable": material.Friend, "allowed_actions": material.AllowedActions}
+	publicMaterial := map[string]any{"life_feeds": material.Feeds, "life_state": material.LifeState, "bot_public": material.Self, "friend_chat_shareable": material.Friend, "allowed_actions": material.AllowedActions}
 	imageHandles := map[string]string{}
 	handles := []map[string]string{}
 	for i, img := range material.Images[:min(6, len(material.Images))] {

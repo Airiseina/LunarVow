@@ -12,13 +12,23 @@ import (
 )
 
 type Participation struct {
-	Ledger *store.QQStore
-	Policy qq.Policy
-	Client *napcat.Client
-	Log    *slog.Logger
+	Ledger    *store.QQStore
+	GroupWake <-chan struct{}
+	Policy    qq.Policy
+	Client    *napcat.Client
+	Log       *slog.Logger
+}
+
+type GroupParticipationStore interface {
+	ScheduleParticipation(context.Context, qq.Policy, ...bool) error
+	NextGroupInspection(context.Context, qq.Policy) (time.Duration, error)
 }
 
 func (p Participation) Groups(ctx context.Context) {
+	p.groups(ctx, p.Ledger)
+}
+
+func (p Participation) groups(ctx context.Context, ledger GroupParticipationStore) {
 	tick := time.NewTimer(0)
 	defer tick.Stop()
 	for {
@@ -26,17 +36,24 @@ func (p Participation) Groups(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			db, cancel := context.WithTimeout(ctx, 2*time.Second)
-			err := p.Ledger.ScheduleParticipation(db, p.Policy)
-			delay, readErr := p.Ledger.NextGroupInspection(db, p.Policy)
-			if err != nil || readErr != nil {
-				delay = 10 * time.Second
+		case <-p.GroupWake:
+			if !tick.Stop() {
+				select {
+				case <-tick.C:
+				default:
+				}
 			}
-			tick.Reset(delay)
-			cancel()
-			if err != nil && ctx.Err() == nil {
-				p.Log.Warn("群聊巡检调度失败", "code", "database_unavailable")
-			}
+		}
+		db, cancel := context.WithTimeout(ctx, 2*time.Second)
+		err := ledger.ScheduleParticipation(db, p.Policy)
+		delay, readErr := ledger.NextGroupInspection(db, p.Policy)
+		if err != nil || readErr != nil {
+			delay = 10 * time.Second
+		}
+		tick.Reset(delay)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			p.Log.Warn("群聊巡检调度失败", "code", "database_unavailable")
 		}
 	}
 }

@@ -20,19 +20,22 @@ import (
 )
 
 type Config struct {
-	PluginRunnerURL string        `json:"plugin_runner_url"`
-	HTTP            HTTP          `json:"http"`
-	Admin           Admin         `json:"admin"`
-	Database        Database      `json:"database"`
-	QQ              QQ            `json:"qq"`
-	Model           Model         `json:"model"`
-	Storage         Storage       `json:"storage"`
-	Search          Search        `json:"search"`
-	Memory          Memory        `json:"memory"`
-	RSI             RSI           `json:"rsi"`
-	Log             Log           `json:"log"`
-	Redline         redline.Terms `json:"redline"`
-	dir             string
+	PluginRunnerURL string   `json:"plugin_runner_url"`
+	HTTP            HTTP     `json:"http"`
+	Admin           Admin    `json:"admin"`
+	Database        Database `json:"database"`
+	Surf            struct {
+		RSSURLs []string `json:"rss_urls"`
+	} `json:"surf"`
+	QQ      QQ            `json:"qq"`
+	Model   Model         `json:"model"`
+	Storage Storage       `json:"storage"`
+	Search  Search        `json:"search"`
+	Memory  Memory        `json:"memory"`
+	RSI     RSI           `json:"rsi"`
+	Log     Log           `json:"log"`
+	Redline redline.Terms `json:"redline"`
+	dir     string
 }
 type Search struct {
 	BraveBaseURL    string `json:"brave_base_url"`
@@ -86,6 +89,7 @@ type Database struct {
 	MaxConnections int    `json:"max_connections"`
 }
 type QQ struct {
+	WeatherCity           string   `json:"weather_city"`
 	ReverseWS             bool     `json:"reverse_ws"`
 	TrialGroup            string   `json:"trial_group"`
 	ProactiveDM           bool     `json:"proactive_dm"`
@@ -175,6 +179,7 @@ func Load(path string) (Config, error) {
 		"DB_PASSWORD_FILE": &c.Database.PasswordFile, "DB_SSLMODE": &c.Database.SSLMode,
 		"QQ_STATUS_URL": &c.QQ.StatusURL, "QQ_TOKEN_FILE": &c.QQ.TokenFile,
 		"QQ_WEBSOCKET_URL": &c.QQ.WebSocketURL, "QQ_ACCOUNT_ID": &c.QQ.AccountID, "QQ_ADMIN_ID": &c.QQ.AdminID,
+		"QQ_WEATHER_CITY": &c.QQ.WeatherCity,
 		"QQ_TRIAL_GROUP":  &c.QQ.TrialGroup,
 		"QQ_VISION_MODEL": &c.QQ.VisionModel, "QQ_VISION_PROVIDER": &c.QQ.VisionProvider,
 		"RSI_CRITIC_PROVIDER": &c.RSI.CriticProvider, "RSI_CRITIC_MODEL": &c.RSI.CriticModel,
@@ -206,7 +211,7 @@ func Load(path string) (Config, error) {
 		"MODEL_MEMORY_TRANSFORM_MAX_TOKENS": &c.Model.MemoryTransformMaxTokens, "MODEL_MEMORY_TRANSFORM_TIMEOUT_SECONDS": &c.Model.MemoryTransformTimeoutSeconds,
 		"MODEL_STICKER_VISION_TIMEOUT_SECONDS": &c.Model.StickerVisionTimeoutSeconds,
 		"MODEL_ROUTE_MAX_TOKENS":               &c.Model.RouteMaxTokens,
-		"RSI_CRITIC_MAX_TOKENS":  &c.RSI.CriticMaxTokens, "RSI_CRITIC_TIMEOUT_SECONDS": &c.RSI.CriticTimeoutSeconds,
+		"RSI_CRITIC_MAX_TOKENS":                &c.RSI.CriticMaxTokens, "RSI_CRITIC_TIMEOUT_SECONDS": &c.RSI.CriticTimeoutSeconds,
 	} {
 		if v, ok := os.LookupEnv("LUNARVOW_" + name); ok {
 			i, err := strconv.Atoi(v)
@@ -256,6 +261,14 @@ func Load(path string) (Config, error) {
 				if word := strings.TrimSpace(term); word != "" {
 					*target = append(*target, word)
 				}
+			}
+		}
+	}
+	if value, ok := os.LookupEnv("LUNARVOW_SURF_RSS_URLS"); ok {
+		c.Surf.RSSURLs = nil
+		for _, raw := range strings.Split(value, ",") {
+			if v := strings.TrimSpace(raw); v != "" {
+				c.Surf.RSSURLs = append(c.Surf.RSSURLs, v)
 			}
 		}
 	}

@@ -54,6 +54,7 @@ type Fact struct {
 	FilterReason             string
 	ValidFrom                time.Time
 	Subject, SubjectName     string
+	SourceURL                string `json:"-"`
 	ID, Revision             int64
 	Key, Body                string
 	Weight                   int

@@ -72,22 +72,15 @@ func (s ExternalPlugins) scheduleFeedEvents(ctx context.Context, tx pgx.Tx, f Li
 			break
 		}
 	}
-	rows, err = tx.Query(ctx, `SELECT t.group_id FROM threads t JOIN qq_group_activity g ON g.thread_id=t.id JOIN sources s ON s.id=$1 AND t.logical_key='qq:'||s.account_id||':group:'||t.group_id WHERE g.score>=60 AND NOT g.proactive_optout AND coalesce(g.muted_until<=now(),true) AND EXISTS(SELECT FROM events e WHERE e.thread_id=t.id AND e.kind='qq_message' AND e.received_at>now()-interval '24 hours') ORDER BY g.score DESC,t.id LIMIT 2`, s.SourceID)
+
+	groups, err := feedGroupCandidates(ctx, tx, s.SourceID, f.ID)
 	if err != nil {
 		return err
 	}
-	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-		targets = append(targets, target{"group", id})
+	for _, g := range rankFeedGroups(strings.Join(r.Tags, " ")+" "+r.Summary, groups) {
+		targets = append(targets, target{"group", g.ID})
 	}
-	rows.Close()
-	if rows.Err() != nil {
-		return rows.Err()
-	}
+
 	for _, t := range targets {
 		if count >= dailyLimit {
 			break
@@ -104,4 +97,72 @@ func (s ExternalPlugins) scheduleFeedEvents(ctx context.Context, tx pgx.Tx, f Li
 		count += int(tag.RowsAffected())
 	}
 	return nil
+}
+
+type feedGroup struct {
+	ID, Text  string
+	Affinity  int
+	Relevance float64
+}
+
+// SQL removes private, anonymous, blocked and previously delivered material before BM25.
+func feedGroupCandidates(ctx context.Context, tx pgx.Tx, source string, feedID int64) ([]feedGroup, error) {
+	rows, err := tx.Query(ctx, `SELECT t.group_id,g.score,coalesce((
+ SELECT string_agg(body,' ') FROM (
+ SELECT left(coalesce(c.text_body,q.text_body),500) body FROM events e JOIN qq_messages q ON q.event_id=e.id LEFT JOIN conversation_messages_cold c ON c.event_id=e.id
+ WHERE e.source_id=$1 AND e.thread_id=t.id AND e.received_at>=now()-interval '48 hours' AND NOT q.anonymous
+ AND NOT EXISTS(SELECT FROM qq_relations r WHERE r.source_id=e.source_id AND r.actor_id=e.actor_id AND r.score<0)
+ AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id) ORDER BY e.seq DESC LIMIT 50
+ ) recent),'')||' '||coalesce((SELECT string_agg(body,' ') FROM (
+ SELECT left(m.fact_key||' '||m.full_body,500) body FROM memory_fact_contents m
+ WHERE m.source_id=$1 AND m.thread_id=t.id AND m.active AND m.external_allowed AND m.visibility_level='chat_shareable'
+ AND m.visibility='GROUP_ONLY' AND `+admittedMemoryFact+`
+ AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=m.source_event_id)
+ AND EXISTS(SELECT FROM qq_relations r WHERE r.source_id=m.source_id AND r.actor_id=m.subject AND r.score>=60)
+ ORDER BY m.valid_from DESC LIMIT 10) topics),'')
+ FROM threads t JOIN qq_group_activity g ON g.thread_id=t.id JOIN sources s ON s.id=$1 AND t.logical_key='qq:'||s.account_id||':group:'||t.group_id
+ WHERE g.score>=60 AND NOT g.proactive_optout AND coalesce(g.muted_until<=now(),true)
+ AND EXISTS(SELECT FROM events e JOIN qq_messages q ON q.event_id=e.id WHERE e.source_id=$1 AND e.thread_id=t.id AND e.received_at>=now()-interval '48 hours' AND NOT q.anonymous
+ AND NOT EXISTS(SELECT FROM qq_relations r WHERE r.source_id=e.source_id AND r.actor_id=e.actor_id AND r.score<0))
+ AND NOT EXISTS(SELECT FROM bot_feed_deliveries d WHERE d.source_id=$1 AND d.feed_id=$2 AND d.target_id=t.group_id AND d.channel_kind IN ('group_open','external_event')) ORDER BY t.id`, source, feedID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var groups []feedGroup
+	for rows.Next() {
+		var g feedGroup
+		if err = rows.Scan(&g.ID, &g.Affinity, &g.Text); err != nil {
+			return nil, err
+		}
+		groups = append(groups, g)
+	}
+	return groups, rows.Err()
+}
+func rankFeedGroups(query string, groups []feedGroup) []feedGroup {
+	groups = append([]feedGroup(nil), groups...)
+	for i := range groups {
+		groups[i].Relevance = 0
+	}
+	facts := make([]memory.Fact, len(groups))
+	for i, g := range groups {
+		facts[i] = memory.Fact{ID: int64(i + 1), Body: g.Text}
+	}
+	for _, hit := range retriever.KeywordScores(query, facts) {
+		groups[hit.ID-1].Relevance = hit.Score
+	}
+	sort.SliceStable(groups, func(i, j int) bool {
+		if groups[i].Relevance != groups[j].Relevance {
+			return groups[i].Relevance > groups[j].Relevance
+		}
+		return groups[i].Affinity > groups[j].Affinity
+	})
+	if len(groups) > 0 && groups[0].Relevance > 0 {
+		n := 0
+		for n < len(groups) && groups[n].Relevance > 0 {
+			n++
+		}
+		groups = groups[:n]
+	}
+	return groups[:min(2, len(groups))]
 }

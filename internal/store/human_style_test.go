@@ -1,11 +1,41 @@
 package store
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestDynamicStyleContextStaysSmallAndRelevant(t *testing.T) {
+	var few []FewShotRecord
+	var expressions []ExpressionRecord
+	for i := range 6 {
+		few = append(few, FewShotRecord{Scenario: "daily", UserText: fmt.Sprint("hello", i), BotReply: "好呀", Score: 5})
+		expressions = append(expressions, ExpressionRecord{Situation: fmt.Sprint("daily", i), StyleNote: "casual", Support: 5})
+	}
+	few = append(few, FewShotRecord{Scenario: "postgres vacuum", UserText: "postgres vacuum", BotReply: "查查长事务", Score: 5})
+	expressions = append(expressions, ExpressionRecord{Situation: "postgres vacuum", StyleNote: "casual", Support: 1})
+	for _, text := range []string{fewShotContext(few, "global", "postgres vacuum"), fewShotContext(nil, "global", "")} {
+		if got := strings.Count(text, "\n- "); got != 2 {
+			t.Fatal("few-shot count", got, text)
+		}
+	}
+	if text := fewShotContext(few, "global", "postgres vacuum"); !strings.Contains(text, "postgres vacuum") {
+		t.Fatal("relevant sample absent", text)
+	}
+	text := expressionsContext(expressions, "global", "postgres vacuum")
+	if strings.Count(text, "\n- ") != 2 || !strings.Contains(strings.Split(text, "\n")[1], "postgres vacuum") {
+		t.Fatal("expression selection", text)
+	}
+	for i := range expressions {
+		expressions[i].Support = 1
+	}
+	if text = expressionsContext(expressions, "global", "unrelated"); strings.Count(text, "\n- ") != 1 {
+		t.Fatal("weak expressions piled up", text)
+	}
+}
 
 func TestDecayMoodHalfLife(t *testing.T) {
 	now := time.Date(2026, 12, 8, 8, 0, 0, 0, time.UTC) // 16:00 CST (baseline valence=0.25, energy=0.70, snark=0.52)

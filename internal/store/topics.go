@@ -129,8 +129,11 @@ func (s *QQStore) resolveTopicReference(ctx context.Context, tx pgx.Tx, event, t
       SELECT q.event_id,NULL::uuid AS action_id FROM qq_messages q WHERE q.platform_message_id=$4
       UNION ALL
       SELECT a.event_id,a.id FROM message_anchors anchor
-      JOIN outbox o ON o.platform_message_id=anchor.platform_message_id AND o.status='confirmed'
-      JOIN actions a ON a.id=o.action_id AND a.source_id=anchor.source_id AND a.thread_id=anchor.thread_id
+      JOIN actions a ON a.id=COALESCE(anchor.action_id,(SELECT legacy.action_id FROM outbox legacy
+        WHERE legacy.platform_message_id=anchor.platform_message_id AND legacy.action_id IN
+        (SELECT id FROM actions WHERE source_id=anchor.source_id AND thread_id=anchor.thread_id) LIMIT 1))
+        AND a.source_id=anchor.source_id AND a.thread_id=anchor.thread_id
+      JOIN outbox o ON o.action_id=a.id AND o.status='confirmed'
       JOIN events origin ON origin.id=a.event_id
       WHERE anchor.source_id=$1 AND anchor.thread_id=$2 AND anchor.platform_message_id=$4
       AND (a.turn_id IS NOT NULL OR (a.task_reply_kind='result' AND EXISTS(
