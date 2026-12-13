@@ -12,6 +12,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"math/rand"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -259,6 +260,13 @@ func TestSharedDecodeGateCancellationAndConcurrency(t *testing.T) {
 	wg.Wait()
 	if len(imageDecodeSlot) != 0 {
 		t.Fatal("decode slot leaked")
+	}
+}
+
+func TestKnownChatStickerSQLNoBareTag(t *testing.T) {
+	// qq_media_items already has a scalar tag column alongside the tags array.
+	if regexp.MustCompile(`(?i)(^|[^.\w])tag\b`).MatchString(knownChatStickerSQL) {
+		t.Fatal("knownChatSticker must qualify the unnested tag to avoid ambiguity with qq_media_items.tag")
 	}
 }
 

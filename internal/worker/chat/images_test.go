@@ -8,13 +8,90 @@ import (
 	"errors"
 	"image"
 	"image/png"
+	"log/slog"
+	"net/url"
+	"strings"
+	"testing"
+
 	"lunarvow/internal/model"
 	"lunarvow/internal/prompt"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
-	"strings"
-	"testing"
 )
+
+type imageStoreStub struct {
+	images []store.ChatImage
+	err    error
+}
+
+func (s imageStoreStub) ChatImages(context.Context, *store.Turn) ([]store.ChatImage, error) {
+	return s.images, s.err
+}
+
+func (imageStoreStub) KnownChatSticker(context.Context, string, qq.Segment, []byte) (bool, []string, error) {
+	return false, nil, errors.New("lookup failed")
+}
+
+func TestChatImagesFailureOnlyHintsForPreviewableSegments(t *testing.T) {
+	photo := qq.Segment{Type: "image", Data: map[string]string{"file": "0123456789abcdef0123456789abcdef.png"}}
+	mall := qq.Segment{Type: "mface", Data: map[string]string{"url": "https://a.qpic.cn/mface?rkey=secret"}}
+	text := qq.Segment{Type: "text", Data: map[string]string{"text": "[图片]"}}
+	for _, tc := range []struct {
+		name     string
+		segments []qq.Segment
+		wantHint bool
+	}{
+		{"photo", []qq.Segment{text, photo, photo}, true},
+		{"mall sticker", []qq.Segment{mall}, true},
+		{"text", []qq.Segment{text}, false},
+		{"no preview", []qq.Segment{{Type: "mface"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			w := Worker{Log: slog.New(slog.NewTextHandler(&logs, nil))}
+			turn := &store.Turn{ID: "t1", Event: "e1", Message: qq.Message{Segments: tc.segments}}
+			input := []model.Message{{Role: "user", EventID: "e1", Text: "[图片]"}}
+			out := w.withImages(t.Context(), imageStoreStub{err: errors.New("query failed")}, turn, input, nil)
+			if log := logs.String(); !strings.Contains(log, "level=WARN") || !strings.Contains(log, "读取聊天图片元数据失败") ||
+				!strings.Contains(log, "turn=t1 event=e1") || !strings.Contains(log, "query failed") || strings.Contains(log, "secret") {
+				t.Fatal("unexpected metadata warning", log)
+			}
+			if len(out) == 0 || out[0].Text != input[0].Text {
+				t.Fatal("original message lost", out)
+			}
+			if tc.wantHint {
+				if len(out) != 2 || out[1].Kind != "context" || !strings.Contains(out[1].Text, "当前消息带有图片，但这次未能读取图片内容。") {
+					t.Fatal("expected one runtime hint", out)
+				}
+			} else if len(out) != 1 {
+				t.Fatal("unexpected image hint", out)
+			}
+		})
+	}
+}
+
+func TestKnownStickerFailureStillSendsImage(t *testing.T) {
+	var raw, logs bytes.Buffer
+	if err := png.Encode(&raw, image.NewRGBA(image.Rect(0, 0, 16, 16))); err != nil {
+		t.Fatal(err)
+	}
+	w := Worker{
+		Log:      slog.New(slog.NewTextHandler(&logs, nil)),
+		Download: func(context.Context, qq.Segment) ([]byte, error) { return raw.Bytes(), nil },
+	}
+	turn := &store.Turn{ID: "t1", Event: "e1"}
+	ledger := imageStoreStub{images: []store.ChatImage{{Event: "e2", Kind: "photo"}}}
+	input := []model.Message{{Role: "user", EventID: "e2", Text: "[图片]"}}
+	out := w.withImages(t.Context(), ledger, turn, input, func(context.Context) bool { return true })
+	got := model.AssembleChat(prompt.DefaultPersona(), "", out)
+	if len(got) != 2 || !strings.HasPrefix(got[1].ImageData, "data:image/jpeg;base64,") {
+		t.Fatal("image missing from model input after sticker lookup failed")
+	}
+	if log := logs.String(); !strings.Contains(log, "level=WARN") || !strings.Contains(log, "turn=t1 event=e2") ||
+		!strings.Contains(log, "lookup failed") || strings.Contains(log, "base64") {
+		t.Fatal("unexpected sticker lookup warning", log)
+	}
+}
 
 func TestObservedCandidateImagesSurviveTranscriptAssembly(t *testing.T) {
 	input := []model.Message{
@@ -95,10 +172,18 @@ func TestImagesArePreparedSeriallyWithTurnBudget(t *testing.T) {
 	if len(out) != 1 || out[0].ImageData == "" || len(out[0].Images) != 2 || strings.Join(order, ",") != "download,classify,download,classify,download,classify" {
 		t.Fatal("three-image sequential path failed", order)
 	}
-	worker.Download = func(context.Context, qq.Segment) ([]byte, error) { return nil, errors.New("unavailable") }
-	out = worker.prepareImages(t.Context(), &store.Turn{}, input, func(context.Context) bool { return true }, images, known)
+	var logs bytes.Buffer
+	worker.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	worker.Download = func(context.Context, qq.Segment) ([]byte, error) {
+		return nil, &url.Error{Op: "Get", URL: "https://a.qpic.cn/img?rkey=secret", Err: errors.New("unavailable")}
+	}
+	out = worker.prepareImages(t.Context(), &store.Turn{ID: "t1"}, input, func(context.Context) bool { return true }, images, known)
 	if len(out) != 2 || !strings.Contains(out[1].Text, "未能读取图片内容") {
 		t.Fatal("missing failure hint", out)
+	}
+	if log := logs.String(); !strings.Contains(log, "level=WARN") || !strings.Contains(log, "turn=t1 event=a err=unavailable") ||
+		strings.Contains(log, "secret") {
+		t.Fatal("unexpected image preparation warning", log)
 	}
 }
 

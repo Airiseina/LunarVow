@@ -83,11 +83,15 @@ func (s *QQStore) KnownChatSticker(ctx context.Context, thread string, seg qq.Se
 	return s.knownChatSticker(ctx, thread, "", hex.EncodeToString(sum[:]))
 }
 
+const knownChatStickerSQL = `SELECT count(*)>0,coalesce(array_agg(DISTINCT u.label) FILTER(WHERE u.label<>''),'{}')
+ FROM qq_media_items m LEFT JOIN LATERAL unnest(m.tags) AS u(label) ON true
+ WHERE m.source_id=$1 AND m.state='ready' AND (m.thread_id IS NULL OR m.thread_id=$4)
+ AND (($2<>'' AND (m.asset_key=$2 OR m.origin_asset_key=$2)) OR ($3<>'' AND m.content_sha=$3))`
+
 func (s *QQStore) knownChatSticker(ctx context.Context, thread, key, hash string) (bool, []string, error) {
 	var known bool
 	var tags []string
-	err := s.Pool.QueryRow(ctx, `SELECT count(*)>0,coalesce(array_agg(DISTINCT tag) FILTER(WHERE tag<>''),'{}') FROM qq_media_items m LEFT JOIN LATERAL unnest(m.tags) tag ON true
- WHERE m.source_id=$1 AND m.state='ready' AND (m.thread_id IS NULL OR m.thread_id=$4) AND (($2<>'' AND (m.asset_key=$2 OR m.origin_asset_key=$2)) OR ($3<>'' AND m.content_sha=$3))`, s.SourceID, key, hash, thread).Scan(&known, &tags)
+	err := s.Pool.QueryRow(ctx, knownChatStickerSQL, s.SourceID, key, hash, thread).Scan(&known, &tags)
 	return known, tags, err
 }
 

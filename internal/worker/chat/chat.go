@@ -3,7 +3,9 @@ package chat
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -193,9 +195,27 @@ func (w Worker) analyzeMemory(ctx context.Context, ledger *store.QQStore, t *sto
 	}
 }
 
-func (w Worker) withImages(ctx context.Context, ledger *store.QQStore, t *store.Turn, input []model.Message, active func(context.Context) bool) []model.Message {
+const unreadableImageHint = "当前消息带有图片，但这次未能读取图片内容。"
+
+type chatImageStore interface {
+	ChatImages(context.Context, *store.Turn) ([]store.ChatImage, error)
+	KnownChatSticker(context.Context, string, qq.Segment, []byte) (bool, []string, error)
+}
+
+func (w Worker) withImages(ctx context.Context, ledger chatImageStore, t *store.Turn, input []model.Message, active func(context.Context) bool) []model.Message {
 	images, err := ledger.ChatImages(ctx, t)
-	if err != nil || len(images) == 0 {
+	if err != nil {
+		if w.Log != nil {
+			w.Log.WarnContext(ctx, "读取聊天图片元数据失败", "turn", t.ID, "event", t.Event, "err", err)
+		}
+		for _, seg := range t.Message.Segments {
+			if _, ok := sticker.Preview(seg); ok {
+				return append(input, model.RuntimeMessage(unreadableImageHint))
+			}
+		}
+		return input
+	}
+	if len(images) == 0 {
 		return input
 	}
 	return w.prepareImages(ctx, t, input, active, images, ledger.KnownChatSticker)
@@ -213,16 +233,24 @@ func (w Worker) prepareImages(ctx context.Context, t *store.Turn, input []model.
 		// Raw bytes live only inside this call and are released before downloading
 		// the next image. The maps retain only compact data URLs.
 		data, label, err := w.prepareImage(ctx, t, image, remaining, knownSticker)
-		if err == nil {
-			byEvent[image.Event] = append(byEvent[image.Event], data)
-			labels[image.Event] = append(labels[image.Event], label)
-			encoded := data[strings.IndexByte(data, ',')+1:]
-			remaining -= len(encoded)/4*3 - (len(encoded) - len(strings.TrimRight(encoded, "=")))
+		if err != nil {
+			if w.Log != nil {
+				// A transport error can include the signed download URL.
+				if e, ok := errors.AsType[*url.Error](err); ok {
+					err = e.Err
+				}
+				w.Log.WarnContext(ctx, "准备聊天图片失败", "turn", t.ID, "event", image.Event, "err", err)
+			}
+			continue
 		}
+		byEvent[image.Event] = append(byEvent[image.Event], data)
+		labels[image.Event] = append(labels[image.Event], label)
+		encoded := data[strings.IndexByte(data, ',')+1:]
+		remaining -= len(encoded)/4*3 - (len(encoded) - len(strings.TrimRight(encoded, "=")))
 	}
 	out := attachChatImages(input, byEvent, labels)
 	if len(byEvent) == 0 {
-		out = append(out, model.RuntimeMessage("当前消息带有图片，但这次未能读取图片内容。"))
+		out = append(out, model.RuntimeMessage(unreadableImageHint))
 	}
 	return withStickerTurnHint(t, out)
 }
@@ -235,7 +263,10 @@ func (w Worker) prepareImage(ctx context.Context, t *store.Turn, image store.Cha
 	if err != nil {
 		return "", "", err
 	}
-	known, tags, _ := knownSticker(ctx, t.Thread, image.Source, raw)
+	known, tags, err := knownSticker(ctx, t.Thread, image.Source, raw)
+	if err != nil && w.Log != nil {
+		w.Log.WarnContext(ctx, "查询聊天图片表情标签失败", "turn", t.ID, "event", image.Event, "err", err)
+	}
 	kind := image.Kind
 	if sticker.ClassifyMedia(image.Source, raw, known) == "sticker" {
 		kind = "sticker"
