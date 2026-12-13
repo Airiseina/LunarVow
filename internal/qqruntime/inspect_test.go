@@ -74,8 +74,12 @@ func TestInspectRedactsValuesAndDoesNotGrantCapabilities(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- Inspect(ctx, c, qq.NewPolicy("10001", nil), out) }()
-	end := time.Now().Add(3 * time.Second)
-	for time.Now().Before(end) && !strings.Contains(out.String(), "message_shape") {
+	end := time.Now().Add(5 * time.Second)
+	for time.Now().Before(end) {
+		report := out.String()
+		if strings.Contains(report, "message_shape") && strings.Contains(report, "capability_advertisement") {
+			break
+		}
 		time.Sleep(time.Millisecond)
 	}
 	cancel()

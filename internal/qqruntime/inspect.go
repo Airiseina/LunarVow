@@ -43,6 +43,9 @@ func Inspect(ctx context.Context, c *napcat.Client, p qq.Policy, out io.Writer) 
 		}
 		verified = true
 		version, err := c.ReadInfo(ctx, "get_version_info")
+		if ctx.Err() != nil {
+			return
+		}
 		v := map[string]string{}
 		if err == nil && version.OK() {
 			var data map[string]json.RawMessage
@@ -58,6 +61,9 @@ func Inspect(ctx context.Context, c *napcat.Client, p qq.Policy, out io.Writer) 
 			}
 		}
 		image, err := c.ReadInfo(ctx, "can_send_image")
+		if ctx.Err() != nil {
+			return
+		}
 		var capability struct {
 			Yes bool `json:"yes"`
 		}
