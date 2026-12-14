@@ -104,7 +104,7 @@ func botFollowUp(ctx context.Context, tx pgx.Tx, event string, a groupReplyAncho
 	err = tx.QueryRow(ctx, `SELECT count(*)>1 FROM events e JOIN qq_messages q ON q.event_id=e.id LEFT JOIN qq_topic_members m ON m.event_id=e.id
  WHERE e.thread_id=(SELECT thread_id FROM events WHERE id=$1) AND e.seq>$2 AND e.seq<=$3 AND e.id<>$1
  AND e.received_at>$4 AND e.actor_id<>$5 AND e.actor_id<>$6 AND coalesce(m.topic_id::text,'')<>$7
- AND (length(btrim(q.text_body))>=3 OR q.segments @> '[{"type":"image"}]' OR q.segments @> '[{"type":"mface"}]')`, event, a.Seq, through, a.ConfirmedAt, actor, account, a.TopicID).Scan(&covered)
+ AND (length(btrim(q.text_body))>=3 OR q.segments @> '[{"type":"image"}]' OR q.segments @> '[{"type":"mface"}]' OR q.segments @> '[{"type":"forward"}]')`, event, a.Seq, through, a.ConfirmedAt, actor, account, a.TopicID).Scan(&covered)
 	return !covered, err
 }
 
@@ -328,7 +328,7 @@ func (s *QQStore) inspectGroup(ctx context.Context, tx pgx.Tx, group string, cfg
 		}
 		image := false
 		for _, seg := range segments {
-			if seg.Type == "image" || seg.Type == "mface" || seg.Type == "face" {
+			if seg.Type == "image" || seg.Type == "mface" || seg.Type == "face" || seg.Type == "forward" && seg.Data["id"] != "" {
 				image = true
 			}
 			if isOtherMention(seg, s.Account) {

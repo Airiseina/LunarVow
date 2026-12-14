@@ -18,12 +18,19 @@ import (
 
 const captureAllowed = `m.platform_ref->>'type'='image'
  AND (m.is_manual OR ((SELECT auto_collect FROM sticker_global_config) AND NOT EXISTS(
- SELECT FROM qq_media_rejected r WHERE r.source_id=m.source_id AND r.asset_key=m.asset_key AND r.rejected_at>now()-interval '30 days')))
+ SELECT FROM qq_media_rejected r WHERE r.source_id=m.source_id AND r.asset_key=m.asset_key AND r.rejected_at>now()-interval '30 days'))
+ OR (` + chatAvatarCaptureAllowed + `))
  AND EXISTS(SELECT FROM qq_media_origins o WHERE o.media_id=m.id AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=o.event_id))`
 
 type stickerTagger func(context.Context, string, func(context.Context) bool) (string, error)
 
-func (s *QQStore) EvaluateAndCaptureSticker(ctx context.Context, download func(context.Context, qq.Segment) ([]byte, error), tagger stickerTagger) (captured bool, captureErr error) {
+const chatAvatarCaptureAllowed = `(SELECT avatar_enabled FROM profile_config) AND EXISTS(SELECT FROM qq_media_origins o JOIN events e ON e.id=o.event_id JOIN threads t ON t.id=e.thread_id JOIN qq_messages q ON q.event_id=e.id WHERE o.media_id=m.id AND NOT q.anonymous AND (t.kind='dm' OR t.kind='group' AND EXISTS(SELECT FROM qq_group_activity g WHERE g.thread_id=t.id AND g.score>=60 AND (g.muted_until IS NULL OR g.muted_until<=now()))))`
+
+func (s *QQStore) EvaluateAndCaptureSticker(ctx context.Context, download func(context.Context, qq.Segment) ([]byte, error), tagger stickerTagger, reviewers ...AvatarReviewer) (captured bool, captureErr error) {
+	var reviewAvatar AvatarReviewer
+	if len(reviewers) > 0 {
+		reviewAvatar = reviewers[0]
+	}
 	timeout := 150 * time.Second
 	if deadline, ok := ctx.Deadline(); ok {
 		if remaining := time.Until(deadline); remaining > 0 {
@@ -39,9 +46,9 @@ func (s *QQStore) EvaluateAndCaptureSticker(ctx context.Context, download func(c
 	var data []byte
 	err := s.Pool.QueryRow(ctx, `WITH next AS (
  SELECT m.id FROM qq_media_items m WHERE m.source_id=$1 AND m.capture_after<=now() AND m.capture_attempts<3 AND `+captureAllowed+`
- AND (m.is_manual OR ($2 AND `+dailyAutoStickerCount+`<(SELECT daily_auto_limit FROM sticker_global_config))) ORDER BY m.capture_after,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED)
+ AND (m.is_manual OR ($2 AND (SELECT auto_collect FROM sticker_global_config) AND `+dailyAutoStickerCount+`<(SELECT daily_auto_limit FROM sticker_global_config) AND NOT EXISTS(SELECT FROM qq_media_rejected r WHERE r.source_id=m.source_id AND r.asset_key=m.asset_key AND r.rejected_at>now()-interval '30 days')) OR ($4 AND `+chatAvatarCaptureAllowed+` AND `+dailyChatAvatarCount+`<16)) ORDER BY m.capture_after,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED)
  UPDATE qq_media_items m SET capture_attempts=m.capture_attempts+1,capture_after=now()+make_interval(secs=>$3) FROM next WHERE next.id=m.id
- RETURNING m.id,m.revision,m.capture_attempts,m.platform_ref,m.is_manual`, s.SourceID, tagger != nil, leaseSecs).Scan(&id, &revision, &attempt, &data, &manual)
+ RETURNING m.id,m.revision,m.capture_attempts,m.platform_ref,m.is_manual`, s.SourceID, tagger != nil, leaseSecs, reviewAvatar != nil).Scan(&id, &revision, &attempt, &data, &manual)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -57,6 +64,26 @@ func (s *QQStore) EvaluateAndCaptureSticker(ctx context.Context, download func(c
 	raw, err := download(ctx, ref)
 	if err != nil {
 		return false, err
+	}
+	var sourceLabel string
+	if !manual {
+		var auto bool
+		if err = s.Pool.QueryRow(ctx, `SELECT auto_collect AND `+dailyAutoStickerCount+`<daily_auto_limit AND $2 AND NOT EXISTS(SELECT FROM qq_media_rejected r JOIN qq_media_items m ON m.source_id=r.source_id AND m.asset_key=r.asset_key WHERE m.id=$3 AND r.rejected_at>now()-interval '30 days') FROM sticker_global_config`, s.SourceID, tagger != nil, id).Scan(&auto); err != nil {
+			return false, err
+		}
+		if err = s.Pool.QueryRow(ctx, `SELECT coalesce((SELECT CASE WHEN t.kind='group' THEN 'qq:group:'||t.group_id ELSE 'qq:dm:'||e.actor_id END FROM qq_media_origins o JOIN events e ON e.id=o.event_id JOIN threads t ON t.id=e.thread_id JOIN qq_messages q ON q.event_id=e.id WHERE o.media_id=$1 AND NOT q.anonymous AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id) AND (t.kind='dm' OR t.kind='group' AND EXISTS(SELECT FROM qq_group_activity g WHERE g.thread_id=t.id AND g.score>=60 AND (g.muted_until IS NULL OR g.muted_until<=now()))) ORDER BY e.received_at LIMIT 1),'')`, id).Scan(&sourceLabel); err != nil {
+			return false, err
+		}
+		if !auto {
+			deleted, e := s.Pool.Exec(ctx, `DELETE FROM qq_media_items WHERE id=$1 AND revision=$2 AND capture_attempts=$3`, id, revision, attempt)
+			if e != nil {
+				return false, e
+			}
+			if deleted.RowsAffected() > 0 && sourceLabel != "" {
+				_, e = s.EvaluateChatAvatar(ctx, raw, sourceLabel, reviewAvatar)
+			}
+			return deleted.RowsAffected() > 0, e
+		}
 	}
 	clean, err := stickerPixelsContext(ctx, raw)
 	if err != nil {
@@ -95,6 +122,9 @@ func (s *QQStore) EvaluateAndCaptureSticker(ctx context.Context, download func(c
 	// Recheck the live candidate and current threshold before any object PUT.
 	live, rejected, err := s.screenStickerCandidate(ctx, id, revision, attempt, vision)
 	if err != nil || !live || rejected {
+		if err == nil && live && rejected && !vision.IsMeme && reviewAvatar != nil && sourceLabel != "" {
+			_, err = s.EvaluateChatAvatar(ctx, raw, sourceLabel, reviewAvatar)
+		}
 		return rejected, err
 	}
 	blob, err := putSticker(ctx, (Library{Pool: s.Pool, Blobs: s.Blobs}).blobStore(), clean)

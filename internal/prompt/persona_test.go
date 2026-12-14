@@ -26,9 +26,9 @@ func TestSenaV3ExactApprovedTextAndMigration(t *testing.T) {
 		t.Fatal(DefaultVersion)
 	}
 	for k, v := range expected {
-		// The migration is an immutable historical snapshot. Relationship wording
-		// is now shorter in the code defaults; existing curated personas stay intact.
-		if k != "AffinityMid" && k != "AffinityHigh" && actual[k] != v {
+		// The baseline remains an immutable snapshot. Current core, RSI and
+		// relationship defaults evolve without rewriting curated database personas.
+		if k != "AffinityMid" && k != "AffinityHigh" && k != "Core" && k != "RSIAnchor" && actual[k] != v {
 			t.Fatalf("approved %s changed", k)
 		}
 		if !strings.Contains(strings.ReplaceAll(string(sql), "\r\n", "\n"), "$sena$"+v+"$sena$") {

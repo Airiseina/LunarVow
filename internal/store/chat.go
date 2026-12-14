@@ -201,7 +201,7 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
         ) q ON true
         LEFT JOIN qq_topic_members tm ON tm.event_id=e.id
         WHERE e.source_id=$1 AND e.thread_id=$2 AND e.seq<=$3 AND $13::boolean IS NOT NULL AND (NOT e.qq_observed OR $4 OR e.id=$5)
-		AND (btrim(q.text_body,E' \t\r\n')<>'' OR q.segments @> '[{"type":"image"}]' OR q.segments @> '[{"type":"mface"}]' OR q.segments @> '[{"type":"face"}]')
+		AND (btrim(q.text_body,E' \t\r\n')<>'' OR q.segments @> '[{"type":"image"}]' OR q.segments @> '[{"type":"mface"}]' OR q.segments @> '[{"type":"forward"}]' OR q.segments @> '[{"type":"face"}]' OR q.segments @> '[{"type":"poke"}]')
         AND NOT EXISTS(SELECT 1 FROM memory_hidden_events mh WHERE mh.event_id=e.id)
         AND (NOT EXISTS(SELECT 1 FROM event_assignments a WHERE a.event_id=e.id AND a.handler<>'chat')
           OR EXISTS(SELECT 1 FROM tickets k JOIN actions a ON a.ticket_id=k.id JOIN outbox o ON o.action_id=a.id
@@ -478,10 +478,10 @@ func groupTranscript(history []model.Message, bot, speaker, direction string, ad
 	return history
 }
 
-const assistantMediaSuffix = `CASE WHEN a.qq_media_attached OR EXISTS(SELECT FROM jsonb_array_elements(coalesce(o.payload->'message','[]'::jsonb)) seg WHERE seg->>'type' IN ('image','mface','face')) THEN
+const assistantMediaSuffix = `CASE WHEN a.qq_media_attached OR EXISTS(SELECT FROM jsonb_array_elements(CASE WHEN jsonb_typeof(o.payload->'message')='array' THEN o.payload->'message' ELSE '[]'::jsonb END) seg WHERE seg->>'type' IN ('image','mface','face')) THEN
  CASE WHEN coalesce(nullif(m.tag,''),m.tags[1],'')<>'' THEN ' [[sticker:'||left(coalesce(nullif(m.tag,''),m.tags[1]),40)||']]' ELSE ' [[sticker:表情]]' END ELSE '' END`
 
-const assistantHistoryBody = `nullif(btrim(left(coalesce(c.segments#>>'{0,data,text}',o.payload#>>'{message,0,data,text}',''),1200)||` + assistantMediaSuffix + `),'')`
+const assistantHistoryBody = `nullif(btrim(left(coalesce((SELECT string_agg(seg#>>'{data,text}','' ORDER BY idx) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(coalesce(c.segments,o.payload->'message'))='array' THEN coalesce(c.segments,o.payload->'message') ELSE '[]'::jsonb END) WITH ORDINALITY part(seg,idx) WHERE seg->>'type'='text'),''),1200)||` + assistantMediaSuffix + `),'')`
 
 func (s *QQStore) TurnRunning(ctx context.Context, t *Turn) bool {
 	var running bool
@@ -490,6 +490,7 @@ func (s *QQStore) TurnRunning(ctx context.Context, t *Turn) bool {
 	return err == nil && running
 }
 func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p qq.Policy) error {
+	text, wantPoke := qq.ExtractPokeIntent(text)
 	text, stickerQuery := sticker.ExtractIntent(text)
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
@@ -554,6 +555,33 @@ func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p 
 			return commit()
 		}
 		meta := taskReply{MemoryEpoch: t.MemoryEpoch}
+		if t.ScheduleKind == "reminder" {
+			target := t.Message.Actor
+			if t.Message.Kind == "group" {
+				if err = tx.QueryRow(ctx, `SELECT coalesce((SELECT creator_actor_id FROM bot_schedules WHERE fired_event_id=$1),'')`, t.Event).Scan(&target); err != nil {
+					return err
+				}
+			}
+			if qq.ID(target).Positive() {
+				meta.PokeTarget = target
+			}
+		} else if status == "completed" && wantPoke && t.Message.Actor != "anonymous" && qq.ID(t.Message.Actor).Positive() {
+			pokeBack := isPokeMessage(t.Message)
+			if !pokeBack {
+				if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM qq_messages WHERE event_id=$1 AND segments @> '[{"type":"poke"}]')`, t.Event).Scan(&pokeBack); err != nil {
+					return err
+				}
+			}
+			allowed := pokeBack
+			if !allowed {
+				if err = tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM actions WHERE source_id=$1 AND thread_id=$2 AND qq_poke_target=$3 AND status IN ('authorized','sending','confirmed') AND created_at>now()-interval '30 minutes')`, s.SourceID, t.Thread, t.Message.Actor).Scan(&allowed); err != nil {
+					return err
+				}
+			}
+			if allowed {
+				meta.PokeTarget = t.Message.Actor
+			}
+		}
 		if t.lookupID != 0 {
 			meta.Ticket, meta.Revision, meta.Kind = t.lookupID, t.lookupRevision, "result"
 		}

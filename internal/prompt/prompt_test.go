@@ -44,7 +44,7 @@ func TestMigrationSeedRetainsUnchangedPersonaFields(t *testing.T) {
 	}
 	sql := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	p := DefaultPersona()
-	for _, value := range []string{p.Core, p.AffinityLow, p.VisionTaste, p.RSIAnchor} {
+	for _, value := range []string{p.AffinityLow, p.VisionTaste} {
 		if !strings.Contains(sql, "$sena$"+value+"$sena$") {
 			t.Fatal("migration and builtin diverged")
 		}

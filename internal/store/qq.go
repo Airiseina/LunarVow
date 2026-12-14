@@ -63,6 +63,23 @@ func (s *QQStore) AcceptChat(ctx context.Context, m qq.Message, p qq.Policy, in 
 	return s.accept(ctx, m, p, &in)
 }
 func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *ChatIngress) (bool, error) {
+	// Snapshot flags can only be supplied by trusted ingress, never Normalize.
+	if in != nil && m.Kind == "group" && !m.Anonymous && m.Observed && m.ReplyID != "" && (p.TrialGroup == "" || m.Group == p.TrialGroup) {
+		isBot := false
+		for _, seg := range m.Segments {
+			isBot = isBot || seg.Type == "reply" && seg.Data["quoted_bot"] == "1"
+		}
+		if !isBot {
+			_, bot, err := s.ResolveReplyTarget(ctx, m.ThreadKey, m.ReplyID)
+			if err != nil {
+				return false, err
+			}
+			isBot = bot
+		}
+		if isBot {
+			m.Mentioned, m.Observed = true, false
+		}
+	}
 	span := oteltrace.SpanFromContext(ctx)
 	outcome := "ignored"
 	defer func() { span.SetAttributes(attribute.String("outcome", outcome)) }()
@@ -174,6 +191,20 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 			return drop("redline")
 		}
 	}
+	if isPokeMessage(m) {
+		var cooling bool
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM events e JOIN qq_messages q ON q.event_id=e.id
+		 WHERE e.thread_id=$1 AND e.actor_id=$2 AND q.segments @> '[{"type":"poke"}]'
+		 AND (e.received_at>now()-interval '10 seconds' OR e.chat_pending OR EXISTS(
+		 SELECT FROM turns tr JOIN events first ON first.id=tr.input_event_id
+		 WHERE tr.thread_id=e.thread_id AND tr.input_actor=e.actor_id AND e.seq BETWEEN first.seq AND tr.input_watermark
+		 AND tr.status IN ('queued','running'))))`, thread, m.Actor).Scan(&cooling); err != nil {
+			return false, err
+		}
+		if cooling {
+			return drop("poke_cooldown")
+		}
+	}
 	if err = s.privateActivity(ctx, tx, m.Kind, m.Actor, thread, friend); err != nil {
 		return false, err
 	}
@@ -208,7 +239,7 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 		}
 		hasMedia := len(media) > 0
 		for _, seg := range m.Segments {
-			hasMedia = hasMedia || seg.Type == "image" || seg.Type == "mface"
+			hasMedia = hasMedia || seg.Type == "image" || seg.Type == "mface" || seg.Type == "forward" && seg.Data["id"] != ""
 		}
 		if strings.TrimSpace(m.Text) == "" && !hasMedia {
 			return drop("empty_group_message")
@@ -266,7 +297,7 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 		if m.Observed && strings.TrimSpace(m.Text) == "" {
 			hasImage := false
 			for _, segment := range m.Segments {
-				hasImage = hasImage || segment.Type == "image" || segment.Type == "mface"
+				hasImage = hasImage || segment.Type == "image" || segment.Type == "mface" || segment.Type == "forward" && segment.Data["id"] != ""
 			}
 			if !hasImage {
 				return true, tx.Commit(ctx)
@@ -375,9 +406,9 @@ func (s *QQStore) enqueue(ctx context.Context, tx pgx.Tx, m qq.Message, event, t
 		}
 	}
 	var action string
-	err = tx.QueryRow(ctx, `INSERT INTO actions(source_id,event_id,thread_id,actor_account,operation,destination,payload_hash,idempotency_key,policy_revision,status,turn_id,ticket_id,input_revision,task_reply_kind,task_part,qq_proactive,qq_media_id,qq_media_revision)
-	  VALUES($1,$2,$3,$4,$5,$6,$7,$8,0,'authorized',NULLIF($9,'')::uuid,NULLIF($10::bigint,0),NULLIF($11::bigint,0),NULLIF($12,''),$13,$14,NULLIF($15::bigint,0),NULLIF($16::bigint,0)) RETURNING id::text`,
-		s.SourceID, event, thread, s.Account, operation, m.ThreadKey, hex.EncodeToString(hash[:]), key, turn, meta.Ticket, meta.Revision, meta.Kind, meta.Part, meta.Proactive, meta.MediaID, meta.MediaVersion).Scan(&action)
+	err = tx.QueryRow(ctx, `INSERT INTO actions(source_id,event_id,thread_id,actor_account,operation,destination,payload_hash,idempotency_key,policy_revision,status,turn_id,ticket_id,input_revision,task_reply_kind,task_part,qq_proactive,qq_media_id,qq_media_revision,qq_poke_target)
+	  VALUES($1,$2,$3,$4,$5,$6,$7,$8,0,'authorized',NULLIF($9,'')::uuid,NULLIF($10::bigint,0),NULLIF($11::bigint,0),NULLIF($12,''),$13,$14,NULLIF($15::bigint,0),NULLIF($16::bigint,0),$17) RETURNING id::text`,
+		s.SourceID, event, thread, s.Account, operation, m.ThreadKey, hex.EncodeToString(hash[:]), key, turn, meta.Ticket, meta.Revision, meta.Kind, meta.Part, meta.Proactive, meta.MediaID, meta.MediaVersion, meta.PokeTarget).Scan(&action)
 	if err != nil {
 		return err
 	}
@@ -419,6 +450,7 @@ type QQDelivery struct {
 	EventID, Proactive                         string
 	ScheduleKind                               string
 	MediaID, MediaVersion                      int64
+	PokeTarget                                 string
 }
 
 func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDelivery, error) {
@@ -432,7 +464,7 @@ func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDel
 	var expired bool
 	err = tx.QueryRow(ctx, `SELECT o.action_id::text,a.thread_id::text,t.kind,COALESCE(t.group_id,''),COALESCE(t.owner_id,(SELECT actor_id FROM events WHERE id=a.event_id),''),a.operation,o.payload,o.fence,a.payload_hash,o.expires_at,COALESCE(o.expires_at<=clock_timestamp(),true),
 	    COALESCE(a.ticket_id,0),COALESCE(a.input_revision,0),COALESCE(a.task_reply_kind,CASE WHEN a.turn_id IS NULL THEN 'command' ELSE '' END),COALESCE(o.memory_epoch,0),COALESCE(a.event_id::text,''),a.qq_proactive,
-	    COALESCE(a.turn_id::text,''),COALESCE(a.qq_media_id,0),COALESCE(a.qq_media_revision,0),
+	    COALESCE(a.turn_id::text,''),COALESCE(a.qq_media_id,0),COALESCE(a.qq_media_revision,0),a.qq_poke_target,
 	    COALESCE((SELECT string_agg(seg->'data'->>'text','' ORDER BY idx)
 	      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(o.payload->'message')='array' THEN o.payload->'message' ELSE '[]'::jsonb END)
 	      WITH ORDINALITY AS part(seg,idx) WHERE seg->>'type'='text'),''),coalesce((SELECT kind FROM bot_schedules WHERE fired_event_id=a.event_id),'')
@@ -443,7 +475,7 @@ func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDel
 	   WHERE prior.ticket_id=a.ticket_id AND prior.input_revision=a.input_revision AND prior.task_reply_kind='result'
 	     AND prior.task_part<a.task_part AND q.status IN ('pending','sending')))
 	ORDER BY (a.qq_proactive<>'') ASC,o.created_at,a.task_part,o.action_id LIMIT 1 FOR UPDATE OF o SKIP LOCKED`, s.SourceID).
-		Scan(&d.ActionID, &d.ThreadID, &d.Kind, &d.Group, &d.Owner, &d.Operation, &d.Payload, &d.Fence, &hash, &d.ExpiresAt, &expired, &d.TaskID, &d.TaskRevision, &d.TaskKind, &d.MemoryEpoch, &d.EventID, &d.Proactive, &d.TurnID, &d.MediaID, &d.MediaVersion, &d.Text, &d.ScheduleKind)
+		Scan(&d.ActionID, &d.ThreadID, &d.Kind, &d.Group, &d.Owner, &d.Operation, &d.Payload, &d.Fence, &hash, &d.ExpiresAt, &expired, &d.TaskID, &d.TaskRevision, &d.TaskKind, &d.MemoryEpoch, &d.EventID, &d.Proactive, &d.TurnID, &d.MediaID, &d.MediaVersion, &d.PokeTarget, &d.Text, &d.ScheduleKind)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

@@ -37,7 +37,36 @@ func parseActionEcho(echo string) (id string, part, ok bool) {
 	return id, part, true
 }
 
-func deliveryParts(d *store.QQDelivery, params map[string]any, media any) []bubblePart {
+func deliveryParts(d *store.QQDelivery, params map[string]any, media any, replyIDs ...string) (parts []bubblePart) {
+	defer func() {
+		if len(replyIDs) == 0 || replyIDs[0] == "" || len(parts) == 0 {
+			return
+		}
+		var segments []any
+		switch v := parts[0].message.(type) {
+		case []any:
+			segments = v
+		case []qq.Segment:
+			for _, seg := range v {
+				segments = append(segments, seg)
+			}
+		default:
+			return
+		}
+		if len(segments) > 0 {
+			switch first := segments[0].(type) {
+			case qq.Segment:
+				if first.Type == "reply" {
+					return
+				}
+			case map[string]any:
+				if first["type"] == "reply" {
+					return
+				}
+			}
+		}
+		parts[0].message = append([]any{qq.Segment{Type: "reply", Data: map[string]string{"id": replyIDs[0]}}}, segments...)
+	}()
 	hasAt := false
 	if segments, ok := params["message"].([]any); ok {
 		for _, segment := range segments {
@@ -53,7 +82,6 @@ func deliveryParts(d *store.QQDelivery, params map[string]any, media any) []bubb
 		}
 		return []bubblePart{{message: message, media: media != nil}}
 	}
-	var parts []bubblePart
 	for _, text := range qq.SplitBubbles(d.Text) {
 		parts = append(parts, bubblePart{message: []any{qq.Segment{Type: "text", Data: map[string]string{"text": text}}}})
 	}
@@ -65,8 +93,8 @@ func deliveryParts(d *store.QQDelivery, params map[string]any, media any) []bubb
 
 // The burst has one ledger outcome. A confirmed earlier bubble is sufficient to
 // finish it, even when a later bubble fails, so recovery never replays that text.
-func sendDeliveryBubbles(ctx context.Context, d *store.QQDelivery, params map[string]any, media any, send sendCommand, wait func(context.Context, time.Duration) bool, markMedia func(bool) error, log *slog.Logger) (state, code, receipt string, receipts []string) {
-	parts := deliveryParts(d, params, media)
+func sendDeliveryBubbles(ctx context.Context, d *store.QQDelivery, params map[string]any, media any, send sendCommand, wait func(context.Context, time.Duration) bool, markMedia func(bool) error, log *slog.Logger, replyIDs ...string) (state, code, receipt string, receipts []string) {
+	parts := deliveryParts(d, params, media, replyIDs...)
 	state, code = "not_sent", "empty_reply"
 	confirmed := ""
 	partial := func() (string, string, string, []string) {

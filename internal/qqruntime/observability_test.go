@@ -43,6 +43,9 @@ func (*traceFixture) ChatImages(context.Context, *store.Turn) ([]store.ChatImage
 func (*traceFixture) ChatFiles(context.Context, *store.Turn) ([]store.ChatImage, error) {
 	return []store.ChatImage{{Event: "e2"}}, nil
 }
+func (*traceFixture) ChatForwards(context.Context, *store.Turn) ([]store.ChatImage, error) {
+	return nil, nil
+}
 func (*traceFixture) TurnRunning(context.Context, *store.Turn) bool            { return true }
 func (*traceFixture) TurnExtractionRunning(context.Context, *store.Turn) bool  { return false }
 func (*traceFixture) ExtractionActive(context.Context, *store.Extraction) bool { return true }
@@ -78,6 +81,9 @@ func (f *traceFixture) Generate(context.Context, model.Target, []model.Message, 
 }
 func (*traceFixture) TaskDeliveryActive(context.Context, *store.QQDelivery) (bool, error) {
 	return false, nil
+}
+func (*traceFixture) DeliveryReplyTarget(context.Context, *store.QQDelivery) (string, error) {
+	return "", nil
 }
 func (f *traceFixture) Finish(ctx context.Context, id string, fence int64, state, code, receipt string, others ...string) error {
 	if _, ok := ctx.Deadline(); ok && ctx.Err() == nil {

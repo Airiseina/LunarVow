@@ -144,8 +144,8 @@ func (s *QQStore) resolveTopicReference(ctx context.Context, tx pgx.Tx, event, t
     )
     SELECT e.id::text,COALESCE(c.action_id::text,''),COALESCE(m.topic_id::text,'')
     FROM candidates c JOIN events e ON e.id=c.event_id JOIN events trigger ON trigger.id=$3
-    JOIN qq_messages q ON q.event_id=e.id LEFT JOIN qq_topic_members m ON m.event_id=e.id
-    WHERE e.source_id=$1 AND e.thread_id=$2 AND e.seq<trigger.seq AND NOT q.anonymous
+    LEFT JOIN qq_messages q ON q.event_id=e.id LEFT JOIN qq_topic_members m ON m.event_id=e.id
+    WHERE e.source_id=$1 AND e.thread_id=$2 AND e.seq<trigger.seq AND NOT COALESCE(q.anonymous,false)
     AND NOT EXISTS(SELECT 1 FROM memory_hidden_events h WHERE h.event_id=e.id)
     AND NOT EXISTS(SELECT 1 FROM event_assignments x WHERE x.event_id=e.id
         AND x.handler<>'chat' AND NOT (x.handler='task' AND (m.topic_id IS NOT NULL OR c.action_id IS NOT NULL)))

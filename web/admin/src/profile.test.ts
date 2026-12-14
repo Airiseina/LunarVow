@@ -27,7 +27,7 @@ it('频率表单拒绝空值和非有限数字，并支持放宽后的范围',as
 })
 async function render(action='send_qzone_msg',enabled=false){
   const original=(ProfileView as any).setup
-  const app=createSSRApp({...ProfileView,setup(p:any,ctx:any){const page=original(p,ctx);page.loaded.value=true;page.testAction.value=action;const key=profileActions.find(a=>a[0]===action)![2];page.saved.value={[key]:enabled};page.config.value={...page.saved.value};page.assets.value=[{id:7}];page.breakers.value=[{module:'profile',state:'closed',consecutive_failures:0},{module:'qzone',state:'open',consecutive_failures:2}];return page}})
+  const app=createSSRApp({...ProfileView,setup(p:any,ctx:any){const page=original(p,ctx);page.loaded.value=true;page.testAction.value=action;const key=profileActions.find(a=>a[0]===action)![2];page.saved.value={[key]:enabled};page.config.value={...page.saved.value};page.assets.value=[{id:7,origin:'chat'},{id:8,origin:'surf'},{id:9,origin:'admin'}];page.breakers.value=[{module:'profile',state:'closed',consecutive_failures:0},{module:'qzone',state:'open',consecutive_failures:2}];return page}})
   const slot={setup(_:any,{slots}:any){return()=>h('div',Object.values(slots).flatMap((fn:any)=>fn?.()||[]))}}
   for(const name of ['t-button','t-tag','t-switch','t-alert'])app.component(name,slot)
   return renderToString(app)
@@ -41,6 +41,7 @@ it('功能分组与熔断状态清晰可见，测试提示先保存，JSON只在
   const avatar=await render('set_qq_avatar',true)
   expect(avatar).toContain('/api/admin/profile/assets/7/image')
   expect(avatar).toContain('自动挑选')
+  for(const origin of ['聊天收录','自主上网','手工上传'])expect(avatar).toContain(origin)
 })
 it('每种动作由结构化表单组装原生参数，无需手写JSON',()=>{
   const f=defaultProfileForm()

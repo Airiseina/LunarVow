@@ -84,7 +84,7 @@ func TestKnownStickerFailureStillSendsImage(t *testing.T) {
 	input := []model.Message{{Role: "user", EventID: "e2", Text: "[图片]"}}
 	out := w.withImages(t.Context(), ledger, turn, input, func(context.Context) bool { return true })
 	got := model.AssembleChat(prompt.DefaultPersona(), "", out)
-	if len(got) != 2 || !strings.HasPrefix(got[1].ImageData, "data:image/jpeg;base64,") {
+	if len(got) != 3 || !strings.HasPrefix(got[2].ImageData, "data:image/jpeg;base64,") || !strings.Contains(got[1].Text, "严禁描述") {
 		t.Fatal("image missing from model input after sticker lookup failed")
 	}
 	if log := logs.String(); !strings.Contains(log, "level=WARN") || !strings.Contains(log, "turn=t1 event=e2") ||
@@ -127,7 +127,7 @@ func TestObservedCandidateImagesSurviveTranscriptAssembly(t *testing.T) {
 func TestImagesArePreparedSeriallyWithTurnBudget(t *testing.T) {
 	// Header-only WebP fixtures exercise request budgeting without allocating
 	// decoded pixels; WebP remains encoded through the standard library pipeline.
-	raw := make([]byte, 2<<20)
+	raw := make([]byte, 1<<20)
 	copy(raw, "RIFF")
 	binary.LittleEndian.PutUint32(raw[4:], uint32(len(raw)-8))
 	copy(raw[8:], "WEBPVP8 ")
@@ -149,10 +149,10 @@ func TestImagesArePreparedSeriallyWithTurnBudget(t *testing.T) {
 	images := []store.ChatImage{{Event: "a"}, {Event: "a"}, {Event: "a"}, {Event: "a"}}
 	input := []model.Message{{Role: "user", EventID: "a", Text: "[图片] [图片] [图片]"}}
 	out := worker.prepareImages(t.Context(), &store.Turn{}, input, func(context.Context) bool { return true }, images, known)
-	if strings.Join(order, ",") != "download,classify,download,classify,download,classify" {
+	if strings.Join(order, ",") != "download,classify,download,classify,download,classify,download,classify" {
 		t.Fatal("images were not processed one at a time or cap exceeded", order)
 	}
-	if len(out) != 1 || out[0].ImageData == "" || len(out[0].Images) != 0 {
+	if len(out) != 2 || out[0].ImageData == "" || len(out[0].Images) != 3 {
 		t.Fatal("turn budget failed", len(out), len(out[0].Images))
 	}
 	decoded, err := base64.StdEncoding.DecodeString(strings.SplitN(out[0].ImageData, ",", 2)[1])
@@ -169,7 +169,7 @@ func TestImagesArePreparedSeriallyWithTurnBudget(t *testing.T) {
 		return small.Bytes(), nil
 	}
 	out = worker.prepareImages(t.Context(), &store.Turn{}, input, func(context.Context) bool { return true }, images, known)
-	if len(out) != 1 || out[0].ImageData == "" || len(out[0].Images) != 2 || strings.Join(order, ",") != "download,classify,download,classify,download,classify" {
+	if len(out) != 2 || out[0].ImageData == "" || len(out[0].Images) != 3 || strings.Join(order, ",") != "download,classify,download,classify,download,classify,download,classify" {
 		t.Fatal("three-image sequential path failed", order)
 	}
 	var logs bytes.Buffer
@@ -228,8 +228,8 @@ func TestStickerTurnHintIsInjectedOnce(t *testing.T) {
 	}
 	turn := &store.Turn{UserSentSticker: true}
 	input := []model.Message{{Context: &model.ChatContext{}}}
-	if got := withStickerTurnHint(turn, input); len(got) != 1 || turn.StickerHintInjected {
-		t.Fatal("media-disabled turn received hint", got)
+	if got := withStickerTurnHint(turn, input); len(got) != 2 || !turn.StickerHintInjected || !strings.Contains(got[1].Text, "严禁描述") || strings.Contains(got[1].Text, "回一张") {
+		t.Fatal("media-disabled turn needs anti-description hint without sticker offer", got)
 	}
 }
 

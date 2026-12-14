@@ -456,7 +456,7 @@ func (s *QQStore) ProfileMaterial(ctx context.Context, target string) (m profile
 			m.AvatarCandidates = append(m.AvatarCandidates, ref)
 		}
 		m.ImageHints[ref] = description
-		if origin == "surf" {
+		if origin == "surf" || origin == "chat" {
 			m.AvatarReviews[ref] = profile.Review{Score: score, Description: description}
 		}
 	}

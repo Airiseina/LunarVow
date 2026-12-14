@@ -108,8 +108,8 @@ func (s *QQStore) saveSurfAvatar(ctx context.Context, data []byte, sha, url stri
 	return tx.Commit(ctx)
 }
 func (s *QQStore) evictProfileAssets(ctx context.Context, tx pgx.Tx, limit int) error {
-	// Keep at most ten surf assets. Used, lower scoring and older candidates leave first.
-	_, e := tx.Exec(ctx, `WITH ranked AS(SELECT id,content_sha,row_number() OVER(ORDER BY (used_at IS NOT NULL) DESC,taste_score ASC,id ASC) AS n,count(*) OVER() AS total FROM bot_profile_assets WHERE source_id=$1 AND origin='surf'), removed AS(DELETE FROM bot_profile_assets p USING ranked r WHERE p.id=r.id AND r.n<=r.total-$2 RETURNING p.content_sha) INSERT INTO bot_profile_asset_rejected(source_id,content_sha,reason) SELECT $1,content_sha,'pool_eviction' FROM removed ON CONFLICT(source_id,content_sha) DO UPDATE SET reason=excluded.reason,rejected_at=now()`, s.SourceID, min(10, max(1, limit)))
+	// Used, lower scoring and older automatic candidates leave first; admin uploads stay.
+	_, e := tx.Exec(ctx, `WITH ranked AS(SELECT id,content_sha,row_number() OVER(ORDER BY (used_at IS NOT NULL) DESC,taste_score ASC,id ASC) AS n,count(*) OVER() AS total FROM bot_profile_assets WHERE source_id=$1 AND origin IN ('surf','chat')), removed AS(DELETE FROM bot_profile_assets p USING ranked r WHERE p.id=r.id AND r.n<=r.total-$2 RETURNING p.content_sha,p.origin) INSERT INTO bot_profile_asset_rejected(source_id,content_sha,reason) SELECT $1,content_sha,CASE WHEN origin='chat' THEN 'chat_pool_eviction' ELSE 'pool_eviction' END FROM removed ON CONFLICT(source_id,content_sha) DO UPDATE SET reason=excluded.reason,rejected_at=now()`, s.SourceID, min(10, max(1, limit)))
 	return e
 }
 func (s *QQStore) CleanupProfileAssets(ctx context.Context, manual bool) (int64, error) {
@@ -133,7 +133,7 @@ func (s *QQStore) CleanupProfileAssets(ctx context.Context, manual bool) (int64,
 		return 0, tx.Commit(ctx)
 	}
 	var count int64
-	e = tx.QueryRow(ctx, `WITH removed AS(DELETE FROM bot_profile_assets WHERE source_id=$1 AND origin='surf' AND ((used_at IS NOT NULL AND used_at<now()-$2::int*interval '1 day') OR (used_at IS NULL AND created_at<now()-$2::int*interval '1 day' AND taste_score<=$3)) RETURNING content_sha), logged AS(INSERT INTO bot_profile_asset_rejected(source_id,content_sha,reason) SELECT $1,content_sha,'cleanup' FROM removed ON CONFLICT(source_id,content_sha) DO UPDATE SET reason=excluded.reason,rejected_at=now()) SELECT count(*) FROM removed`, s.SourceID, cfg.AvatarCleanupDays, cfg.AvatarMinScore).Scan(&count)
+	e = tx.QueryRow(ctx, `WITH removed AS(DELETE FROM bot_profile_assets WHERE source_id=$1 AND origin IN ('surf','chat') AND ((used_at IS NOT NULL AND used_at<now()-$2::int*interval '1 day') OR (used_at IS NULL AND created_at<now()-$2::int*interval '1 day' AND taste_score<=$3)) RETURNING content_sha), logged AS(INSERT INTO bot_profile_asset_rejected(source_id,content_sha,reason) SELECT $1,content_sha,'cleanup' FROM removed ON CONFLICT(source_id,content_sha) DO UPDATE SET reason=excluded.reason,rejected_at=now()) SELECT count(*) FROM removed`, s.SourceID, cfg.AvatarCleanupDays, cfg.AvatarMinScore).Scan(&count)
 	if e != nil {
 		return 0, e
 	}
@@ -165,7 +165,7 @@ func (s *QQStore) DeleteProfileAsset(ctx context.Context, id int64) error {
 	if e != nil {
 		return e
 	}
-	if origin == "surf" {
+	if origin == "surf" || origin == "chat" {
 		if e = rejectAvatar(ctx, tx, s.SourceID, sha, "admin_deleted"); e != nil {
 			return e
 		}

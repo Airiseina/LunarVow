@@ -18,6 +18,7 @@ type taskReply struct {
 	Proactive        string
 	MediaID          int64
 	MediaVersion     int64
+	PokeTarget       string
 }
 
 func assign(ctx context.Context, tx pgx.Tx, event, actor, handler string, ticket int64) error {
@@ -38,7 +39,7 @@ func (s *QQStore) dispatch(ctx context.Context, tx pgx.Tx, m qq.Message, event, 
 	text := strings.TrimSpace(m.Text)
 	if text == "" {
 		for _, seg := range m.Segments {
-			if seg.Type == "image" || seg.Type == "mface" || seg.Type == "face" {
+			if seg.Type == "poke" || seg.Type == "image" || seg.Type == "mface" || seg.Type == "face" || seg.Type == "forward" && seg.Data["id"] != "" {
 				if err := s.assignTopic(ctx, tx, m, event, thread); err != nil {
 					return err
 				}

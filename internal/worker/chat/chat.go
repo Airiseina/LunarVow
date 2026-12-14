@@ -15,6 +15,7 @@ import (
 	"lunarvow/internal/telemetry"
 
 	"lunarvow/internal/model"
+	"lunarvow/internal/napcat"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/redline"
 	"lunarvow/internal/store"
@@ -22,14 +23,15 @@ import (
 )
 
 type Worker struct {
-	Gateway    *model.Gateway
-	Policy     qq.Policy
-	Friends    func(context.Context) ([]string, error)
-	Download   func(context.Context, qq.Segment) ([]byte, error)
-	ReadFile   readFile
-	Log        *slog.Logger
-	RSI        *store.RSI
-	GroupNames func(context.Context, string) map[string]string
+	Gateway     *model.Gateway
+	Policy      qq.Policy
+	Friends     func(context.Context) ([]string, error)
+	Download    func(context.Context, qq.Segment) ([]byte, error)
+	ReadFile    readFile
+	ReadForward func(context.Context, string) ([]napcat.ForwardNode, error)
+	Log         *slog.Logger
+	RSI         *store.RSI
+	GroupNames  func(context.Context, string) map[string]string
 }
 
 type turnLedger interface {
@@ -240,6 +242,7 @@ type chatImageStore interface {
 }
 
 func (w Worker) withImages(ctx context.Context, ledger chatImageStore, t *store.Turn, input []model.Message, active func(context.Context) bool) []model.Message {
+	input, forwardImages := w.withForwards(ctx, ledger, t, input)
 	images, err := ledger.ChatImages(ctx, t)
 	if err != nil {
 		if w.Log != nil {
@@ -247,11 +250,12 @@ func (w Worker) withImages(ctx context.Context, ledger chatImageStore, t *store.
 		}
 		for _, seg := range t.Message.Segments {
 			if _, ok := sticker.Preview(seg); ok {
-				return append(input, model.RuntimeMessage(unreadableImageHint))
+				input = append(input, model.RuntimeMessage(unreadableImageHint))
+				break
 			}
 		}
-		return input
 	}
+	images = append(images, forwardImages...)
 	if len(images) == 0 {
 		return input
 	}
@@ -265,13 +269,21 @@ func (w Worker) prepareImages(ctx context.Context, t *store.Turn, input []model.
 	byEvent := make(map[string][]string)
 	labels := make(map[string][]string)
 	remaining := store.MaxChatVisionTurnBytes
-	for _, image := range images[:min(3, len(images))] {
+	images = images[:min(20, len(images))]
+	edge := 1920
+	if len(images) > 10 {
+		edge = 1024
+	} else if len(images) > 4 {
+		edge = 1280
+	}
+	for i, image := range images {
 		if w.Download == nil || !active(ctx) {
 			break
 		}
 		// Raw bytes live only inside this call and are released before downloading
 		// the next image. The maps retain only compact data URLs.
-		data, label, err := w.prepareImage(ctx, t, image, remaining, knownSticker)
+		perImage := min(store.MaxChatVisionBytes, remaining/(len(images)-i))
+		data, label, err := w.prepareImage(ctx, t, image, perImage, knownSticker, edge)
 		if err != nil {
 			if w.Log != nil {
 				// A transport error can include the signed download URL.
@@ -283,7 +295,11 @@ func (w Worker) prepareImages(ctx context.Context, t *store.Turn, input []model.
 			continue
 		}
 		byEvent[image.Event] = append(byEvent[image.Event], data)
-		labels[image.Event] = append(labels[image.Event], label)
+		// Forward placeholders belong to their original speakers' transcript;
+		// they must not replace direct-message image placeholders on this event.
+		if !image.FromForward {
+			labels[image.Event] = append(labels[image.Event], label)
+		}
 		encoded := data[strings.IndexByte(data, ',')+1:]
 		remaining -= len(encoded)/4*3 - (len(encoded) - len(strings.TrimRight(encoded, "=")))
 	}
@@ -291,11 +307,17 @@ func (w Worker) prepareImages(ctx context.Context, t *store.Turn, input []model.
 	if len(byEvent) == 0 {
 		out = append(out, model.RuntimeMessage(unreadableImageHint))
 	}
-	return withStickerTurnHint(t, out)
+	if len(byEvent) > 0 {
+		if t.UserSentSticker {
+			return withStickerTurnHint(t, out)
+		}
+		out = append(out, model.RuntimeMessage("本轮带有图片，严禁描述画面外观或当解说员复述图里有什么；直接像熟人扫一眼一样给一句看法、槽点或情绪反应。"))
+	}
+	return out
 }
 
 func (w Worker) prepareImage(ctx context.Context, t *store.Turn, image store.ChatImage, remaining int,
-	knownSticker func(context.Context, string, qq.Segment, []byte) (bool, []string, error)) (string, string, error) {
+	knownSticker func(context.Context, string, qq.Segment, []byte) (bool, []string, error), edges ...int) (string, string, error) {
 	call, cancel := context.WithTimeout(ctx, 20*time.Second)
 	raw, err := w.Download(call, image.Reference)
 	cancel()
@@ -320,7 +342,11 @@ func (w Worker) prepareImage(ctx context.Context, t *store.Turn, image store.Cha
 	if kind == "sticker" && len(tags) > 0 {
 		label += "（已知标签：" + strings.Join(tags, "、") + "）"
 	}
-	data, err := store.PrepareChatVisionImage(ctx, raw, remaining)
+	edge := 1920
+	if len(edges) > 0 {
+		edge = edges[0]
+	}
+	data, err := store.PrepareChatVisionImageSized(ctx, raw, edge, remaining)
 	raw = nil
 	return data, label, err
 }
@@ -356,13 +382,15 @@ func withStickerTurnHint(t *store.Turn, input []model.Message) []model.Message {
 	if !t.UserSentSticker || t.StickerHintInjected {
 		return input
 	}
+	hint := "对方本轮发了表情包/动图，严禁描述画面长什么样；直接顺着情绪吐槽、玩梗、夸一句（如认出角色直接说“初音可爱捏”“可爱捏”等）。"
 	for _, m := range input {
 		if m.Context != nil && m.Context.StickerHint != "" {
-			t.StickerHintInjected = true
-			return append(input, model.RuntimeMessage("对方本轮发了表情包，可顺着情绪回一张表情，纯图或配极短吐槽，不要描述表情长什么样。"))
+			hint += "合适时可顺手回一张表情包。"
+			break
 		}
 	}
-	return input
+	t.StickerHintInjected = true
+	return append(input, model.RuntimeMessage(hint))
 }
 
 var imagePlaceholder = regexp.MustCompile(`\[(?:图片|表情包(?:（[^）\]]*）)?)\]`)

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"lunarvow/internal/qq"
 	"strings"
 	"time"
 
@@ -45,6 +46,9 @@ func (s *QQStore) buildStatusBar(ctx context.Context, t *Turn, session *model.Ch
 		name = "对方"
 	}
 	scene := fmt.Sprintf("场景：私聊 · %s · %s", name, relation)
+	if isPokeMessage(t.Message) {
+		scene += " · 被戳一戳"
+	}
 	if session.Group {
 		trigger := "被 @"
 		if t.Proactive {
@@ -57,8 +61,20 @@ func (s *QQStore) buildStatusBar(ctx context.Context, t *Turn, session *model.Ch
 			return "", e
 		}
 		c := social[t.Event]
+		if !t.Proactive && c.QuoteBot {
+			atBot := false
+			for _, seg := range c.Segments {
+				atBot = atBot || seg.Type == "at" && qq.NormalizeMention(seg.Data["qq"]) == s.Account
+			}
+			if !atBot {
+				trigger = "引用回复你"
+			}
+		}
 		if c.Speaker != "" {
 			name = c.Speaker
+		}
+		if isPokeMessage(t.Message) {
+			trigger = "被戳一戳"
 		}
 		scene = fmt.Sprintf("场景：群聊 · 近10分钟 %d 人 / %d 条 · %s\n当前发言人：%s（%s） · 指向：%s\n你的身份：%s", actors, messages, trigger, name, relation, socialDirection(c), botName(c.Names, s.Account))
 	}

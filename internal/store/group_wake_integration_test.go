@@ -135,11 +135,11 @@ func TestExplicitBotQuoteActivatesIndependentlyOfCoolingRules(t *testing.T) {
 				reset()
 			case "second-speaker":
 				acceptWakeMessage(t, s, p, 2, "20002", "引用再问一下", "90001")
-				assertWake(t, wake, true)
+				assertWake(t, wake, false)
 				reset()
 			}
 			event := acceptWakeMessage(t, s, p, 8, "20003", "引用这条继续问", "90001")
-			assertWake(t, wake, true)
+			assertWake(t, wake, false)
 			var pending, queued bool
 			var quoted string
 			var remaining float64
@@ -147,8 +147,8 @@ func TestExplicitBotQuoteActivatesIndependentlyOfCoolingRules(t *testing.T) {
  extract(epoch FROM(g.active_until-now()))::float8 FROM events e JOIN qq_topic_members m ON m.event_id=e.id JOIN qq_group_activity g ON g.thread_id=e.thread_id WHERE e.id=$1`, event).Scan(&pending, &queued, &quoted, &remaining); err != nil {
 				t.Fatal(err)
 			}
-			if pending || !queued || quoted != action || remaining <= 90 || remaining > 240 {
-				t.Fatal("explicit quote used implicit short-window rules or direct dispatch", pending, queued, quoted, remaining)
+			if !pending || queued || quoted != action || remaining <= 90 || remaining > 240 {
+				t.Fatal("verified bot quote must dispatch directly and activate the full window", pending, queued, quoted, remaining)
 			}
 		})
 	}

@@ -12,11 +12,13 @@ import (
 	"math"
 	"net/http"
 
+	_ "golang.org/x/image/webp" // Pure Go decoding for budgeted WebP previews.
+
 	"lunarvow/internal/worker/sticker"
 )
 
 const MaxChatVisionBytes = 1536 << 10
-const MaxChatVisionTurnBytes = 3 << 20
+const MaxChatVisionTurnBytes = 8 << 20
 
 // All sticker and chat pixel decoding shares this slot. Never hold it during IO.
 var imageDecodeSlot = make(chan struct{}, 1)
@@ -57,35 +59,90 @@ func imageDataURL(mime string, raw []byte) string {
 // PrepareChatVisionImage strips metadata and keeps each image and the whole turn
 // bounded. The optional budget is the remaining decoded-byte allowance.
 func PrepareChatVisionImage(ctx context.Context, raw []byte, remaining ...int) (string, error) {
-	if len(raw) == 0 || len(raw) > sticker.MaxChatImageBytes {
-		return "", errors.New("聊天图片须在 20 MiB 以内")
-	}
 	budget := MaxChatVisionBytes
+	if bytes.HasPrefix(raw, []byte("RIFF")) {
+		budget = 4 << 20
+	}
 	if len(remaining) > 0 {
 		budget = min(budget, remaining[0])
 	}
+	return PrepareChatVisionImageSized(ctx, raw, 1920, budget)
+}
+
+func PrepareChatVisionImageSized(ctx context.Context, raw []byte, edge, budget int) (string, error) {
+	if len(raw) == 0 || len(raw) > sticker.MaxChatImageBytes {
+		return "", errors.New("聊天图片须在 20 MiB 以内")
+	}
 	if budget <= 0 {
-		return "", errors.New("本轮图片已达到 3 MiB 视觉预算")
+		return "", errors.New("本轮图片已达到 8 MiB 视觉预算")
 	}
 	if bytes.HasPrefix(raw, []byte("RIFF")) {
 		w, h, err := webPDimensions(raw)
 		if err != nil || !validVisionDimensions(w, h) {
 			return "", errors.New("WebP 图片头或尺寸无效")
 		}
-		if len(raw) > 4<<20 {
-			return "", errors.New("WebP 图片超过 4 MiB，暂无法生成缩略预览")
-		}
-		// WebP has no standard library decoder. Forward only if it fits the turn.
-		webBudget := 4 << 20
-		if len(remaining) > 0 {
-			webBudget = remaining[0]
-		}
-		if len(raw) > webBudget {
-			return "", errors.New("WebP 图片超过本轮剩余视觉预算")
+		// Small WebPs keep their original encoding. Larger previews use the same
+		// single decode slot and JPEG budget as every other image, without files.
+		if len(raw) > budget || max(w, h) > edge {
+			preview, err := webPPreviewFrame(raw)
+			if err != nil {
+				return "", err
+			}
+			return compactVisionImage(ctx, preview, edge, min(budget, MaxChatVisionBytes))
 		}
 		return imageDataURL("image/webp", raw), ctx.Err()
 	}
-	return compactVisionImage(ctx, raw, 1920, budget)
+	return compactVisionImage(ctx, raw, edge, min(budget, MaxChatVisionBytes))
+}
+
+// Animated WebP previews use only the first frame; the received animation is
+// untouched. x/image decodes static VP8/VP8L but does not unwrap ANMF containers.
+func webPPreviewFrame(raw []byte) ([]byte, error) {
+	bad := errors.New("WebP 动画帧无效")
+	for pos := 12; pos+8 <= len(raw); {
+		n := int(binary.LittleEndian.Uint32(raw[pos+4 : pos+8]))
+		start := pos + 8
+		if n > len(raw)-start || n+(n&1) > len(raw)-start {
+			return nil, bad
+		}
+		if string(raw[pos:pos+4]) == "ANMF" {
+			frame := raw[start : start+n]
+			if len(frame) < 16 {
+				return nil, bad
+			}
+			pixels := frame[16:]
+			alpha := false
+			for offset := 0; offset < len(pixels); {
+				if len(pixels)-offset < 8 {
+					return nil, bad
+				}
+				length := int(binary.LittleEndian.Uint32(pixels[offset+4 : offset+8]))
+				if length+(length&1) > len(pixels)-offset-8 {
+					return nil, bad
+				}
+				alpha = alpha || string(pixels[offset:offset+4]) == "ALPH"
+				offset += 8 + length + (length & 1)
+			}
+			out := make([]byte, 30+len(pixels))
+			copy(out, "RIFF")
+			binary.LittleEndian.PutUint32(out[4:8], uint32(len(out)-8))
+			copy(out[8:], "WEBPVP8X")
+			binary.LittleEndian.PutUint32(out[16:20], 10)
+			if alpha {
+				out[20] = 16
+			}
+			copy(out[24:27], frame[6:9])
+			copy(out[27:30], frame[9:12])
+			copy(out[30:], pixels)
+			w, h, err := webPDimensions(out)
+			if err != nil || !validVisionDimensions(w, h) {
+				return nil, bad
+			}
+			return out, nil
+		}
+		pos = start + n + (n & 1)
+	}
+	return raw, nil
 }
 
 func validVisionDimensions(w, h int) bool {
@@ -113,7 +170,7 @@ func stickerVisionData(ctx context.Context, raw []byte) (string, error) {
 
 func compactVisionImage(ctx context.Context, raw []byte, edge, budget int) (string, error) {
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
-	if err != nil || (format != "jpeg" && format != "png" && format != "gif") || !validVisionDimensions(cfg.Width, cfg.Height) {
+	if err != nil || (format != "jpeg" && format != "png" && format != "gif" && format != "webp") || !validVisionDimensions(cfg.Width, cfg.Height) {
 		return "", errors.New("图片格式无效或超过 4800 万像素")
 	}
 	release, err := acquireImageDecode(ctx)
@@ -230,16 +287,24 @@ func webPDimensions(raw []byte) (int, int, error) {
 			if len(chunk) < 10 || chunk[0]&1 != 0 || !bytes.Equal(chunk[3:6], []byte{0x9d, 1, 0x2a}) {
 				return 0, 0, bad
 			}
+			pixelW, pixelH := int(binary.LittleEndian.Uint16(chunk[6:8])&0x3fff), int(binary.LittleEndian.Uint16(chunk[8:10])&0x3fff)
+			if !validVisionDimensions(pixelW, pixelH) {
+				return 0, 0, bad
+			}
 			if w == 0 {
-				w, h = int(binary.LittleEndian.Uint16(chunk[6:8])&0x3fff), int(binary.LittleEndian.Uint16(chunk[8:10])&0x3fff)
+				w, h = pixelW, pixelH
 			}
 		case "VP8L":
 			if len(chunk) < 5 || chunk[0] != 0x2f || chunk[4]&0xe0 != 0 {
 				return 0, 0, bad
 			}
 			v := binary.LittleEndian.Uint32(chunk[1:5])
+			pixelW, pixelH := int(v&0x3fff)+1, int((v>>14)&0x3fff)+1
+			if !validVisionDimensions(pixelW, pixelH) {
+				return 0, 0, bad
+			}
 			if w == 0 {
-				w, h = int(v&0x3fff)+1, int((v>>14)&0x3fff)+1
+				w, h = pixelW, pixelH
 			}
 		case "VP8X":
 			if len(chunk) != 10 {

@@ -343,8 +343,9 @@ func (s *QQStore) collectStickers(ctx context.Context, tx pgx.Tx, m qq.Message, 
 		return nil
 	}
 	var collect bool
+	var collectAvatar bool
 	var maxPerMessage int
-	if err := tx.QueryRow(ctx, `SELECT auto_collect AND `+dailyAutoStickerCount+`<daily_auto_limit AND (CASE WHEN $3='dm' THEN true ELSE EXISTS(SELECT FROM qq_group_activity WHERE thread_id=$2 AND score>=60 AND (muted_until IS NULL OR muted_until<=now())) END),max_per_message FROM sticker_global_config`, s.SourceID, thread, m.Kind).Scan(&collect, &maxPerMessage); err != nil || !collect {
+	if err := tx.QueryRow(ctx, `SELECT ((auto_collect AND `+dailyAutoStickerCount+`<daily_auto_limit) OR ((SELECT avatar_enabled FROM profile_config) AND `+dailyChatAvatarCount+`<16)) AND (CASE WHEN $3='dm' THEN true ELSE EXISTS(SELECT FROM qq_group_activity WHERE thread_id=$2 AND score>=60 AND (muted_until IS NULL OR muted_until<=now())) END),max_per_message,((SELECT avatar_enabled FROM profile_config) AND `+dailyChatAvatarCount+`<16) FROM sticker_global_config`, s.SourceID, thread, m.Kind).Scan(&collect, &maxPerMessage, &collectAvatar); err != nil || !collect {
 		return err
 	}
 	for _, candidate := range stickerCandidates(m.Segments, maxPerMessage) {
@@ -354,7 +355,16 @@ func (s *QQStore) collectStickers(ctx context.Context, tx pgx.Tx, m qq.Message, 
 			return err
 		}
 		if rejected {
-			continue
+			if !collectAvatar || ref.Type != "image" {
+				continue
+			}
+			var ready bool
+			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM qq_media_items WHERE source_id=$1 AND thread_id IS NULL AND state='ready' AND origin_asset_key=$2)`, s.SourceID, key).Scan(&ready); err != nil {
+				return err
+			}
+			if ready {
+				continue
+			}
 		}
 		if _, err := s.saveStickerReference(ctx, tx, event, thread, key, ref, ""); err != nil {
 			return err
@@ -384,7 +394,7 @@ func (s *QQStore) saveStickerReference(ctx context.Context, tx pgx.Tx, event, th
 	err := tx.QueryRow(ctx, `WITH item AS (
 		INSERT INTO qq_media_items(source_id,thread_id,asset_key,face_id,platform_ref,tag,tags,description,state,is_manual,taste_score,origin_asset_key)
 		SELECT $1,$2,$3,nullif($4,''),$5::jsonb,$6,$8,coalesce($9,''),CASE WHEN $6='' OR $5::jsonb->>'type'='image' THEN 'pending' ELSE 'ready' END,$6<>'',CASE WHEN $6<>'' THEN 10 ELSE 0 END,$3
-		WHERE ($6<>'' OR NOT EXISTS(SELECT FROM qq_media_rejected WHERE source_id=$1 AND asset_key=$3 AND rejected_at>now()-interval '30 days'))
+		WHERE ($6<>'' OR NOT EXISTS(SELECT FROM qq_media_rejected WHERE source_id=$1 AND asset_key=$3 AND rejected_at>now()-interval '30 days') OR ($5::jsonb->>'type'='image' AND (SELECT avatar_enabled FROM profile_config)))
 		 AND (EXISTS(SELECT FROM qq_media_items WHERE source_id=$1 AND thread_id=$2 AND asset_key=$3)
 		   OR (SELECT count(*) FROM qq_media_items WHERE thread_id=$2)<128)
 		ON CONFLICT(source_id,thread_id,asset_key) DO UPDATE SET

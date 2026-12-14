@@ -207,8 +207,10 @@ func (c *Client) serveSession(ctx context.Context, conn *websocket.Conn, handle 
 				return
 			}
 			var header struct {
-				Echo     string `json:"echo"`
-				PostType string `json:"post_type"`
+				Echo       string `json:"echo"`
+				PostType   string `json:"post_type"`
+				NoticeType string `json:"notice_type"`
+				SubType    string `json:"sub_type"`
 			}
 			if json.Unmarshal(raw, &header) != nil {
 				return
@@ -231,7 +233,8 @@ func (c *Client) serveSession(ctx context.Context, conn *websocket.Conn, handle 
 					continue
 				}
 			}
-			if header.PostType != "message" && header.PostType != "message_sent" && header.Echo == "" {
+			poke := header.PostType == "notice" && header.NoticeType == "notify" && header.SubType == "poke"
+			if header.PostType == "notice" && !poke || header.PostType != "message" && header.PostType != "message_sent" && !poke && header.Echo == "" {
 				continue
 			}
 			select {

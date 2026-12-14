@@ -94,6 +94,9 @@ func (p Policy) Normalize(raw []byte) (m Message, reason string) {
 	}
 	var e struct {
 		PostType    string          `json:"post_type"`
+		NoticeType  string          `json:"notice_type"`
+		TargetID    ID              `json:"target_id"`
+		SenderID    ID              `json:"sender_id"`
 		MessageType string          `json:"message_type"`
 		SubType     string          `json:"sub_type"`
 		SelfID      ID              `json:"self_id"`
@@ -110,6 +113,42 @@ func (p Policy) Normalize(raw []byte) (m Message, reason string) {
 	}
 	if json.Unmarshal(raw, &e) != nil {
 		return m, "malformed"
+	}
+	if e.PostType == "notice" {
+		if e.NoticeType != "notify" || e.SubType != "poke" {
+			return m, "non_message"
+		}
+		if string(e.SelfID) != p.Account {
+			return m, "wrong_account"
+		}
+		actor := e.UserID
+		if actor == "" {
+			actor = e.SenderID
+		}
+		if actor == e.SelfID {
+			return m, "self_message"
+		}
+		if string(e.TargetID) != p.Account {
+			return m, "poke_other_target"
+		}
+		if !actor.Positive() || e.Time <= 0 {
+			return m, "malformed"
+		}
+		m.Account, m.Actor, m.Kind = p.Account, string(actor), "dm"
+		m.ThreadKey = "qq:" + p.Account + ":dm:" + m.Actor
+		if e.GroupID.Positive() {
+			m.Kind, m.Group, m.Mentioned = "group", string(e.GroupID), true
+			m.ThreadKey = "qq:" + p.Account + ":group:" + m.Group
+			if p.DisabledGroups[m.Group] {
+				return Message{}, "disabled_group"
+			}
+		}
+		m.MessageID = "poke:" + m.Actor + ":" + strconv.FormatInt(e.Time, 10)
+		m.OccurredAt = time.Unix(e.Time, 0).UTC()
+		m.Segments = []Segment{{Type: "poke", Data: map[string]string{"actor": m.Actor, "target": p.Account}}}
+		sum := sha256.Sum256([]byte(m.ThreadKey + ":poke:" + m.MessageID))
+		m.DedupKey = hex.EncodeToString(sum[:])
+		return m, ""
 	}
 	if e.PostType != "message" && e.PostType != "message_sent" {
 		return m, "non_message"
@@ -184,7 +223,7 @@ func (p Policy) Normalize(raw []byte) (m Message, reason string) {
 	for _, part := range parts {
 		s := Segment{Type: part.Type, Data: map[string]string{}}
 		// Keep only protocol fields needed for context and future media inspection.
-		keys := map[string][]string{"text": {"text"}, "at": {"qq", "name"}, "reply": {"id"}, "image": {"file", "file_id", "url", "sub_type", "type", "emoji_id", "emoji_package_id", "key", "summary"}, "file": {"id", "file_id", "name", "size"}, "face": {"id"}, "mface": {"emoji_id", "emoji_package_id", "key", "url", "summary"}}
+		keys := SegmentKeys
 		for _, k := range keys[part.Type] {
 			raw, ok := part.Data[k]
 			if !ok {
@@ -202,6 +241,12 @@ func (p Policy) Normalize(raw []byte) (m Message, reason string) {
 		}
 		if part.Type == "text" {
 			text.WriteString(s.Data["text"])
+		}
+		if part.Type == "forward" {
+			s.Data["id"] = ForwardID(s.Data["id"])
+			if s.Data["id"] == "" {
+				continue
+			}
 		}
 		if part.Type == "file" {
 			text.WriteString(" [文件：" + CleanName(s.Data["name"]) + "] ")
@@ -236,6 +281,17 @@ func (p Policy) Normalize(raw []byte) (m Message, reason string) {
 	sum := sha256.Sum256([]byte(m.ThreadKey + ":message:" + m.MessageID))
 	m.DedupKey = hex.EncodeToString(sum[:])
 	return m, ""
+}
+
+// SegmentKeys is the common protocol whitelist for ingress and forwarded nodes.
+var SegmentKeys = map[string][]string{"text": {"text"}, "at": {"qq", "name"}, "reply": {"id"}, "forward": {"id"}, "image": {"file", "file_id", "url", "sub_type", "type", "emoji_id", "emoji_package_id", "key", "summary"}, "file": {"id", "file_id", "name", "size"}, "face": {"id"}, "mface": {"emoji_id", "emoji_package_id", "key", "url", "summary"}, "record": {}, "video": {}}
+
+func ForwardID(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" || len(id) > 256 || strings.IndexFunc(id, unicode.IsControl) >= 0 {
+		return ""
+	}
+	return id
 }
 
 // NormalizeMention accepts only all or a positive decimal QQ number.

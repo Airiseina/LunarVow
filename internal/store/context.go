@@ -71,6 +71,9 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		return nil, err
 	}
 	add("turn_state", "runtime", "system_data", status)
+	if isPokeMessage(t.Message) {
+		add("turn_state", "runtime", "system_data", "对方刚刚戳了戳你（类似轻拍喊你）。如果紧接着正在聊的话题，就结合上下文自然回应；如果没上下文或对方只是突然戳一下，直接极简回一句“干嘛”“戳我干啥”“？”之类即可。")
+	}
 	if dmOpen {
 		if err = s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM qq_relations WHERE source_id=$1 AND actor_id=$2 AND score>=60 AND NOT proactive_optout)`, s.SourceID, scope.Actor).Scan(&eligible); err != nil {
 			return nil, err

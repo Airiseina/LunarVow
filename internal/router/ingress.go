@@ -27,9 +27,11 @@ type Ingress struct{ executor *graph.Executor }
 
 func (i *Ingress) Invoke(ctx context.Context, raw json.RawMessage) (accepted bool, err error) {
 	var header struct {
-		PostType string `json:"post_type"`
+		PostType   string `json:"post_type"`
+		NoticeType string `json:"notice_type"`
+		SubType    string `json:"sub_type"`
 	}
-	if json.Unmarshal(raw, &header) == nil && header.PostType == "message" {
+	if json.Unmarshal(raw, &header) == nil && (header.PostType == "message" || header.PostType == "notice" && header.NoticeType == "notify" && header.SubType == "poke") {
 		var span oteltrace.Span
 		ctx, span = telemetry.Root(ctx, "qq.ingress", "chat")
 		defer func() { telemetry.End(span, err, "ingress_failed") }()
@@ -62,19 +64,56 @@ func NewIngress(ctx context.Context, ledger *store.QQStore, client *napcat.Clien
 			return call.Finish(ledger.Accept(ctx, m, policy))
 		}
 		in := store.ChatIngress{LookupEnabled: lookup, AdminID: policy.AdminID}
+		if m.ReplyID != "" {
+			read, stop := context.WithTimeout(ctx, time.Second)
+			found, isBot, err := ledger.ResolveReplyTarget(read, m.ThreadKey, m.ReplyID)
+			if err == nil && !found && client != nil {
+				if msg, e := client.GetMsg(read, m.ReplyID); e == nil {
+					for i := range m.Segments {
+						seg := &m.Segments[i]
+						if seg.Type != "reply" {
+							continue
+						}
+						if seg.Data == nil {
+							seg.Data = map[string]string{}
+						}
+						seg.Data["quoted_sender_id"] = msg.SenderID
+						seg.Data["quoted_sender_name"] = msg.SenderName
+						seg.Data["quoted_text"] = msg.Text
+						if msg.IsBot {
+							seg.Data["quoted_bot"] = "1"
+						}
+						break
+					}
+					isBot = msg.IsBot
+				}
+			}
+			stop()
+			if m.Kind == "group" && !m.Anonymous && !m.Mentioned && isBot {
+				m.Mentioned, m.Observed = true, false
+			}
+		}
 		if m.Kind == "group" && !m.Anonymous {
 			allowed, seed, err := ledger.GroupRosterRequest(ctx, m)
 			if err != nil {
 				return call.Finish(false, err)
 			}
-			if allowed {
+			if allowed && client != nil {
 				read, stop := context.WithTimeout(ctx, time.Second)
 				in.Roster = client.GroupRoster(read, m.Group, m.Actor, seed)
+				if m.DisplayName == "" {
+					m.DisplayName = client.GroupNames(read, m.Group)[m.Actor]
+				}
 				if m.Observed {
 					in.BotName = client.GroupNames(read, m.Group)[policy.Account]
 				}
 				stop()
 			}
+		}
+		if m.Kind == "group" && !m.Anonymous && m.DisplayName == "" && client != nil {
+			read, stop := context.WithTimeout(ctx, time.Second)
+			m.DisplayName = client.GroupNames(read, m.Group)[m.Actor]
+			stop()
 		}
 		return call.Finish(ledger.AcceptChat(ctx, m, policy, in))
 	}

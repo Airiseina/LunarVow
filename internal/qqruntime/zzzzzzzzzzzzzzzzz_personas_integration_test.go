@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -53,7 +54,15 @@ func TestPersonaMigration26To27RoundTrip(t *testing.T) {
 	}
 
 	var core, version string
-	if err = db.QueryRowContext(f.ctx, `SELECT core_prompt,version FROM personas WHERE id='sena' AND is_active`).Scan(&core, &version); err != nil || strings.ReplaceAll(core, "\r\n", "\n") != prompt.DefaultCore || version != prompt.DefaultVersion {
+	raw, err := os.ReadFile("../prompt/testdata/sena-v3.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var historical map[string]string
+	if err = json.Unmarshal(raw, &historical); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.QueryRowContext(f.ctx, `SELECT core_prompt,version FROM personas WHERE id='sena' AND is_active`).Scan(&core, &version); err != nil || strings.ReplaceAll(core, "\r\n", "\n") != historical["Core"] || version != prompt.DefaultVersion {
 		t.Fatal("seed differs", version, err)
 	}
 }

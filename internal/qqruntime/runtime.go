@@ -248,16 +248,18 @@ func (r Runtime) Run(ctx context.Context) {
 				visionTimeout := r.Chat.StickerVisionTimeout()
 				call, stop := context.WithTimeout(ctx, visionTimeout+90*time.Second)
 				var tagger func(context.Context, string, func(context.Context) bool) (string, error)
+				var reviewAvatar store.AvatarReviewer
 				binding, bindingErr := r.Chat.Active(call)
 				if bindingErr == nil {
 					target := binding.Bindings["vision"]
 					if target.Model != "" && target.Provider != "disabled" && r.Chat.HasProvider(call, target.Provider) {
 						tagger = r.Chat.StickerTag
+						reviewAvatar = r.Chat.ReviewProfileAvatar
 					}
 				}
 				_, err := ledger.EvaluateAndCaptureSticker(call, func(ctx context.Context, ref qq.Segment) ([]byte, error) {
 					return sticker.Download(ctx, client, ref, r.Client.ImageURL)
-				}, tagger)
+				}, tagger, reviewAvatar)
 				stop()
 				if err != nil && ctx.Err() == nil {
 					code := model.Code(err)
@@ -523,7 +525,7 @@ func (r Runtime) chatLoop(ctx context.Context, ledger *store.QQStore, allowProac
 	worker := "chat:" + rand.Text()
 	imageClient := &http.Client{Timeout: 20 * time.Second}
 	defer imageClient.CloseIdleConnections()
-	generator := chat.Worker{ReadFile: r.Client.TextFile, Gateway: r.Chat, Policy: r.Policy, Friends: r.Client.FriendIDs, GroupNames: r.Client.GroupNames, Log: r.Log, RSI: r.RSI,
+	generator := chat.Worker{ReadForward: r.Client.ForwardMessages, ReadFile: r.Client.TextFile, Gateway: r.Chat, Policy: r.Policy, Friends: r.Client.FriendIDs, GroupNames: r.Client.GroupNames, Log: r.Log, RSI: r.RSI,
 		Download: func(ctx context.Context, ref qq.Segment) ([]byte, error) {
 			return sticker.DownloadWithLimit(ctx, imageClient, ref, r.Client.ImageURL, sticker.MaxChatImageBytes)
 		}}
@@ -584,6 +586,7 @@ func (r Runtime) sendLoop(ctx context.Context, ledger *store.QQStore) {
 }
 
 type deliveryLedger interface {
+	DeliveryReplyTarget(context.Context, *store.QQDelivery) (string, error)
 	TaskDeliveryActive(context.Context, *store.QQDelivery) (bool, error)
 	ReplyAllowed(context.Context, string, string, string, string, redline.Level) (bool, error)
 	DeliveryParticipationActive(context.Context, *store.QQDelivery, qq.Policy) (bool, error)
@@ -687,8 +690,23 @@ func (r Runtime) deliver(ctx context.Context, ledger deliveryLedger, delivery *s
 			part++
 			return r.Client.Send(call, operation, payload, echo)
 		}
-		state, code, receipt, receipts = sendDeliveryBubbles(send, delivery, params, mediaSegment, sendPart, pause, markMedia, r.Log)
+		replyCtx, replyCancel := context.WithTimeout(send, time.Second)
+		replyID, replyErr := ledger.DeliveryReplyTarget(replyCtx, delivery)
+		replyCancel()
+		if replyErr != nil {
+			r.Log.DebugContext(ctx, "查询出站引用目标失败", "action_id", delivery.ActionID)
+			replyID = ""
+		}
+		state, code, receipt, receipts = sendDeliveryBubbles(send, delivery, params, mediaSegment, sendPart, pause, markMedia, r.Log, replyID)
 		cancel()
+		if state == "confirmed" && delivery.PokeTarget != "" && qq.ID(delivery.PokeTarget).Positive() && r.Client != nil {
+			pokeCtx, pokeCancel := context.WithTimeout(ctx, 5*time.Second)
+			err := r.Client.Poke(pokeCtx, delivery.Kind, delivery.Group, delivery.PokeTarget)
+			pokeCancel()
+			if err != nil {
+				r.Log.WarnContext(ctx, "QQ 戳一戳发送失败", "action_id", delivery.ActionID, "err", err)
+			}
+		}
 	}
 	// Persist uncertainty even during shutdown; the process is allowed 12 s in Compose.
 	finishCtx, finishCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)

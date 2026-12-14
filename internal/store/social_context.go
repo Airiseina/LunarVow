@@ -12,6 +12,7 @@ import (
 type socialContext struct {
 	Segments                              []qq.Segment
 	Actor, Speaker, QuoteActor, QuoteText string
+	QuoteActorName                        string
 	Quoted, QuoteBot                      bool
 	Names                                 map[string]string
 	Account                               string
@@ -50,7 +51,7 @@ func addressedToBot(c socialContext) bool {
 		return true
 	}
 	for _, seg := range c.Segments {
-		if seg.Type == "at" && qq.NormalizeMention(seg.Data["qq"]) == c.Account {
+		if seg.Type == "poke" || seg.Type == "at" && qq.NormalizeMention(seg.Data["qq"]) == c.Account {
 			return true
 		}
 	}
@@ -63,8 +64,12 @@ func renderSocial(body string, c socialContext, group bool) string {
 	var media, mentions []string
 	for _, seg := range c.Segments {
 		switch seg.Type {
+		case "poke":
+			media = append(media, "[戳了戳你]")
 		case "face":
 			media = append(media, "[QQ表情]")
+		case "forward":
+			media = append(media, "[合并转发消息]")
 		case "image", "mface":
 			media = append(media, sticker.MediaLabel(sticker.ClassifySegment(seg), seg.Data["summary"]))
 		case "at":
@@ -87,12 +92,19 @@ func renderSocial(body string, c socialContext, group bool) string {
 	if len(mentions) > 0 {
 		body = strings.Join(mentions, " ") + " " + body
 	}
-	if group && c.Quoted {
-		name := displayMember(c.Names, c.QuoteActor)
-		if c.QuoteBot {
-			name = "你(" + botName(c.Names, c.Account) + ")"
+	if c.Quoted {
+		name := "对方"
+		if group {
+			name = displayMember(c.Names, c.QuoteActor, c.QuoteActorName)
+		} else if c.QuoteActorName != "" {
+			name = qq.CleanName(c.QuoteActorName)
 		}
-		quote := sticker.Bound(strings.Join(strings.Fields(c.QuoteText), " "), 30)
+		if c.QuoteBot && group {
+			name = "你(" + botName(c.Names, c.Account) + ")"
+		} else if c.QuoteBot {
+			name = "你"
+		}
+		quote := sticker.Bound(strings.Join(strings.Fields(c.QuoteText), " "), 120)
 		prefix := "[回复 " + name
 		if quote != "" {
 			prefix += ": \"" + quote + "\""
@@ -105,6 +117,10 @@ func renderSocial(body string, c socialContext, group bool) string {
 func socialDirection(c socialContext) string {
 	var directions []string
 	for _, seg := range c.Segments {
+		if seg.Type == "poke" {
+			directions = append(directions, "戳了戳你")
+			continue
+		}
 		if seg.Type != "at" {
 			continue
 		}
@@ -167,9 +183,10 @@ func loadSocialContext(ctx context.Context, q memoryReader, source, thread, acco
  SELECT false AS bot,original.actor_id AS actor,left(coalesce(cold.text_body,body.text_body),120) AS body
  FROM events original JOIN qq_messages body ON body.event_id=original.id LEFT JOIN conversation_messages_cold cold ON cold.event_id=original.id
  WHERE original.source_id=$1 AND original.thread_id=$2 AND (original.id=tm.quoted_event_id OR body.platform_message_id=q.reply_to_message_id)
+ AND (body.text_body<>'' OR body.segments<>'[]'::jsonb OR cold.text_body<>'' OR cold.segments<>'[]'::jsonb)
  AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=original.id)
  UNION ALL
- SELECT true,$4::text,left(coalesce(cold.segments#>>'{0,data,text}',o.payload#>>'{message,0,data,text}',''),120)
+ SELECT true,$4::text,left(coalesce((SELECT string_agg(seg#>>'{data,text}','' ORDER BY idx) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(coalesce(cold.segments,o.payload->'message'))='array' THEN coalesce(cold.segments,o.payload->'message') ELSE '[]'::jsonb END) WITH ORDINALITY part(seg,idx) WHERE seg->>'type'='text'),''),120)
  FROM actions a JOIN outbox o ON o.action_id=a.id LEFT JOIN conversation_replies_cold cold ON cold.action_id=a.id
  WHERE a.source_id=$1 AND a.thread_id=$2 AND o.status='confirmed'
  AND (a.id=tm.quoted_action_id OR EXISTS(SELECT FROM message_anchors anchor
@@ -194,6 +211,7 @@ func loadSocialContext(ctx context.Context, q memoryReader, source, thread, acco
 		if err = json.Unmarshal(raw, &c.Segments); err != nil {
 			return nil, err
 		}
+		c = replySnapshot(c)
 		result[id] = c
 	}
 	rows.Close()
@@ -258,6 +276,23 @@ func loadSocialContext(ctx context.Context, q memoryReader, source, thread, acco
 		}
 	}
 	return result, nil
+}
+
+func replySnapshot(c socialContext) socialContext {
+	if c.Quoted {
+		return c
+	}
+	for _, seg := range c.Segments {
+		if seg.Type == "reply" && (seg.Data["quoted_text"] != "" || seg.Data["quoted_sender_id"] != "" || seg.Data["quoted_bot"] == "1") {
+			c.Quoted = true
+			c.QuoteBot = seg.Data["quoted_bot"] == "1"
+			c.QuoteActor = seg.Data["quoted_sender_id"]
+			c.QuoteText = seg.Data["quoted_text"]
+			c.QuoteActorName = qq.CleanName(seg.Data["quoted_sender_name"])
+			break
+		}
+	}
+	return c
 }
 
 func mainGroupCandidate(proactive, trigger, quoted, topologyOrSocial, sameTopic, sameActor bool) bool {
