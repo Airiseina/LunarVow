@@ -47,7 +47,7 @@ func batchEvent(t *testing.T, s *QQStore, thread string, seq int, actor, kind, i
 func TestBatchMigrationTenRoundTrip(t *testing.T) {
 	s := profileAssetDB(t)
 	ctx := t.Context()
-	if migrations.Version != 10 {
+	if migrations.Version < 10 {
 		t.Fatal(migrations.Version)
 	}
 	cfg := s.Pool.Config().ConnConfig.Copy()
@@ -79,7 +79,7 @@ func TestBatchMigrationTenRoundTrip(t *testing.T) {
 	if err = db.QueryRowContext(ctx, `SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='actions' AND column_name='qq_poke_target'`).Scan(&count); err != nil || count != 0 {
 		t.Fatal(count, err)
 	}
-	if _, err = provider.UpTo(ctx, 10); err != nil {
+	if _, err = provider.UpTo(ctx, migrations.Version); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = db.ExecContext(ctx, `INSERT INTO bot_profile_assets(source_id,data,origin) VALUES($1,'asset','chat')`, s.SourceID); err != nil {

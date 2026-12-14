@@ -49,7 +49,7 @@ func PluginTokenHash(token string) string {
 
 func (s ExternalPlugins) Plugin(ctx context.Context, id string) (ExternalPlugin, error) {
 	p := ExternalPlugin{}
-	err := s.Pool.QueryRow(ctx, `SELECT plugin_id,name,version,description,capabilities,enabled,mode,endpoint_url,repo_url,endpoint_token,config_schema,config_values,config_version,actions,fulfills,granted_capabilities,recent_logs,install_source,registry_id,managed_by_runner,installed_runtime,schedule_enabled,schedule_times,schedule_options,last_scheduled_slot FROM external_plugins WHERE plugin_id=$1`, id).Scan(&p.PluginID, &p.Name, &p.Version, &p.Description, &p.Capabilities, &p.Enabled, &p.Mode, &p.EndpointURL, &p.RepoURL, &p.EndpointToken, &p.ConfigSchema, &p.ConfigValues, &p.ConfigVersion, &p.Actions, &p.Fulfills, &p.GrantedCapabilities, &p.RecentLogs, &p.InstallSource, &p.RegistryID, &p.ManagedByRunner, &p.InstalledRuntime, &p.ScheduleEnabled, &p.ScheduleTimes, &p.ScheduleOptions, &p.LastScheduledSlot)
+	err := s.Pool.QueryRow(ctx, `SELECT plugin_id,name,version,description,capabilities,enabled,mode,endpoint_url,repo_url,endpoint_token,config_schema,config_values,config_version,actions,fulfills,granted_capabilities,recent_logs,install_source,registry_id,managed_by_runner,installed_runtime,schedule_enabled,schedule_times,schedule_options,last_scheduled_slot,chat_triggers FROM external_plugins WHERE plugin_id=$1`, id).Scan(&p.PluginID, &p.Name, &p.Version, &p.Description, &p.Capabilities, &p.Enabled, &p.Mode, &p.EndpointURL, &p.RepoURL, &p.EndpointToken, &p.ConfigSchema, &p.ConfigValues, &p.ConfigVersion, &p.Actions, &p.Fulfills, &p.GrantedCapabilities, &p.RecentLogs, &p.InstallSource, &p.RegistryID, &p.ManagedByRunner, &p.InstalledRuntime, &p.ScheduleEnabled, &p.ScheduleTimes, &p.ScheduleOptions, &p.LastScheduledSlot, &p.ChatTriggers)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrPluginMissing
 	}
@@ -81,8 +81,8 @@ func (s ExternalPlugins) CreatePlugin(ctx context.Context, m ExternalManifest, e
 	if string(actions) == "null" {
 		actions = []byte(`[]`)
 	}
-	_, err := s.Pool.Exec(ctx, `INSERT INTO external_plugins(plugin_id,name,version,description,capabilities,mode,endpoint_url,repo_url,token_hash,endpoint_token,config_schema,actions,fulfills,granted_capabilities)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`, m.PluginID, m.Name, m.Version, m.Description, caps, m.Mode, m.EndpointURL, m.RepoURL, PluginTokenHash(token), endpointToken, schema, actions, pluginFulfills(m), grants)
+	_, err := s.Pool.Exec(ctx, `INSERT INTO external_plugins(plugin_id,name,version,description,capabilities,mode,endpoint_url,repo_url,token_hash,endpoint_token,config_schema,actions,fulfills,granted_capabilities,chat_triggers)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`, m.PluginID, m.Name, m.Version, m.Description, caps, m.Mode, m.EndpointURL, m.RepoURL, PluginTokenHash(token), endpointToken, schema, actions, pluginFulfills(m), grants, pluginChatTriggers(m))
 	var conflict *pgconn.PgError
 	if errors.As(err, &conflict) && conflict.Code == "23505" {
 		return "", ErrPluginConflict
@@ -108,9 +108,9 @@ func (s ExternalPlugins) UpdateManifest(ctx context.Context, m ExternalManifest,
 		actions = []byte(`[]`)
 	}
 	config, _ := json.Marshal(values)
-	tag, err := s.Pool.Exec(ctx, `UPDATE external_plugins SET name=$2,version=$3,description=$4,capabilities=$5,repo_url=$6,config_schema=$7,actions=$8,config_values=$9,fulfills=$11,
+	tag, err := s.Pool.Exec(ctx, `UPDATE external_plugins SET name=$2,version=$3,description=$4,capabilities=$5,repo_url=$6,config_schema=$7,actions=$8,config_values=$9,fulfills=$11,chat_triggers=$12,
  config_version=config_version+CASE WHEN config_values IS DISTINCT FROM $9::jsonb THEN 1 ELSE 0 END,last_heartbeat_at=now(),updated_at=now()
- WHERE plugin_id=$1 AND config_version=$10`, m.PluginID, m.Name, m.Version, m.Description, caps, m.RepoURL, schema, actions, config, version, pluginFulfills(m))
+ WHERE plugin_id=$1 AND config_version=$10`, m.PluginID, m.Name, m.Version, m.Description, caps, m.RepoURL, schema, actions, config, version, pluginFulfills(m), pluginChatTriggers(m))
 	if err == nil && tag.RowsAffected() == 0 {
 		return InputError("配置刚被更新，请重试注册")
 	}

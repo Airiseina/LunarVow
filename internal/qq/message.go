@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -202,63 +203,26 @@ func (p Policy) Normalize(raw []byte) (m Message, reason string) {
 	default:
 		return Message{}, "unsupported_message"
 	}
-	var parts []struct {
-		Type string                     `json:"type"`
-		Data map[string]json.RawMessage `json:"data"`
-	}
-	if json.Unmarshal(e.Message, &parts) != nil {
-		var text string
-		if json.Unmarshal(e.Message, &text) != nil {
-			return Message{}, "malformed"
-		}
-		parts = append(parts, struct {
-			Type string                     `json:"type"`
-			Data map[string]json.RawMessage `json:"data"`
-		}{"text", map[string]json.RawMessage{"text": e.Message}})
-	}
-	if len(parts) == 0 || len(parts) > 128 {
+	parts, err := ParseSegments(e.Message)
+	if err != nil {
 		return Message{}, "malformed"
 	}
 	var text strings.Builder
-	for _, part := range parts {
-		s := Segment{Type: part.Type, Data: map[string]string{}}
-		// Keep only protocol fields needed for context and future media inspection.
-		keys := SegmentKeys
-		for _, k := range keys[part.Type] {
-			raw, ok := part.Data[k]
-			if !ok {
-				continue
-			}
-			var value string
-			if json.Unmarshal(raw, &value) != nil {
-				var n json.Number
-				if json.Unmarshal(raw, &n) != nil {
-					continue
-				}
-				value = n.String()
-			}
-			s.Data[k] = value
-		}
-		if part.Type == "text" {
+	for _, s := range parts {
+		if s.Type == "text" {
 			text.WriteString(s.Data["text"])
 		}
-		if part.Type == "forward" {
-			s.Data["id"] = ForwardID(s.Data["id"])
-			if s.Data["id"] == "" {
-				continue
-			}
-		}
-		if part.Type == "file" {
+		if s.Type == "file" {
 			text.WriteString(" [文件：" + CleanName(s.Data["name"]) + "] ")
 		}
-		if part.Type == "at" {
+		if s.Type == "at" {
 			s.Data["qq"] = NormalizeMention(s.Data["qq"])
 			s.Data["name"] = CleanName(s.Data["name"])
 			if s.Data["qq"] == p.Account {
 				m.Mentioned = true
 			}
 		}
-		if part.Type == "reply" && m.ReplyID == "" {
+		if s.Type == "reply" && m.ReplyID == "" {
 			var id ID
 			if id.UnmarshalJSON([]byte(strconv.Quote(s.Data["id"]))) == nil && id.ValidMessage() {
 				m.ReplyID = string(id)
@@ -340,4 +304,53 @@ func TextReply(m Message, text string) (string, map[string]any) {
 		return "send_group_msg", map[string]any{"group_id": json.Number(m.Group), "message": segments}
 	}
 	return "send_private_msg", map[string]any{"user_id": json.Number(m.Actor), "message": segments}
+}
+
+// ParseSegments accepts OneBot arrays or literal text, retaining only protocol fields.
+func ParseSegments(raw json.RawMessage) ([]Segment, error) {
+	var parts []struct {
+		Type string                     `json:"type"`
+		Data map[string]json.RawMessage `json:"data"`
+	}
+	if json.Unmarshal(raw, &parts) != nil {
+		var text string
+		if json.Unmarshal(raw, &text) != nil {
+			return nil, fmt.Errorf("invalid OneBot message segments")
+		}
+		parts = append(parts, struct {
+			Type string                     `json:"type"`
+			Data map[string]json.RawMessage `json:"data"`
+		}{"text", map[string]json.RawMessage{"text": raw}})
+	}
+	if len(parts) == 0 || len(parts) > 128 {
+		return nil, fmt.Errorf("invalid OneBot message segments")
+	}
+	result := make([]Segment, 0, len(parts))
+	for _, part := range parts {
+		s := Segment{Type: part.Type, Data: map[string]string{}}
+		// Keep only protocol fields needed for context and future media inspection.
+		for _, k := range SegmentKeys[part.Type] {
+			raw, ok := part.Data[k]
+			if !ok {
+				continue
+			}
+			var value string
+			if json.Unmarshal(raw, &value) != nil {
+				var n json.Number
+				if json.Unmarshal(raw, &n) != nil {
+					continue
+				}
+				value = n.String()
+			}
+			s.Data[k] = value
+		}
+		if part.Type == "forward" {
+			s.Data["id"] = ForwardID(s.Data["id"])
+			if s.Data["id"] == "" {
+				continue
+			}
+		}
+		result = append(result, s)
+	}
+	return result, nil
 }

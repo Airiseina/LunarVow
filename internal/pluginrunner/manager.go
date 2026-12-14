@@ -501,7 +501,7 @@ func (m *Manager) launch(ctx context.Context, p *process, s State) (*exec.Cmd, <
 	for k, v := range s.Entrypoint.Env {
 		env[k] = v
 	}
-	for k, v := range map[string]string{"PLUGIN_MODE": "http", "PLUGIN_AUTO_SCHEDULE": "false", "PLUGIN_SERVER_HOST": "127.0.0.1", "PLUGIN_SERVER_PORT": strconv.Itoa(port), "PLUGIN_SERVER_BEARER_TOKEN": s.BearerToken, "HOST": "127.0.0.1", "PORT": strconv.Itoa(port), "BEARER_TOKEN": s.BearerToken} {
+	for k, v := range map[string]string{"DATA_DIR": filepath.Join(m.dir, s.PluginID, "data"), "PLUGIN_DATA_DIR": filepath.Join(m.dir, s.PluginID, "data"), "PLUGIN_MODE": "http", "PLUGIN_AUTO_SCHEDULE": "false", "PLUGIN_SERVER_HOST": "127.0.0.1", "PLUGIN_SERVER_PORT": strconv.Itoa(port), "PLUGIN_SERVER_BEARER_TOKEN": s.BearerToken, "HOST": "127.0.0.1", "PORT": strconv.Itoa(port), "BEARER_TOKEN": s.BearerToken} {
 		env[k] = v
 	}
 	for k, v := range env {

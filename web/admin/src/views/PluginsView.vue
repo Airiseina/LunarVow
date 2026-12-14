@@ -32,7 +32,7 @@ let logRequest = 0
 const onlineCount = computed(() => external.value.filter(p => p.online).length)
 const updatableCount = computed(() => external.value.filter(p => !!updateFor(p.plugin_id)).length)
 const fieldErrorEntries = computed(() => Object.entries(fieldErrors.value))
-const declaredCaps = computed<string[]>(() => (selected.value?.capabilities || []).filter((cap: string) => cap !== 'chat_tool'))
+const declaredCaps = computed<string[]>(() => selected.value?.capabilities || [])
 const otherCaps = computed(() => caps.filter(cap => !declaredCaps.value.includes(cap)))
 const pullForwardBusy = ref(false)
 const pullForwardOptions = reactive({ max_items: 10, topics: '', dedup_hours: 24 })
@@ -484,6 +484,14 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
           <p v-if="selected.mode==='http'&&selected.granted_capabilities?.includes('pull_read')&&!selected.granted_capabilities?.includes('push_forward')" class="muted">被动采集插件请使用上方「主程序拉取并推送 QQ 合并转发」，插件自身旧式回推动作可能需要额外 Token 或权限。</p>
           <p class="muted">手动触发插件声明的操作（如检测信源连通性、立即执行任务、核对送达状态）。插件需处于「已启用」状态。</p>
         </div>
+        <div v-if="selected.chat_triggers?.length" class="action-card">
+          <h4>聊天指令工具</h4>
+          <div v-for="trigger in selected.chat_triggers" :key="trigger.id">
+            <strong>{{ trigger.aliases.join(' / ') }}</strong>
+            <small class="muted block">{{ trigger.require_image ? '需要图片' : '无需图片' }} · {{ [trigger.allow_dm ? '私聊' : '', trigger.allow_group ? '群聊' : ''].filter(Boolean).join(' / ') || '未开放场景' }}</small>
+            <p v-if="trigger.description" class="muted">{{ trigger.description }}</p>
+          </div>
+        </div>
         <p v-if="!selected.actions?.length" class="muted empty-box">该插件尚未声明可执行动作（actions）。</p>
         <div v-else class="action-cards">
           <div v-for="a in selected.actions || []" :key="a.id" class="action-card">
@@ -552,7 +560,7 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
 
         <details class="sub-block">
           <summary>其他平台能力（该插件未声明）</summary>
-          <p class="muted">该插件未实现以下能力，勾选不会生效；注：「推送图文卡片」仅用于外部插件自行推回 Bot，云端托管插件只需在上方勾选「读取公开素材」，即可由主程序直接总结并推送 QQ 图文卡片；chat_tool 尚未接入主链路。</p>
+          <p class="muted">该插件未实现以下能力，勾选不会生效；注：「推送图文卡片」仅用于外部插件自行推回 Bot，云端托管插件只需在上方勾选「读取公开素材」，即可由主程序直接总结并推送 QQ 图文卡片；聊天指令工具仅向好感度 ≥60 的好友开放，低分群须真实 @机器人。</p>
           <div class="cap-grid">
             <label v-for="cap in otherCaps" :key="cap" class="cap-card" :class="{checked: selected.granted_capabilities?.includes(cap)}">
               <input v-model="selected.granted_capabilities" type="checkbox" :value="cap" @change="saveCaps" />

@@ -34,8 +34,9 @@ type QQStore struct {
 	RSI               *RSI
 	StickerPatrol     sticker.PatrolFunc
 	// Wired before ingress starts; the callback sends a nonblocking scheduler signal.
-	OnGroupWake func()
-	groupWakes  *groupWakeHistory
+	OnChatToolWake func()
+	OnGroupWake    func()
+	groupWakes     *groupWakeHistory
 }
 
 func OpenQQ(ctx context.Context, pool *pgxpool.Pool, account string) (*QQStore, error) {
@@ -62,7 +63,7 @@ func (s *QQStore) Accept(ctx context.Context, m qq.Message, p qq.Policy, chat ..
 func (s *QQStore) AcceptChat(ctx context.Context, m qq.Message, p qq.Policy, in ChatIngress) (bool, error) {
 	return s.accept(ctx, m, p, &in)
 }
-func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *ChatIngress) (bool, error) {
+func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *ChatIngress, rosters ...qq.GroupRoster) (bool, error) {
 	// Snapshot flags can only be supplied by trusted ingress, never Normalize.
 	if in != nil && m.Kind == "group" && !m.Anonymous && m.Observed && m.ReplyID != "" && (p.TrialGroup == "" || m.Group == p.TrialGroup) {
 		isBot := false
@@ -140,9 +141,6 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 		if !p.CanSend(m.Kind, m.Group) {
 			return drop("disabled_group")
 		}
-		if in == nil {
-			return drop("chat_disabled")
-		}
 	}
 	var thread string
 	err = tx.QueryRow(ctx, `INSERT INTO threads(logical_key,kind,owner_id,group_id) VALUES($1,$2,NULLIF($3,''),NULLIF($4,''))
@@ -152,6 +150,9 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 	}
 	span.SetAttributes(attribute.String("thread_id", thread))
 	var roster qq.GroupRoster
+	if len(rosters) > 0 {
+		roster = rosters[0]
+	}
 	if in != nil {
 		roster = in.Roster
 	}
@@ -204,6 +205,23 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 		if cooling {
 			return drop("poke_cooldown")
 		}
+	}
+	matched, matchErr := s.enqueueChatTool(ctx, tx, m, p, thread, friend)
+	if matchErr != nil {
+		return false, matchErr
+	}
+	if matched {
+		if err = tx.Commit(ctx); err != nil {
+			return false, err
+		}
+		if s.OnChatToolWake != nil {
+			s.OnChatToolWake()
+		}
+		outcome = "chat_tool"
+		return true, nil
+	}
+	if m.Observed && in == nil {
+		return drop("chat_disabled")
 	}
 	if err = s.privateActivity(ctx, tx, m.Kind, m.Actor, thread, friend); err != nil {
 		return false, err
@@ -852,4 +870,9 @@ func (s *QQStore) recordFeedDelivery(ctx context.Context, tx pgx.Tx, action stri
 	}
 	_, err = tx.Exec(ctx, `UPDATE qq_group_activity g SET last_open_angle=CASE WHEN e.kind='qq_group_open' THEN e.open_angle ELSE 'life_feed' END FROM actions a JOIN turns tr ON tr.id=a.turn_id JOIN events e ON e.id=tr.input_event_id LEFT JOIN bot_schedules b ON b.fired_event_id=e.id AND b.kind='external_event' WHERE a.id=$1 AND e.source_id=$2 AND g.thread_id=e.thread_id AND ((e.kind='qq_group_open' AND e.open_angle IS NOT NULL) OR b.feed_id IS NOT NULL)`, action, s.SourceID)
 	return err
+}
+
+// AcceptWithRoster retains the non-chat ingress path while admitting authorized tools.
+func (s *QQStore) AcceptWithRoster(ctx context.Context, m qq.Message, p qq.Policy, roster qq.GroupRoster) (bool, error) {
+	return s.accept(ctx, m, p, nil, roster)
 }

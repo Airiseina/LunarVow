@@ -79,6 +79,7 @@ func (r Runtime) Run(ctx context.Context) {
 				ledger.WeatherCity = r.WeatherCity
 				ledger.Weather = &calendar.Weather{}
 				ledger.OnGroupWake = r.Signals.WakeGroups
+				ledger.OnChatToolWake = r.Signals.WakeChatTools
 				ledger.Memory = r.Memory
 				ledger.Blobs = r.Blobs
 				ledger.RSI = r.RSI
@@ -130,6 +131,11 @@ func (r Runtime) Run(ctx context.Context) {
 	go func() { defer close(dayDone); scheduler.RunMemoryDay(ctx, ledger, r.Log) }()
 	chatDone := []chan struct{}{nightDone, dayDone}
 	if r.ExternalPlugins != nil {
+		for range 2 {
+			done := make(chan struct{})
+			chatDone = append(chatDone, done)
+			go func() { defer close(done); r.chatToolLoop(ctx, ledger) }()
+		}
 		pluginDone := make(chan struct{})
 		chatDone = append(chatDone, pluginDone)
 		go func() { defer close(pluginDone); scheduler.RunPluginSchedules(ctx, r.ExternalPlugins, r.Log) }()

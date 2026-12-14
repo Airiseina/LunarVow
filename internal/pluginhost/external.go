@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
@@ -49,6 +51,21 @@ type PluginPushResult struct {
 }
 
 func ValidateExternalManifest(m store.ExternalManifest) error {
+	if len(m.ChatTriggers) > 32 {
+		return store.InputError("聊天指令最多 32 个")
+	}
+	ids := map[string]bool{}
+	for _, t := range m.ChatTriggers {
+		if !ValidPluginID(t.ID) || ids[t.ID] || len(t.Aliases) == 0 || len(t.Aliases) > 16 || utf8.RuneCountInString(t.Description) > 500 || strings.IndexFunc(t.Description, unicode.IsControl) >= 0 {
+			return store.InputError("聊天指令 ID、别名或描述无效")
+		}
+		ids[t.ID] = true
+		for _, a := range t.Aliases {
+			if strings.TrimSpace(a) == "" || a != strings.TrimSpace(a) || utf8.RuneCountInString(a) > 80 || strings.IndexFunc(a, unicode.IsControl) >= 0 {
+				return store.InputError("聊天指令别名须为不含控制字符的 1–80 字符文本")
+			}
+		}
+	}
 	if !identifier.MatchString(m.PluginID) || strings.TrimSpace(m.Name) == "" || strings.TrimSpace(m.Version) == "" {
 		return store.InputError("请填写有效插件 ID、名称和版本")
 	}

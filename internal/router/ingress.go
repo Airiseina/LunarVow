@@ -60,9 +60,6 @@ func NewIngress(ctx context.Context, ledger *store.QQStore, client *napcat.Clien
 	conversation := func(ctx context.Context, state graph.State) (any, error) {
 		call := workflow.Current[json.RawMessage, bool](ctx)
 		m := state["envelope"].(envelope).Message
-		if !chat {
-			return call.Finish(ledger.Accept(ctx, m, policy))
-		}
 		in := store.ChatIngress{LookupEnabled: lookup, AdminID: policy.AdminID}
 		if m.ReplyID != "" {
 			read, stop := context.WithTimeout(ctx, time.Second)
@@ -114,6 +111,9 @@ func NewIngress(ctx context.Context, ledger *store.QQStore, client *napcat.Clien
 			read, stop := context.WithTimeout(ctx, time.Second)
 			m.DisplayName = client.GroupNames(read, m.Group)[m.Actor]
 			stop()
+		}
+		if !chat {
+			return call.Finish(ledger.AcceptWithRoster(ctx, m, policy, in.Roster))
 		}
 		return call.Finish(ledger.AcceptChat(ctx, m, policy, in))
 	}

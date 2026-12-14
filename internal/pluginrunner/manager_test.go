@@ -27,6 +27,9 @@ func TestRunnerHelperProcess(t *testing.T) {
 	if os.Getenv("PLUGIN_MODE") != "http" || os.Getenv("PLUGIN_AUTO_SCHEDULE") != "false" || os.Getenv("PLUGIN_SERVER_HOST") != "127.0.0.1" {
 		os.Exit(4)
 	}
+	if os.Getenv("DATA_DIR") == "" || os.Getenv("DATA_DIR") != os.Getenv("PLUGIN_DATA_DIR") || os.Getenv("DATA_DIR") != os.Args[len(os.Args)-1] {
+		os.Exit(5)
+	}
 	token := os.Getenv("PLUGIN_SERVER_BEARER_TOKEN")
 	fmt.Println("Bearer " + token)
 	fmt.Println("-----BEGIN PRIVATE KEY-----\nprivate-material\n-----END PRIVATE KEY-----")

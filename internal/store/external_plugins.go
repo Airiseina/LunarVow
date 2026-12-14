@@ -18,7 +18,16 @@ var ErrPluginOnline = errors.New("请等待插件离线后再删除")
 var ErrPluginConflict = errors.New("插件 ID 已存在")
 var ErrPluginBuiltin = errors.New("插件 ID 已被内置插件使用")
 
+type PluginChatTrigger struct {
+	ID           string   `json:"id"`
+	Aliases      []string `json:"aliases"`
+	RequireImage bool     `json:"require_image,omitempty"`
+	AllowGroup   bool     `json:"allow_group,omitempty"`
+	AllowDM      bool     `json:"allow_dm,omitempty"`
+	Description  string   `json:"description,omitempty"`
+}
 type ExternalManifest struct {
+	ChatTriggers []PluginChatTrigger    `json:"chat_triggers,omitempty"`
 	Mode         string                 `json:"mode,omitempty"`
 	EndpointURL  string                 `json:"endpoint_url,omitempty"`
 	RepoURL      string                 `json:"repo_url,omitempty"`
@@ -90,21 +99,21 @@ func (s ExternalPlugins) Register(ctx context.Context, m ExternalManifest) (bool
 		return false, err
 	}
 	var enabled bool
-	err = s.Pool.QueryRow(ctx, `INSERT INTO external_plugins(plugin_id,name,version,description,capabilities,fulfills,last_heartbeat_at)
- VALUES($1,$2,$3,$4,$5,$6,now()) ON CONFLICT(plugin_id) DO UPDATE SET name=excluded.name,version=excluded.version,
- description=excluded.description,capabilities=excluded.capabilities,fulfills=excluded.fulfills,last_heartbeat_at=now(),updated_at=now() RETURNING enabled`, m.PluginID, m.Name, m.Version, m.Description, caps, pluginFulfills(m)).Scan(&enabled)
+	err = s.Pool.QueryRow(ctx, `INSERT INTO external_plugins(plugin_id,name,version,description,capabilities,fulfills,chat_triggers,last_heartbeat_at)
+ VALUES($1,$2,$3,$4,$5,$6,$7,now()) ON CONFLICT(plugin_id) DO UPDATE SET name=excluded.name,version=excluded.version,
+ description=excluded.description,capabilities=excluded.capabilities,fulfills=excluded.fulfills,chat_triggers=excluded.chat_triggers,last_heartbeat_at=now(),updated_at=now() RETURNING enabled`, m.PluginID, m.Name, m.Version, m.Description, caps, pluginFulfills(m), pluginChatTriggers(m)).Scan(&enabled)
 	return enabled, err
 }
 func (s ExternalPlugins) List(ctx context.Context) ([]ExternalPlugin, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT plugin_id,name,version,description,capabilities,enabled,
- coalesce(last_heartbeat_at>=now()-interval '10 minutes',false),last_heartbeat_at,last_run_at,last_status,last_summary,mode,endpoint_url,repo_url,config_schema,config_values,config_version,actions,fulfills,granted_capabilities,recent_logs,install_source,registry_id,managed_by_runner,installed_runtime,schedule_enabled,schedule_times,schedule_options,last_scheduled_slot FROM external_plugins ORDER BY plugin_id`)
+ coalesce(last_heartbeat_at>=now()-interval '10 minutes',false),last_heartbeat_at,last_run_at,last_status,last_summary,mode,endpoint_url,repo_url,config_schema,config_values,config_version,actions,fulfills,granted_capabilities,recent_logs,install_source,registry_id,managed_by_runner,installed_runtime,schedule_enabled,schedule_times,schedule_options,last_scheduled_slot,chat_triggers FROM external_plugins ORDER BY plugin_id`)
 	if err != nil {
 		return nil, err
 	}
 	result := []ExternalPlugin{}
 	for rows.Next() {
 		var p ExternalPlugin
-		if err = rows.Scan(&p.PluginID, &p.Name, &p.Version, &p.Description, &p.Capabilities, &p.Enabled, &p.Online, &p.Heartbeat, &p.LastRun, &p.LastStatus, &p.LastSummary, &p.Mode, &p.EndpointURL, &p.RepoURL, &p.ConfigSchema, &p.ConfigValues, &p.ConfigVersion, &p.Actions, &p.Fulfills, &p.GrantedCapabilities, &p.RecentLogs, &p.InstallSource, &p.RegistryID, &p.ManagedByRunner, &p.InstalledRuntime, &p.ScheduleEnabled, &p.ScheduleTimes, &p.ScheduleOptions, &p.LastScheduledSlot); err != nil {
+		if err = rows.Scan(&p.PluginID, &p.Name, &p.Version, &p.Description, &p.Capabilities, &p.Enabled, &p.Online, &p.Heartbeat, &p.LastRun, &p.LastStatus, &p.LastSummary, &p.Mode, &p.EndpointURL, &p.RepoURL, &p.ConfigSchema, &p.ConfigValues, &p.ConfigVersion, &p.Actions, &p.Fulfills, &p.GrantedCapabilities, &p.RecentLogs, &p.InstallSource, &p.RegistryID, &p.ManagedByRunner, &p.InstalledRuntime, &p.ScheduleEnabled, &p.ScheduleTimes, &p.ScheduleOptions, &p.LastScheduledSlot, &p.ChatTriggers); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -280,4 +289,12 @@ func (s ExternalPlugins) RecordFailedPluginRun(ctx context.Context, id string, r
 		return r, e
 	}
 	return r, tx.Commit(ctx)
+}
+
+func pluginChatTriggers(m ExternalManifest) []byte {
+	if m.ChatTriggers == nil {
+		return []byte(`[]`)
+	}
+	raw, _ := json.Marshal(m.ChatTriggers)
+	return raw
 }
