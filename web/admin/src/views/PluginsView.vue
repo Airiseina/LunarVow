@@ -34,6 +34,17 @@ const updatableCount = computed(() => external.value.filter(p => !!updateFor(p.p
 const fieldErrorEntries = computed(() => Object.entries(fieldErrors.value))
 const declaredCaps = computed<string[]>(() => selected.value?.capabilities || [])
 const otherCaps = computed(() => caps.filter(cap => !declaredCaps.value.includes(cap)))
+function hasCap(p: any, cap: string) {
+  return !!(p?.capabilities?.includes(cap) || p?.granted_capabilities?.includes(cap))
+}
+function supportsPullForward(p: any) {
+  return p?.mode === 'http' && hasCap(p, 'pull_read')
+}
+function supportsDelivery(p: any) {
+  return supportsPullForward(p) || hasCap(p, 'push_forward') || (p?.recent_runs?.length > 0)
+}
+const showPullForward = computed(() => supportsPullForward(selected.value))
+const showDelivery = computed(() => supportsDelivery(selected.value))
 const pullForwardBusy = ref(false)
 const pullForwardOptions = reactive({ max_items: 10, topics: '', dedup_hours: 24 })
 const pullForwardReason = computed(() => !selected.value?.enabled ? '请先启用插件' : !selected.value?.granted_capabilities?.includes('pull_read') ? '请先授予「读取公开素材（pull_read）」能力' : '')
@@ -127,14 +138,16 @@ function syncPullForwardOptions(p: any, resetDedup = false) {
 }
 function detail(p: any, tab: 'config' | 'ops' | 'security' | 'delivery' = 'config') {
   logRequest++; runnerLogs.value = null; runnerLogsError.value = ''; runnerLogsLoading.value = false
-  fieldErrors.value = {}; selected.value = p; detailTab.value = tab
+  fieldErrors.value = {}; selected.value = p
+  detailTab.value = tab === 'delivery' && !supportsDelivery(p) ? 'config' : tab
   configValues.value = hydrateConfig(p.config_schema || {}, p.config_values || {})
   syncPullForwardOptions(p, true)
  syncSchedule(p)
   token.value = ''
-  if (tab === 'delivery') void history(p)
+  if (detailTab.value === 'delivery') void history(p)
 }
 function switchDetailTab(tab: 'config' | 'ops' | 'security' | 'delivery') {
+  if (tab === 'delivery' && !showDelivery.value) return
   detailTab.value = tab
   if (tab === 'delivery' && selected.value) void history(selected.value)
 }
@@ -181,8 +194,10 @@ async function load() {
     for (const p of external.value) recipient[p.plugin_id] ||= { kind: 'dm', target_id: '' }
     if (selected.value) {
       const current = external.value.find(p => p.plugin_id === selected.value.plugin_id)
-      if (current) Object.assign(selected.value, current)
-      else closeDetail()
+      if (current) {
+        Object.assign(selected.value, current)
+        if (detailTab.value === 'delivery' && !supportsDelivery(selected.value)) detailTab.value = 'config'
+      } else closeDetail()
     }
     error.value = ''
   } catch (e: any) { error.value = e.message }
@@ -306,7 +321,7 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
             <div class="actions">
               <t-button @click="detail(p, 'config')">配置与管理</t-button>
               <t-button variant="outline" @click="detail(p, 'ops')">运行与日志</t-button>
-              <t-button variant="outline" @click="detail(p, 'delivery')">推送与历史</t-button>
+              <t-button v-if="supportsDelivery(p)" variant="outline" @click="detail(p, 'delivery')">推送与历史</t-button>
             </div>
             <div class="actions">
               <t-button v-if="p.managed_by_runner && updateFor(p.plugin_id)" :disabled="busy || storeBusy || !catalog.runner.ok" :loading="upgrading===p.plugin_id" variant="outline" @click="upgrade(p.plugin_id)">一键升级</t-button>
@@ -424,7 +439,7 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
         <button type="button" :class="{active: detailTab==='config'}" @click="switchDetailTab('config')">动态配置</button>
         <button type="button" :class="{active: detailTab==='ops'}" @click="switchDetailTab('ops')">运行与操作</button>
         <button type="button" :class="{active: detailTab==='security'}" @click="switchDetailTab('security')">能力与安全</button>
-        <button type="button" :class="{active: detailTab==='delivery'}" @click="switchDetailTab('delivery')">推送与历史</button>
+        <button v-if="showDelivery" type="button" :class="{active: detailTab==='delivery'}" @click="switchDetailTab('delivery')">推送与历史</button>
       </div>
 
       <!-- 分区 1: 动态配置 -->
@@ -449,7 +464,7 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
         <p v-else class="muted empty-box">该插件尚未声明可配置项（config_schema），升级接入协议 v2 后即可在此动态配置。</p>
       </section>
 
-      <section v-if="selected.mode==='http'" v-show="detailTab==='ops'||detailTab==='delivery'" class="drawer-section plugin-schedule-card">
+      <section v-if="showPullForward" v-show="detailTab==='ops'||detailTab==='delivery'" class="drawer-section plugin-schedule-card">
         <h3>定时自动拉取并转发（北京时间）</h3>
         <p class="muted">到点由主程序总结并转发，使用已启用的推送目标；需要插件启用且已授 pull_read。</p>
         <form @submit.prevent="saveSchedule"><fieldset class="pull-forward-options" :disabled="scheduleBusy">
@@ -463,7 +478,7 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
 
       <!-- 分区 2: 运行与操作 -->
       <section v-show="detailTab==='ops'" class="drawer-section">
-        <div v-if="selected.mode === 'http'" class="section-intro">
+        <div v-if="showPullForward" class="section-intro">
           <fieldset class="pull-forward-options" :disabled="busy || pullForwardBusy">
             <legend>本次推送参数</legend>
             <label>本次条数<input v-model.number="pullForwardOptions.max_items" type="number" min="3" max="20" /></label>
@@ -584,8 +599,8 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
       </section>
 
       <!-- 分区 4: 推送与历史 -->
-      <section v-show="detailTab==='delivery'" class="drawer-section">
-        <div v-if="selected.mode === 'http'" class="section-intro">
+      <section v-if="showDelivery" v-show="detailTab==='delivery'" class="drawer-section">
+        <div v-if="showPullForward" class="section-intro">
           <fieldset class="pull-forward-options" :disabled="busy || pullForwardBusy">
             <legend>本次推送参数</legend>
             <label>本次条数<input v-model.number="pullForwardOptions.max_items" type="number" min="3" max="20" /></label>

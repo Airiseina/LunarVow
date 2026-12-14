@@ -117,7 +117,19 @@ it('插件定时设置独立保存，保留时间点、关注主题及去重选�
  expect(JSON.parse((fetch.mock.calls[0] as any)[1].body)).toEqual({schedule_enabled:true,schedule_times:['08:30','20:00'],schedule_options:{max_items:12,topics:['游戏','动漫'],dedup_hours:6}})
 })
 
-it('聊天指令展示声明与权限门槛', async () => {
- const html=await render(PluginsView,{},p=>{p.selected.value={plugin_id:'birds',name:'Birds',capabilities:['chat_tool'],granted_capabilities:[],config_schema:{},actions:[],recipients:[],chat_triggers:[{id:'identify',aliases:['#这是什么鸡'],require_image:true,allow_dm:true,allow_group:true,description:'识别鸟类'}]};p.recipient.birds={kind:'dm',target_id:''}})
+it('聊天指令展示声明与权限门槛，并隐藏非声明的定时拉取与推送分区', async () => {
+ const html=await render(PluginsView,{},p=>{p.selected.value={plugin_id:'birds',name:'Birds',mode:'http',capabilities:['chat_tool'],granted_capabilities:['chat_tool'],config_schema:{},actions:[],recipients:[],chat_triggers:[{id:'identify',aliases:['#这是什么鸡'],require_image:true,allow_dm:true,allow_group:true,description:'识别鸟类'}]};p.external.value=[p.selected.value];p.recipient.birds={kind:'dm',target_id:''}})
  expect(html).toContain('#这是什么鸡');expect(html).toContain('需要图片');expect(html).toContain('私聊 / 群聊');expect(html).toContain('识别鸟类');expect(html).toContain('聊天指令工具');expect(html).not.toContain('chat_tool 尚未接入主链路')
+ expect(html).not.toContain('定时自动拉取并转发')
+ expect(html).not.toContain('主程序拉取并推送 QQ 合并转发')
+ expect(html).not.toContain('本次推送参数')
+ expect(html).not.toContain('>推送与历史<')
+ expect(html).not.toContain('转发推送目标')
+})
+
+it('仅声明 push_forward 的插件展示推送与历史，但隐藏定时拉取转发', async () => {
+ const html=await render(PluginsView,{},p=>{p.selected.value={plugin_id:'pusher',name:'Pusher',mode:'http',capabilities:['push_forward'],granted_capabilities:['push_forward'],config_schema:{},actions:[],recipients:[]};p.recipient.pusher={kind:'dm',target_id:''}})
+ expect(html).toContain('>推送与历史<');expect(html).toContain('转发推送目标')
+ expect(html).not.toContain('定时自动拉取并转发')
+ expect(html).not.toContain('主程序拉取并推送 QQ 合并转发')
 })
