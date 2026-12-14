@@ -94,6 +94,7 @@ type Action struct {
 	Description string `json:"description"`
 }
 type Manifest struct {
+	ChatTriggers []ChatTrigger    `json:"chat_triggers,omitempty"`
 	PluginID     string           `json:"plugin_id"`
 	Name         string           `json:"name"`
 	Version      string           `json:"version"`
@@ -191,4 +192,29 @@ type ProfileAction struct {
 	DedupKey string         `json:"dedup_key,omitempty"`
 	Action   string         `json:"action"`
 	Params   map[string]any `json:"params"`
+}
+
+// ChatTrigger declares a deterministic command, without model routing.
+type ChatTrigger struct {
+	ID           string   `json:"id"`
+	Aliases      []string `json:"aliases"`
+	RequireImage bool     `json:"require_image,omitempty"`
+	AllowGroup   bool     `json:"allow_group,omitempty"`
+	AllowDM      bool     `json:"allow_dm,omitempty"`
+	Description  string   `json:"description,omitempty"`
+}
+type ChatToolRequest struct {
+	CommandID   string `json:"command_id"`
+	TriggerID   string `json:"trigger_id"`
+	Scope       string `json:"scope"`
+	UserKey     string `json:"user_key"`
+	Text        string `json:"text"`
+	ImageBase64 string `json:"image_base64,omitempty"`
+	ImageMIME   string `json:"image_mime,omitempty"`
+	ImageURL    string `json:"image_url,omitempty"`
+}
+type ChatToolResponse struct {
+	ReplyText   string `json:"reply_text"`
+	QuoteOrigin bool   `json:"quote_origin,omitempty"`
+	Error       string `json:"error,omitempty"`
 }

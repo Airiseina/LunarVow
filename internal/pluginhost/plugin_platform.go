@@ -296,6 +296,9 @@ func (s *ExternalService) httpPlugin(ctx context.Context, base, token, method, p
 	if path == "pull" || strings.HasPrefix(path, "actions/") {
 		timeout = 5 * time.Minute
 	}
+	if strings.HasPrefix(path, "chat-tools/") {
+		timeout = 180 * time.Second
+	}
 	work, stop := context.WithTimeout(ctx, timeout)
 	defer stop()
 	req, err := http.NewRequestWithContext(work, method, endpoint, bytes.NewReader(body))
@@ -314,6 +317,12 @@ func (s *ExternalService) httpPlugin(ctx context.Context, base, token, method, p
 	}
 	if token != "" {
 		trace.RegisterSecret(token)
+	}
+	if strings.HasPrefix(path, "chat-tools/") {
+		// Retain the configured transport but let this call's context own its deadline.
+		copyClient := *client
+		copyClient.Timeout = 0
+		client = &copyClient
 	}
 	response, err := client.Do(req)
 	if err != nil {

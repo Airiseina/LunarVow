@@ -267,7 +267,7 @@ func compatibleProtocol(p StoreEntry) bool {
 	if strings.Count(v, ".") == 1 {
 		v += ".0"
 	}
-	c, err := compareVersion(v, "2.2.0")
+	c, err := compareVersion(v, "2.3.0")
 	return err == nil && c <= 0
 }
 func (s *StoreService) PrepareStoreInstall(ctx context.Context, in PrepareInstall) (InstallPreview, error) {

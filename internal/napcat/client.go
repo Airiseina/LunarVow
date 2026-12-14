@@ -543,3 +543,24 @@ func (c *Client) requestTimeout(action string) time.Duration {
 	}
 	return c.Timeout
 }
+
+// GetMessageSegments resolves a quoted OneBot message without downloading its media.
+func (c *Client) GetMessageSegments(ctx context.Context, messageID string) ([]qq.Segment, error) {
+	if !qq.ID(messageID).ValidMessage() {
+		return nil, fmt.Errorf("invalid message ID")
+	}
+	resp, _, err := c.Send(ctx, "get_msg", map[string]any{"message_id": json.Number(messageID)}, "")
+	if err != nil {
+		return nil, err
+	}
+	if !resp.OK() {
+		return nil, fmt.Errorf("get_msg rejected")
+	}
+	var data struct {
+		Message json.RawMessage `json:"message"`
+	}
+	if err = json.Unmarshal(resp.Data, &data); err != nil {
+		return nil, err
+	}
+	return qq.ParseSegments(data.Message)
+}

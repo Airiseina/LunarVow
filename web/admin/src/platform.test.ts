@@ -40,7 +40,7 @@ describe('通用插件动态配置', () => {
   vi.stubGlobal('fetch', fetch)
   const page=(PluginsView as any).setup({}, {expose:vi.fn()})
   page.selected.value={plugin_id:'news',mode:'http',enabled:false,capabilities:['pull_read','chat_tool'],granted_capabilities:[]}
-  expect(page.declaredCaps.value).toEqual(['pull_read']);expect(page.otherCaps.value).toContain('chat_tool');expect(page.otherCaps.value).not.toContain('pull_read')
+  expect(page.declaredCaps.value).toEqual(['pull_read','chat_tool']);expect(page.otherCaps.value).not.toContain('chat_tool');expect(page.otherCaps.value).not.toContain('pull_read')
   expect(page.pullForwardReason.value).toContain('启用');await page.pullForward();expect(fetch).not.toHaveBeenCalled()
   page.selected.value.enabled=true;expect(page.pullForwardReason.value).toContain('pull_read');await page.pullForward();expect(fetch).not.toHaveBeenCalled()
   page.selected.value.granted_capabilities=['pull_read'];await page.pullForward()
@@ -115,4 +115,9 @@ it('插件定时设置独立保存，保留时间点、关注主题及去重选�
  await page.saveSchedule()
  expect((fetch.mock.calls[0] as any)[1].method).toBe('PUT')
  expect(JSON.parse((fetch.mock.calls[0] as any)[1].body)).toEqual({schedule_enabled:true,schedule_times:['08:30','20:00'],schedule_options:{max_items:12,topics:['游戏','动漫'],dedup_hours:6}})
+})
+
+it('聊天指令展示声明与权限门槛', async () => {
+ const html=await render(PluginsView,{},p=>{p.selected.value={plugin_id:'birds',name:'Birds',capabilities:['chat_tool'],granted_capabilities:[],config_schema:{},actions:[],recipients:[],chat_triggers:[{id:'identify',aliases:['#这是什么鸡'],require_image:true,allow_dm:true,allow_group:true,description:'识别鸟类'}]};p.recipient.birds={kind:'dm',target_id:''}})
+ expect(html).toContain('#这是什么鸡');expect(html).toContain('需要图片');expect(html).toContain('私聊 / 群聊');expect(html).toContain('识别鸟类');expect(html).toContain('聊天指令工具');expect(html).not.toContain('chat_tool 尚未接入主链路')
 })

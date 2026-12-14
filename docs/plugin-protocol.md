@@ -1,4 +1,4 @@
-# 外部插件协议 v2.2 与纯 Go SDK 规范
+# 外部插件协议 v2.3 与纯 Go SDK 规范
 
 外部插件部署在独立仓库与独立进程/容器中。云端主程序仅提供注册、热配置、动作队列、目标策略、图文合并转发、见闻大脑总结、形象请求队列与回执查询，不执行外部插件代码或宿主机命令。内置编译期插件继续使用 [sdk/plugin.go](../sdk/plugin.go)。
 
@@ -89,7 +89,7 @@ LUNARVOW_PLUGIN_TOKEN=<面板生成的一次性 Token>
 | `life_feed` | `POST /api/plugins/v1/life-feed` | 上报原始公开素材（视频/字幕/番剧/听歌/文章/高优事件），**插件免配模型 Key**，由云端大脑统一总结入 `bot_life_feeds`、按门槛沉淀至 `bot_self` 记忆，并在 `trigger_event=true` 且高分时触发私聊/群聊见闻分享 |
 | `profile_write` | `POST /api/plugins/v1/profile-actions` | 提交 9 项 NapCat 原生形象/空间动作请求，统一收口到云端频控账本、隐私过滤与双独立熔断器 |
 | `pull_read` | Bot → HTTP 插件 `POST /pull` | Bot 按自身调度读取公开素材；复用见闻入库与云端模型总结，插件无需模型 Key，也不获得 `/life-feed` 主动上报权限 |
-| `chat_tool` | *(预留常量)* | 远期预留只读聊天查询工具能力 |
+| `chat_tool` | `POST {endpoint_url}/chat-tools/:triggerId` | HTTP 聊天指令，手动授权，≥60 好友及 Option B 群门槛，独立零模型队列 |
 
 ---
 
@@ -323,3 +323,34 @@ entrypoint:
 安装先调用 prepare 展示来源、版本变更、声明能力、新增能力与外部依赖，再由管理员勾选实授能力并 confirm。新安装按 `recommended_grants` 预选，可自由取消；只提交勾选项，声明本身不产生授权。升级预览沿用已有授权，管理员在确认页明确更改勾选时，后端在同一次 confirm 中保存并审计实授能力，再向插件同步配置；已安装卡片的「一键升级」更换同源版本、保留配置与仍被声明的旧授权，并清理已移除能力。失败的 confirm 需要重新预览，避免重用已消耗的 stage_token。
 
 托管安装完成后可直接打开 SchemaForm 配置；本地安装结果仅在当前弹窗展示一次性 Token、下载链接和可复制命令，不持久保存到浏览器；Compose 结果可复制 override 片段，启动后预填 HTTP 接入信息。托管插件抽屉按需读取 Runner 状态、重启次数和最近日志。卸载弹窗默认保留业务数据，仅勾选「同时清理插件业务数据目录」才传 `purge_data=true`。
+
+## v2.3 聊天指令工具（Stage 1）
+
+HTTP 插件声明 `capabilities: ["chat_tool"]` 与 `chat_triggers`，管理员必须手动实授 `chat_tool`；注册和声明不能自提权，默认授权不包含此项。pull 模式不执行聊天工具。
+
+```json
+{
+  "chat_triggers": [{
+    "id": "identify", "aliases": ["#这是什么鸡"], "require_image": true,
+    "allow_dm": true, "allow_group": true, "description": "识别附带或引用的单张图片"
+  }]
+}
+```
+
+触发 ID 遵循插件 ID 规范且唯一，每个插件最多 32 个触发器，每项 1–16 个别名；别名为去除首尾空格的 1–80 字符文本，不含控制字符。别名完全相等或其后接空白字符时匹配，仅将后续去空白参数作为 `text`。插件按 `plugin_id` 升序、触发器及别名按声明顺序选择第一个匹配项。
+
+仅好感度 ≥60 的 QQ 好友可触发，匿名、负分、非好友或不足 60 分均不会得到门槛提示，而是遵循原入站规则。群聊采用 Option B：静默群不触发；群分 <60 必须真实 @机器人；群分 ≥60 且未静默时有无 @均可。发送前再次检查发送策略、负分、红线与群静默。
+
+云端调用 `POST {endpoint_url}/chat-tools/:triggerId`，复用出站 Bearer Token，请求示例：
+
+```json
+{"command_id":"123","trigger_id":"identify","scope":"group","user_key":"20001","text":"额外参数","image_base64":"...","image_mime":"image/jpeg","image_url":"https://gchat.qpic.cn/..."}
+```
+
+`command_id` 是独立任务 ID 字符串，`scope` 为 `dm` 或 `group`，`user_key` 为发起人的 QQ 号。图片先取本条消息，再取同会话引用缓存，再通过 NapCat `get_msg` 回退；仅使用已有 QQ 图片安全下载器，最大 5 MiB，不转码。`image_url` 仅在候选引用含官方 QQ CDN URL 时提供，且可能为临时签名链接。合并转发不能直接识图。
+
+响应 `{"reply_text":"这是一只...","quote_origin":true}`；`quote_origin=true` 引用原指令，省略/false 发送普通文本，本地缺图等提示总是引用原指令。`error` 可描述失败，云端使用简短通用失败提示，不向聊天转发原始异常。回复裁剪至 1500 字符。SDK 请求最大 8 MiB，响应最大 1 MiB；未知触发器/无处理器返回 404，停用返回 409，处理失败或响应超限返回 502。处理器在锁外运行，180 秒调用超时，HTTP 写期限 190 秒；共享客户端的短默认超时不会缩短工具期限。
+
+任务仅存 `plugin_chat_jobs`，以 `(source_id,dedup_key)` 幂等，两个后台执行单元独立于聊天模型运行，主程序零 LLM Token，不进入 events/qq_messages/turns/jobs/actions/outbox、好感度、记忆或 RSI。任务租约 210 秒，过期 running 标记失败且不自动重放，避免上游或发信结果不确定时重复执行。数据库事务仅负责短状态读写，下载、插件 HTTP 与 NapCat 发信均在事务外。
+
+托管插件自动获得 `DATA_DIR` 与 `PLUGIN_DATA_DIR`，均为持久化 `{plugin_id}/data` 目录，原有 `{data_dir}` 参数替换保持可用。
