@@ -9,9 +9,11 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"lunarvow/internal/jsonobject"
 	"lunarvow/internal/model"
 	"lunarvow/internal/store"
+	"lunarvow/internal/telemetry"
 )
 
 type LifeFeedSummary func(context.Context, string, []string) (string, error)
@@ -28,6 +30,12 @@ func failureReason(err error) string {
 		return reason
 	}
 	return model.Code(err)
+}
+
+// ValidateLifeFeed uses the same schema before closing the model call ledger row.
+func ValidateLifeFeed(raw string) error {
+	_, err := parseLifeFeedResult(raw)
+	return err
 }
 func parseLifeFeedResult(raw string) (r store.LifeFeedResult, err error) {
 	object, err := jsonobject.Extract(raw)
@@ -79,11 +87,13 @@ func parseLifeFeedResult(raw string) (r store.LifeFeedResult, err error) {
 	return r, nil
 }
 
-func ProcessLifeFeed(ctx context.Context, repo store.ExternalPlugins, summarize LifeFeedSummary) (bool, error) {
+func ProcessLifeFeed(ctx context.Context, repo store.ExternalPlugins, summarize LifeFeedSummary) (processed bool, runErr error) {
 	f, ok, err := repo.ClaimLifeFeed(ctx)
 	if err != nil || !ok {
 		return false, err
 	}
+	ctx, span := telemetry.Root(ctx, "scheduler.life_feed", "life_feed", attribute.Int64("feed_id", f.ID))
+	defer func() { telemetry.End(span, runErr, failureReason(runErr)) }()
 	titles, err := repo.RecentSelfTitles(ctx)
 	var result store.LifeFeedResult
 	if err == nil {

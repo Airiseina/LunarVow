@@ -19,6 +19,7 @@ func (g *Gateway) probeRetrieval(ctx context.Context, t Target, role string) (Pr
 		remote, e := g.Retrieval(ctx, role, t)
 		err = e
 		if err == nil {
+			remote.Provider = t.Provider
 			out.Target.Model = remote.Model
 			if role == "embedding" {
 				vectors, e := remote.Embed(ctx, []string{"连通性测试"})

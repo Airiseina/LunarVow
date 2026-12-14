@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"fmt"
+	"go.opentelemetry.io/otel/attribute"
 	"log/slog"
+	"lunarvow/internal/telemetry"
 	"sort"
 	"strconv"
 	"strings"
@@ -106,7 +108,12 @@ func scopeArgs(a AccessScope, query string) []any {
 func (s *QQStore) recall(ctx context.Context, a AccessScope, query string, epoch int64, queryVector ...*[]float32) ([]memory.Fact, []string, error) {
 	return s.recallMode(ctx, a, query, epoch, nil, queryVector...)
 }
-func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, epoch int64, diagnostic *RecallDiagnostic, queryVector ...*[]float32) ([]memory.Fact, []string, error) {
+func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, epoch int64, diagnostic *RecallDiagnostic, queryVector ...*[]float32) (result []memory.Fact, navigation []string, recallErr error) {
+	ctx, span := telemetry.Start(ctx, "memory.recall", attribute.String("thread_id", a.Thread))
+	defer func() {
+		span.SetAttributes(attribute.Int("hits", len(result)))
+		telemetry.End(span, recallErr, "recall_failed")
+	}()
 	started := time.Now()
 
 	args := scopeArgs(a, query)

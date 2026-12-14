@@ -47,7 +47,7 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 	}
 	followup := ""
 	dmOpen := t.Proactive && t.Message.Kind == "dm"
-	session := &model.ChatContext{Group: t.Message.Kind == "group", Proactive: t.Proactive, ActorName: hot.triggerSpeaker}
+	session := &model.ChatContext{EventID: t.Event, EventKind: t.EventKind, Group: t.Message.Kind == "group", Proactive: t.Proactive, ActorName: hot.triggerSpeaker}
 	if session.ActorName == "" {
 		session.ActorName = t.Message.DisplayName
 	}

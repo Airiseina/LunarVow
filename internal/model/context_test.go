@@ -53,7 +53,7 @@ func (l *roleLedger) StartCall(_ context.Context, c Call) (int64, error) {
 	l.calls = append(l.calls, c)
 	return int64(len(l.calls)), nil
 }
-func (*roleLedger) FinishCall(context.Context, int64, string, *Usage) error { return nil }
+func (*roleLedger) FinishCall(context.Context, int64, CallOutcome) error { return nil }
 
 func TestNamedVisionAndNaturalExtraction(t *testing.T) {
 	const statement = "周末总会打开黑神话悟空，已经玩了207小时。"

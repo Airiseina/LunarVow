@@ -6,6 +6,9 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"lunarvow/internal/telemetry"
+
 	"lunarvow/internal/memory"
 	"lunarvow/internal/memory/retriever"
 	"lunarvow/internal/model"
@@ -20,12 +23,14 @@ type fileContent struct {
 }
 type turnFiles map[string][]fileContent
 
-func (w Worker) readFiles(ctx context.Context, ledger *store.QQStore, t *store.Turn) turnFiles {
+func (w Worker) readFiles(ctx context.Context, ledger turnLedger, t *store.Turn) turnFiles {
 	result := turnFiles{}
 	files, err := ledger.ChatFiles(ctx, t)
-	if err != nil {
+	if err != nil || len(files) == 0 {
 		return result
 	}
+	ctx, span := telemetry.Start(ctx, "chat.read_files", attribute.Int("items", len(files)))
+	defer span.End()
 	budget := 1800
 	for _, file := range files {
 		if budget <= 0 || w.ReadFile == nil {
@@ -35,6 +40,7 @@ func (w Worker) readFiles(ctx context.Context, ledger *store.QQStore, t *store.T
 		body, err := w.ReadFile(call, t.Message, file.Reference)
 		cancel()
 		if err != nil {
+			telemetry.Fail(span, "file_read_failed", "")
 			result[file.Event] = append(result[file.Event], fileContent{Name: file.Reference.Data["name"], Failed: true})
 			continue
 		}

@@ -15,6 +15,12 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	oteltrace "go.opentelemetry.io/otel/trace"
+	"lunarvow/internal/trace"
 )
 
 type Encoder interface {
@@ -30,9 +36,10 @@ type Endpoint struct {
 }
 type Remote struct {
 	Endpoint
-	Client *http.Client
-	Key    string
-	Audit  func(context.Context, string, time.Time, error)
+	Provider string
+	Client   *http.Client
+	Key      string
+	Audit    func(context.Context, string, time.Time, error)
 }
 
 var ErrProvider = errors.New("模型返回的向量或重排数据格式无效")
@@ -50,8 +57,14 @@ func (e ProviderError) Error() string {
 }
 func (e ProviderError) Unwrap() error { return ErrProvider }
 
-// Only controlled reasons are logged: URLs, response bodies and input text may contain secrets.
+func (r Remote) start(ctx context.Context, op, role string, items int) (context.Context, oteltrace.Span) {
+	return otel.Tracer("lunarvow/retriever").Start(ctx, op, oteltrace.WithAttributes(
+		attribute.String("operation", op), attribute.String("role", role), attribute.String("provider", r.Provider),
+		attribute.String("model", r.Model), attribute.Int("items", items)))
+}
+
 func (r Remote) observe(ctx context.Context, role string, count int, dim *int, started time.Time, err *error) {
+	span := oteltrace.SpanFromContext(ctx)
 	name := "向量模型"
 	if role == "reranker" {
 		name = "重排模型"
@@ -59,13 +72,19 @@ func (r Remote) observe(ctx context.Context, role string, count int, dim *int, s
 	args := []any{"model", r.Model, "items", count, "duration_ms", time.Since(started).Milliseconds()}
 	if *err != nil {
 		status := 0
+		code := "invalid_retrieval_response"
 		var failure ProviderError
 		if errors.As(*err, &failure) {
 			status = failure.Status
+			code = "retrieval_provider_error"
+			span.SetAttributes(attribute.Int("http.status_code", status), attribute.String("upstream.error_message", failure.Reason))
 		}
+		span.SetAttributes(attribute.String("error.code", code))
+		span.SetStatus(codes.Error, trace.SafeText((*err).Error(), 300))
 		slog.WarnContext(ctx, name+"调用失败", append(args, "status", status, "reason", (*err).Error())...)
 	} else {
 		if dim != nil {
+			span.SetAttributes(attribute.Int("dim", *dim))
 			args = append(args, "dim", *dim)
 		}
 		slog.InfoContext(ctx, name+"调用完成", args...)
@@ -79,7 +98,7 @@ func (r Remote) Space() string {
 	sum := sha256.Sum256([]byte(r.URL + "\n" + r.Model))
 	return hex.EncodeToString(sum[:])
 }
-func (r Remote) post(ctx context.Context, body, out any) error {
+func (r Remote) post(ctx context.Context, body, out any, inputs []string) error {
 	b, err := json.Marshal(body)
 	if err != nil {
 		return err
@@ -104,8 +123,19 @@ func (r Remote) post(ctx context.Context, body, out any) error {
 		return ProviderError{Reason: "无法连接服务，请检查地址和网络"}
 	}
 	defer resp.Body.Close()
+	oteltrace.SpanFromContext(ctx).SetAttributes(attribute.Int("http.status_code", resp.StatusCode))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ProviderError{Status: resp.StatusCode, Reason: "服务返回错误状态"}
+		kind, reason := trace.UpstreamError(resp.Body, r.Key, inputs...)
+		if kind != "" {
+			oteltrace.SpanFromContext(ctx).SetAttributes(attribute.String("upstream.error_type", kind))
+		}
+		if reason == "" {
+			reason = kind
+		}
+		if reason == "" {
+			reason = "服务返回错误状态"
+		}
+		return ProviderError{Status: resp.StatusCode, Reason: reason}
 	}
 	const limit = 4 << 20
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
@@ -121,6 +151,8 @@ func (r Remote) post(ctx context.Context, body, out any) error {
 	return nil
 }
 func (r Remote) Embed(ctx context.Context, texts []string) (out [][]float32, err error) {
+	ctx, span := r.start(ctx, "retrieval.embed", "embedding", len(texts))
+	defer span.End()
 	started, dim := time.Now(), 0
 	slog.InfoContext(ctx, "向量模型调用开始", "model", r.Model, "items", len(texts))
 	defer r.observe(ctx, "embedding", len(texts), &dim, started, &err)
@@ -133,7 +165,7 @@ func (r Remote) Embed(ctx context.Context, texts []string) (out [][]float32, err
 			Embedding []float32
 		}
 	}
-	err = r.post(ctx, map[string]any{"model": r.Model, "input": texts}, &reply)
+	err = r.post(ctx, map[string]any{"model": r.Model, "input": texts}, &reply, texts)
 	if err != nil {
 		return nil, err
 	}
@@ -162,6 +194,8 @@ func ValidVector(v []float32) bool {
 	return n > 0 && !math.IsNaN(n) && !math.IsInf(n, 0)
 }
 func (r Remote) Rank(ctx context.Context, query string, docs []string, k int) (out []int, err error) {
+	ctx, span := r.start(ctx, "retrieval.rerank", "reranker", len(docs))
+	defer span.End()
 	started := time.Now()
 	slog.InfoContext(ctx, "重排模型调用开始", "model", r.Model, "items", len(docs))
 	defer r.observe(ctx, "reranker", len(docs), nil, started, &err)
@@ -174,7 +208,7 @@ func (r Remote) Rank(ctx context.Context, query string, docs []string, k int) (o
 			RelevanceScore *float64 `json:"relevance_score"`
 		}
 	}
-	err = r.post(ctx, map[string]any{"model": r.Model, "query": query, "documents": docs, "top_n": k}, &reply)
+	err = r.post(ctx, map[string]any{"model": r.Model, "query": query, "documents": docs, "top_n": k}, &reply, append([]string{query}, docs...))
 	if err != nil {
 		return nil, err
 	}

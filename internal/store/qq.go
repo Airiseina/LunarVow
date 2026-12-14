@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"log/slog"
 	"sort"
 	"strings"
@@ -61,6 +63,9 @@ func (s *QQStore) AcceptChat(ctx context.Context, m qq.Message, p qq.Policy, in 
 	return s.accept(ctx, m, p, &in)
 }
 func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *ChatIngress) (bool, error) {
+	span := oteltrace.SpanFromContext(ctx)
+	outcome := "ignored"
+	defer func() { span.SetAttributes(attribute.String("outcome", outcome)) }()
 	var wake *groupWakeStamp
 	var wakeThread string
 	var notifyGroup bool
@@ -87,9 +92,12 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 		return false, err
 	}
 	if key.RowsAffected() == 0 {
+		outcome = "duplicate"
 		return false, tx.Commit(ctx)
 	}
 	drop := func(reason string) (bool, error) {
+		outcome = "filtered"
+		span.SetAttributes(attribute.String("filter_reason", reason))
 		slog.InfoContext(ctx, "入站准入未通过", "reason", reason, "actor", m.Actor, "kind", m.Kind, "group", m.Group)
 		_, err := tx.Exec(ctx, `INSERT INTO qq_filter_counts(source_id,reason) VALUES($1,$2)
 		    ON CONFLICT(source_id,day,reason) DO UPDATE SET count=qq_filter_counts.count+1`, s.SourceID, reason)
@@ -125,6 +133,7 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 	if err != nil {
 		return false, err
 	}
+	span.SetAttributes(attribute.String("thread_id", thread))
 	var roster qq.GroupRoster
 	if in != nil {
 		roster = in.Roster
@@ -215,6 +224,7 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 	if err != nil {
 		return false, err
 	}
+	span.SetAttributes(attribute.String("event_id", event))
 	segments, err := json.Marshal(m.Segments)
 	if err != nil {
 		return false, err
@@ -269,6 +279,9 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 				err = tx.QueryRow(ctx, `SELECT `+familiarGroup+` FROM qq_group_activity g WHERE thread_id=$1`, thread).Scan(&eligible)
 				if err == nil && eligible {
 					err = s.queueGroupMessage(ctx, tx, thread, event, seq)
+					if err == nil {
+						outcome = "queued"
+					}
 				}
 				if err == nil && eligible {
 					var quoted bool
@@ -297,11 +310,17 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 				}
 			}
 			err = s.dispatch(ctx, tx, m, event, thread, *in)
+			if err == nil {
+				outcome = "direct"
+			}
 			if err == nil && m.Kind == "group" && m.Mentioned {
 				err = s.activateGroup(ctx, tx, thread)
 			}
 		} else {
 			err = s.enqueue(ctx, tx, m, event, thread, "", qq.FixedReply, nil)
+			if err == nil {
+				outcome = "direct"
+			}
 		}
 		if err != nil {
 			return false, err
@@ -388,6 +407,7 @@ func canonicalJSON(raw []byte) ([]byte, error) {
 }
 
 type QQDelivery struct {
+	TurnID                                     string
 	ActionID, ThreadID, Kind, Group, Operation string
 	Owner, Text                                string
 	Payload                                    []byte
@@ -412,7 +432,7 @@ func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDel
 	var expired bool
 	err = tx.QueryRow(ctx, `SELECT o.action_id::text,a.thread_id::text,t.kind,COALESCE(t.group_id,''),COALESCE(t.owner_id,(SELECT actor_id FROM events WHERE id=a.event_id),''),a.operation,o.payload,o.fence,a.payload_hash,o.expires_at,COALESCE(o.expires_at<=clock_timestamp(),true),
 	    COALESCE(a.ticket_id,0),COALESCE(a.input_revision,0),COALESCE(a.task_reply_kind,CASE WHEN a.turn_id IS NULL THEN 'command' ELSE '' END),COALESCE(o.memory_epoch,0),COALESCE(a.event_id::text,''),a.qq_proactive,
-	    COALESCE(a.qq_media_id,0),COALESCE(a.qq_media_revision,0),
+	    COALESCE(a.turn_id::text,''),COALESCE(a.qq_media_id,0),COALESCE(a.qq_media_revision,0),
 	    COALESCE((SELECT string_agg(seg->'data'->>'text','' ORDER BY idx)
 	      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(o.payload->'message')='array' THEN o.payload->'message' ELSE '[]'::jsonb END)
 	      WITH ORDINALITY AS part(seg,idx) WHERE seg->>'type'='text'),''),coalesce((SELECT kind FROM bot_schedules WHERE fired_event_id=a.event_id),'')
@@ -423,7 +443,7 @@ func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDel
 	   WHERE prior.ticket_id=a.ticket_id AND prior.input_revision=a.input_revision AND prior.task_reply_kind='result'
 	     AND prior.task_part<a.task_part AND q.status IN ('pending','sending')))
 	ORDER BY (a.qq_proactive<>'') ASC,o.created_at,a.task_part,o.action_id LIMIT 1 FOR UPDATE OF o SKIP LOCKED`, s.SourceID).
-		Scan(&d.ActionID, &d.ThreadID, &d.Kind, &d.Group, &d.Owner, &d.Operation, &d.Payload, &d.Fence, &hash, &d.ExpiresAt, &expired, &d.TaskID, &d.TaskRevision, &d.TaskKind, &d.MemoryEpoch, &d.EventID, &d.Proactive, &d.MediaID, &d.MediaVersion, &d.Text, &d.ScheduleKind)
+		Scan(&d.ActionID, &d.ThreadID, &d.Kind, &d.Group, &d.Owner, &d.Operation, &d.Payload, &d.Fence, &hash, &d.ExpiresAt, &expired, &d.TaskID, &d.TaskRevision, &d.TaskKind, &d.MemoryEpoch, &d.EventID, &d.Proactive, &d.TurnID, &d.MediaID, &d.MediaVersion, &d.Text, &d.ScheduleKind)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"lunarvow/internal/telemetry"
 	"math"
 	"sort"
 	"strings"
@@ -392,7 +393,7 @@ func stageFewShotFromEval(ctx context.Context, tx pgx.Tx, source string, x rsiSa
 
 // --- Offline Style & Jargon Mining (runs concurrently outside DB transaction) ---
 
-func (s *RSI) MineHumanStyleBatch(ctx context.Context, source string, now time.Time) (bool, error) {
+func (s *RSI) MineHumanStyleBatch(ctx context.Context, source string, now time.Time) (advanced bool, batchErr error) {
 	if s == nil || s.MineStyle == nil {
 		return false, nil
 	}
@@ -454,6 +455,8 @@ RETURNING t.id::text,t.kind,t.style_mined_order`, source, leaseSecs)
 	if err = claimTx.Commit(work); err != nil {
 		return false, err
 	}
+	work, span := startRSIBatch(work, "rsi.mine_human_style", len(targets))
+	defer func() { telemetry.End(span, batchErr, "rsi_mining_failed") }()
 	releaseLeases := func(ids []string) {
 		if len(ids) == 0 {
 			return

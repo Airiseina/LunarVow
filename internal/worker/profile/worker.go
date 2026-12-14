@@ -13,9 +13,12 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"lunarvow/internal/jsonobject"
 	"lunarvow/internal/napcat"
 	"lunarvow/internal/qq"
+	"lunarvow/internal/telemetry"
 	"lunarvow/internal/worker/surf"
 )
 
@@ -59,7 +62,10 @@ func (w Worker) Tick(ctx context.Context, module string) error {
 		if !ok {
 			return nil
 		}
-		if e = w.execute(ctx, a); e != nil {
+		work, span := telemetry.Root(ctx, "scheduler."+module, "profile", attribute.String("operation", a.Action), attribute.Int64("profile_action_id", a.ID))
+		e = w.execute(work, a)
+		telemetry.End(span, e, "profile_action_failed")
+		if e != nil {
 			return e
 		}
 		if ctx.Err() != nil {
@@ -69,6 +75,11 @@ func (w Worker) Tick(ctx context.Context, module string) error {
 	return nil
 }
 func (w Worker) finish(ctx context.Context, a Action, state, code string, risk bool) error {
+	span := oteltrace.SpanFromContext(ctx)
+	span.SetAttributes(attribute.String("outcome", state))
+	if state == "failed" {
+		telemetry.Fail(span, code, "")
+	}
 	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	opened, err := w.Repo.FinishProfile(save, a, state, code, risk, w.now())

@@ -249,7 +249,7 @@ func (l *personaLedger) StartCall(_ context.Context, c Call) (int64, error) {
 	l.calls = append(l.calls, c)
 	return int64(len(l.calls)), nil
 }
-func (*personaLedger) FinishCall(context.Context, int64, string, *Usage) error { return nil }
+func (*personaLedger) FinishCall(context.Context, int64, CallOutcome) error { return nil }
 
 func TestPersonaSwitchKeepsInFlightSnapshot(t *testing.T) {
 	var current atomic.Pointer[prompt.Persona]

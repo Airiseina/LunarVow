@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"go.opentelemetry.io/otel/attribute"
 	"lunarvow/internal/memory"
 	"lunarvow/internal/memory/compression"
 	"lunarvow/internal/memory/retriever"
+	"lunarvow/internal/telemetry"
 )
 
 type memoryJob struct {
@@ -47,7 +49,7 @@ func (s *QQStore) RunMemoryBatch(ctx context.Context, now time.Time, ignoreWindo
 	return s.runMemoryBatch(ctx, now, manual, daytime, !daytime)
 }
 
-func (s *QQStore) runMemoryBatch(ctx context.Context, now time.Time, manual, daytime, runRSI bool) (bool, error) {
+func (s *QQStore) runMemoryBatch(ctx context.Context, now time.Time, manual, daytime, runRSI bool) (advanced bool, batchErr error) {
 	if s.Memory.Resolve != nil {
 		services, err := s.Memory.Resolve(ctx)
 		if err != nil {
@@ -63,13 +65,13 @@ func (s *QQStore) runMemoryBatch(ctx context.Context, now time.Time, manual, day
 	}
 	rsiDone := make(chan bool, 1)
 	if s.RSI != nil && runRSI {
-		go func() {
+		go func(ctx context.Context) {
 			ok, rsiErr := s.RSI.RunBatch(ctx, s.SourceID, now, manual)
 			if rsiErr != nil && ctx.Err() == nil {
 				slog.WarnContext(ctx, "夜间回复评判延后", "code", "rsi_batch_incomplete")
 			}
 			rsiDone <- ok
-		}()
+		}(ctx)
 	} else {
 		rsiDone <- false
 	}
@@ -124,6 +126,12 @@ func (s *QQStore) runMemoryBatch(ctx context.Context, now time.Time, manual, day
 	if err != nil {
 		return waitRSI(progress), err
 	}
+	name := "scheduler.memory_night"
+	if daytime {
+		name = "scheduler.memory_day"
+	}
+	ctx, span := telemetry.Root(ctx, name, "memory", attribute.String("operation", "memory."+j.kind))
+	defer func() { telemetry.End(span, batchErr, "memory_batch_failed") }()
 	work, stop := context.WithTimeout(ctx, 5*time.Minute)
 	defer stop()
 	if s.Memory.CheckModel != nil {

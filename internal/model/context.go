@@ -24,6 +24,7 @@ func (g *Gateway) ActivePersona(ctx context.Context) (prompt.Persona, error) {
 
 // ChatContext contains only session metadata. It is never sent as dialogue to a critic.
 type ChatContext struct {
+	EventID, EventKind               string `json:"-"`
 	Group, Proactive, ActorFriend    bool
 	Score, ActorScore                int
 	Navigation, Summary, StickerHint string

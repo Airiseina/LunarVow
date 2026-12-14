@@ -10,7 +10,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"go.opentelemetry.io/otel/attribute"
 	"lunarvow/internal/qq"
+	"lunarvow/internal/telemetry"
 	"lunarvow/internal/worker/sticker"
 )
 
@@ -21,7 +23,7 @@ const captureAllowed = `m.platform_ref->>'type'='image'
 
 type stickerTagger func(context.Context, string, func(context.Context) bool) (string, error)
 
-func (s *QQStore) EvaluateAndCaptureSticker(ctx context.Context, download func(context.Context, qq.Segment) ([]byte, error), tagger stickerTagger) (bool, error) {
+func (s *QQStore) EvaluateAndCaptureSticker(ctx context.Context, download func(context.Context, qq.Segment) ([]byte, error), tagger stickerTagger) (captured bool, captureErr error) {
 	timeout := 150 * time.Second
 	if deadline, ok := ctx.Deadline(); ok {
 		if remaining := time.Until(deadline); remaining > 0 {
@@ -47,6 +49,8 @@ func (s *QQStore) EvaluateAndCaptureSticker(ctx context.Context, download func(c
 		return false, err
 	}
 	var ref qq.Segment
+	ctx, span := telemetry.Root(ctx, "scheduler.sticker_capture", "sticker", attribute.Int64("media_id", id))
+	defer func() { telemetry.End(span, captureErr, "sticker_capture_failed") }()
 	if err = json.Unmarshal(data, &ref); err != nil {
 		return false, err
 	}

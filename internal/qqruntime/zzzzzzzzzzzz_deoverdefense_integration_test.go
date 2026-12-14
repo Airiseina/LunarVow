@@ -159,9 +159,9 @@ func TestGroupTopicCooldownExpires(t *testing.T) {
 
 type visualLedger struct{}
 
-func (visualLedger) Active(context.Context) (model.Revision, error)                { return model.Revision{}, nil }
-func (visualLedger) StartCall(context.Context, model.Call) (int64, error)          { return 1, nil }
-func (visualLedger) FinishCall(context.Context, int64, string, *model.Usage) error { return nil }
+func (visualLedger) Active(context.Context) (model.Revision, error)             { return model.Revision{}, nil }
+func (visualLedger) StartCall(context.Context, model.Call) (int64, error)       { return 1, nil }
+func (visualLedger) FinishCall(context.Context, int64, model.CallOutcome) error { return nil }
 
 type visualRequest struct {
 	target   model.Target

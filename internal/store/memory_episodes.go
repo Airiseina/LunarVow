@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"github.com/jackc/pgx/v5"
+	"go.opentelemetry.io/otel/attribute"
+	"lunarvow/internal/telemetry"
 	"math"
 	"sort"
 	"strings"
@@ -159,7 +161,7 @@ func selectEpisodes(all []Episode) []Episode {
 
 // Package one quiet or sufficiently active topic. Model and vector calls occur
 // after reading rows and before the short, revalidated publish statement.
-func (s *QQStore) RunEpisodeBatch(ctx context.Context) (bool, error) {
+func (s *QQStore) RunEpisodeBatch(ctx context.Context) (advanced bool, batchErr error) {
 	if s.Memory.Resolve != nil {
 		services, err := s.Memory.Resolve(ctx)
 		if err != nil {
@@ -223,6 +225,8 @@ func (s *QQStore) RunEpisodeBatch(ctx context.Context) (bool, error) {
 	if err != nil || len(ids) == 0 {
 		return false, err
 	}
+	ctx, span := telemetry.Root(ctx, "scheduler.memory_episodes", "memory", attribute.String("thread_id", thread), attribute.StringSlice("event_ids", ids))
+	defer func() { telemetry.End(span, batchErr, "episode_batch_failed") }()
 	active := func(c context.Context) bool {
 		var ok bool
 		_ = s.Pool.QueryRow(c, `SELECT NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=ANY($1::uuid[])) AND ($2::text<>'group' OR EXISTS(SELECT FROM qq_group_activity g WHERE g.thread_id=$3 AND g.score>=60)) AND NOT EXISTS(SELECT FROM events e WHERE e.id=ANY($1::uuid[]) AND NOT (`+eligibleMemoryEvent+`))`, ids, kind, thread).Scan(&ok)

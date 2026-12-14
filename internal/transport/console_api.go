@@ -442,6 +442,13 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 	if o.Trace != nil {
 		registerTraceAPI(admin, o.Trace)
 	}
+	if o.Executions != nil {
+		var history errorCalls
+		if o.Models != nil {
+			history = o.Models.Store.ErrorCalls
+		}
+		registerExecutionAPI(admin, o.Executions, history)
+	}
 }
 
 func registerLibraryAPI(admin *gin.RouterGroup, a *store.Library, sendMediaEnv bool) {
@@ -572,10 +579,7 @@ func registerLibraryAPI(admin *gin.RouterGroup, a *store.Library, sendMediaEnv b
 func registerTraceAPI(admin *gin.RouterGroup, ring *trace.Ring) {
 	admin.GET("/traces", func(c *gin.Context) { c.JSON(200, ring.Snapshot()) })
 	admin.GET("/traces/stream", func(c *gin.Context) {
-		_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Time{})
-		c.Header("Content-Type", "text/event-stream")
-		c.Header("Cache-Control", "no-cache")
-		c.Header("X-Accel-Buffering", "no")
+		prepareStream(c)
 		events, stop := ring.Subscribe()
 		defer stop()
 		last, _ := strconv.ParseUint(c.GetHeader("Last-Event-ID"), 10, 64)
@@ -596,24 +600,37 @@ func registerTraceAPI(admin *gin.RouterGroup, ring *trace.Ring) {
 				return
 			}
 		}
-		_, _ = io.WriteString(c.Writer, ": connected\n\n")
-		c.Writer.Flush()
-		tick := time.NewTicker(15 * time.Second)
-		defer tick.Stop()
-		for {
-			select {
-			case <-c.Request.Context().Done():
-				return
-			case e := <-events:
-				if write(e) != nil {
-					return
-				}
-			case <-tick.C:
-				if _, err := io.WriteString(c.Writer, ": heartbeat\n\n"); err != nil {
-					return
-				}
-				c.Writer.Flush()
-			}
-		}
+		streamEvents(c, events, write)
 	})
+}
+
+func prepareStream(c *gin.Context) {
+	_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Time{})
+	c.Header("Content-Type", "text/event-stream")
+	c.Header("Cache-Control", "no-cache")
+	c.Header("X-Accel-Buffering", "no")
+}
+
+func streamEvents[T any](c *gin.Context, events <-chan T, write func(T) error) {
+	if _, err := io.WriteString(c.Writer, ": connected\n\n"); err != nil {
+		return
+	}
+	c.Writer.Flush()
+	tick := time.NewTicker(15 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-c.Request.Context().Done():
+			return
+		case e, ok := <-events:
+			if !ok || write(e) != nil {
+				return
+			}
+		case <-tick.C:
+			if _, err := io.WriteString(c.Writer, ": heartbeat\n\n"); err != nil {
+				return
+			}
+			c.Writer.Flush()
+		}
+	}
 }

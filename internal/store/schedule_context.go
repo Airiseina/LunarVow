@@ -14,7 +14,7 @@ import (
 
 // Scheduled tasks carry their own intent and never relabel an old user message as a new request.
 func (s *QQStore) scheduledContext(ctx context.Context, t *Turn) ([]model.Message, error) {
-	c := &model.ChatContext{Proactive: true, Group: t.Message.Kind == "group"}
+	c := &model.ChatContext{EventID: t.Event, EventKind: t.EventKind, Proactive: true, Group: t.Message.Kind == "group"}
 	err := s.Pool.QueryRow(ctx, `SELECT coalesce((SELECT score FROM qq_relations WHERE source_id=$1 AND actor_id=$2),5),coalesce((SELECT score FROM qq_group_activity WHERE thread_id=$3),5),coalesce((SELECT sender_is_friend FROM qq_messages q JOIN events e ON e.id=q.event_id WHERE e.source_id=$1 AND e.actor_id=$2 ORDER BY e.received_at DESC,e.seq DESC LIMIT 1),false)`, s.SourceID, t.Message.Actor, t.Thread).Scan(&c.ActorScore, &c.Score, &c.ActorFriend)
 	if err != nil {
 		return nil, err

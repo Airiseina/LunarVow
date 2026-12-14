@@ -46,7 +46,11 @@ func (g *Gateway) critique(ctx context.Context, event, turn string, in rsi.Input
 	}
 	raw, _ := json.Marshal(in)
 	messages := []Message{{Role: "system", Text: prompt}, {Role: "user", Text: string(raw)}}
-	callMeta := Call{Revision: r.ID, EventID: event, TurnID: turn, Role: "critic", Purpose: "rsi", Personality: persona.Version, Target: t}
+	op := "rsi.evaluate"
+	if online {
+		op = "rsi.proactive_gate"
+	}
+	callMeta := Call{Operation: op, Revision: r.ID, EventID: event, TurnID: turn, Role: "critic", Purpose: "rsi", Personality: persona.Version, Target: t}
 	runOnce := func() (Result, error) {
 		call, stop := context.WithTimeout(ctx, timeout)
 		defer stop()
@@ -95,7 +99,7 @@ func (g *Gateway) GeneralizeStyle(ctx context.Context, in rsi.StyleInput, active
 	raw, _ := json.Marshal(in)
 	prompt := prompts.GeneralizeStyle
 	messages := []Message{{Role: "system", Text: prompt}, {Role: "user", Text: string(raw)}}
-	callMeta := Call{Revision: r.ID, Role: "critic", Purpose: "rsi", Target: r.Bindings["critic"]}
+	callMeta := Call{Operation: "rsi.generalize_style", Revision: r.ID, Role: "critic", Purpose: "rsi", Target: r.Bindings["critic"]}
 	runOnce := func() (Result, error) {
 		call, stop := context.WithTimeout(ctx, timeout)
 		defer stop()
@@ -128,7 +132,7 @@ func (g *Gateway) MineHumanStyle(ctx context.Context, in rsi.HumanStyleInput, ac
 	tokens, timeout := g.criticBudget()
 	raw, _ := json.Marshal(in)
 	messages := []Message{{Role: "system", Text: prompts.MineHumanStyle}, {Role: "user", Text: string(raw)}}
-	callMeta := Call{Lane: "style_mine", Revision: r.ID, Role: "critic", Purpose: "rsi", Target: t}
+	callMeta := Call{Operation: "rsi.mine_human_style", Lane: "style_mine", Revision: r.ID, Role: "critic", Purpose: "rsi", Target: t}
 	runOnce := func() (Result, error) {
 		call, stop := context.WithTimeout(ctx, timeout)
 		defer stop()

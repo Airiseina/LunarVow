@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
+	"lunarvow/internal/telemetry"
 	"strconv"
 	"strings"
 	"sync"
@@ -472,7 +475,14 @@ func (s *RSI) batchActive(ctx context.Context, source string, fence int64) bool 
 	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM rsi_watermarks w JOIN sources s ON s.id=w.source_id WHERE w.source_id=$1 AND fence=$2 AND lease_until>clock_timestamp() AND s.enabled)`, source, fence).Scan(&ok)
 	return err == nil && ok
 }
-func (s *RSI) RunBatch(ctx context.Context, source string, now time.Time, ignoreWindow ...bool) (bool, error) {
+func startRSIBatch(ctx context.Context, operation string, count int) (context.Context, oteltrace.Span) {
+	if oteltrace.SpanContextFromContext(ctx).IsValid() {
+		return telemetry.Start(ctx, operation, attribute.Int("items", count))
+	}
+	return telemetry.Root(ctx, "scheduler.rsi_night", "rsi", attribute.String("operation", operation), attribute.Int("items", count))
+}
+
+func (s *RSI) RunBatch(ctx context.Context, source string, now time.Time, ignoreWindow ...bool) (advanced bool, batchErr error) {
 	if s == nil || s.Evaluate == nil || s.CheckModel == nil {
 		return false, nil
 	}
@@ -503,6 +513,8 @@ func (s *RSI) RunBatch(ctx context.Context, source string, now time.Time, ignore
 		}
 		return genOK || mineOK, mineErr
 	}
+	ctx, span := startRSIBatch(ctx, "rsi.evaluate", len(b.Samples))
+	defer func() { telemetry.End(span, batchErr, "rsi_batch_failed") }()
 	batchTimeout := s.criticTimeout()*2 + 45*time.Second
 	work, stop := context.WithTimeout(ctx, batchTimeout)
 	defer stop()

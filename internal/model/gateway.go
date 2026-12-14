@@ -3,6 +3,7 @@ package model
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"maps"
@@ -14,13 +15,13 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"encoding/json"
-	"lunarvow/internal/jsonobject"
+	"go.opentelemetry.io/otel/attribute"
 	"lunarvow/internal/memory"
 	"lunarvow/internal/memory/retriever"
 	prompts "lunarvow/internal/prompt"
 	"lunarvow/internal/rsi"
 	"lunarvow/internal/task"
+	"lunarvow/internal/telemetry"
 )
 
 const PersonalityVersion = prompts.DefaultVersion
@@ -61,12 +62,16 @@ type Message struct {
 }
 type Usage struct{ Input, Output, Total int }
 type Result struct {
-	Text  string
-	Usage *Usage
+	Text           string
+	Usage          *Usage
+	HTTPStatus     int
+	FinishReason   string
+	ReasoningChars int
 }
 type Call struct {
 	Lane                               string // Separate low-frequency profile/qzone slots; not a model purpose.
 	EventID                            string
+	TraceID, Operation                 string
 	Revision                           int64
 	TurnID, Role, Purpose, Personality string
 	Target                             Target
@@ -78,11 +83,20 @@ type Record struct {
 	State, Code string
 	Usage       *Usage
 	Started     time.Time
+	Finished    *time.Time
+	HTTPStatus  int
+	ErrorDetail string
+}
+type CallOutcome struct {
+	Code        string
+	Usage       *Usage
+	HTTPStatus  int
+	ErrorDetail string
 }
 type Ledger interface {
 	Active(context.Context) (Revision, error)
 	StartCall(context.Context, Call) (int64, error)
-	FinishCall(context.Context, int64, string, *Usage) error
+	FinishCall(context.Context, int64, CallOutcome) error
 }
 type Adapter interface {
 	Generate(context.Context, Target, []Message, int) (Result, error)
@@ -279,6 +293,24 @@ func (g *Gateway) Chat(ctx context.Context, id string, messages []Message, still
 			version += "+rsi:" + strconv.FormatInt(style.Revision, 10)
 		}
 	}
+	operation, eventID := "chat.reply", ""
+	for _, m := range messages {
+		if m.Context == nil {
+			continue
+		}
+		eventID = m.Context.EventID
+		switch {
+		case m.Context.EventKind == "qq_schedule_fire":
+			operation = "chat.schedule"
+		case m.Context.EventKind == "qq_group_open":
+			operation = "chat.group_open"
+		case m.Context.Proactive && m.Context.Group:
+			operation = "chat.proactive_group"
+		case m.Context.Proactive:
+			operation = "chat.proactive_dm"
+		}
+		break
+	}
 	messages = AssembleChat(persona, styleBody, messages)
 	role := "chat"
 	for _, m := range messages {
@@ -291,7 +323,7 @@ func (g *Gateway) Chat(ctx context.Context, id string, messages []Message, still
 	if role == "vision" {
 		timeout = 65 * time.Second
 	}
-	result, err := g.generate(ctx, Call{Revision: r.ID, TurnID: id, Role: role, Purpose: "chat", Personality: version, Target: r.Bindings[role]}, messages, g.Budgets.defaults().ChatMaxTokens, 2, timeout, stillActive)
+	result, err := g.generate(ctx, Call{Operation: operation, EventID: eventID, Revision: r.ID, TurnID: id, Role: role, Purpose: "chat", Personality: version, Target: r.Bindings[role]}, messages, g.Budgets.defaults().ChatMaxTokens, 2, timeout, stillActive)
 	return result.Text, err
 }
 func (g *Gateway) Probe(ctx context.Context, r Revision, t Target, role string) error {
@@ -310,14 +342,16 @@ type ProbeResult struct {
 	Dimension  int       `json:"dimension,omitempty"`
 }
 
-func (g *Gateway) ProbeDetailed(ctx context.Context, r Revision, t Target, role string) (ProbeResult, error) {
+func (g *Gateway) ProbeDetailed(ctx context.Context, r Revision, t Target, role string) (probe ProbeResult, probeErr error) {
+	ctx, span := telemetry.Root(ctx, "admin.model_probe", "admin", attribute.String("operation", "admin.probe."+role))
+	defer func() { telemetry.End(span, probeErr, Code(probeErr)) }()
 	if role == "embedding" || role == "reranker" {
 		return g.probeRetrieval(ctx, t, role)
 	}
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	res, err := g.generate(ctx, Call{Revision: r.ID, Role: role, Purpose: "probe", Target: t}, []Message{{Role: "user", Text: "Reply with OK."}}, 128, 1, 15*time.Second, nil)
+	res, err := g.generate(ctx, Call{Operation: "admin.probe." + role, Revision: r.ID, Role: role, Purpose: "probe", Target: t}, []Message{{Role: "user", Text: "Reply with OK."}}, 128, 1, 15*time.Second, nil)
 	out := ProbeResult{Role: role, Target: t, State: "ok", Message: "连接并生成正文成功", DurationMS: time.Since(start).Milliseconds(), At: time.Now(), Usage: res.Usage}
 	if err != nil {
 		out.State = Code(err)
@@ -334,7 +368,7 @@ func (g *Gateway) PluginChat(ctx context.Context, text string, permitted func(co
 	if err != nil {
 		return "", Failure{Code: "ledger_unavailable"}
 	}
-	result, err := g.generate(ctx, Call{Revision: r.ID, Role: "chat", Purpose: "plugin", Target: r.Bindings["chat"]},
+	result, err := g.generate(ctx, Call{Operation: "plugin.chat", Revision: r.ID, Role: "chat", Purpose: "plugin", Target: r.Bindings["chat"]},
 		[]Message{{Role: "user", Text: text}}, 32, 1, 5*time.Second, permitted)
 	return result.Text, err
 }
@@ -379,7 +413,7 @@ func (g *Gateway) StickerTag(ctx context.Context, image string, permitted func(c
 		prompt += "\n人设审美：" + persona.VisionTaste
 	}
 	prompt += "\n当前公开兴趣：" + string(data)
-	result, err := g.generate(ctx, Call{Lane: "sticker", Revision: r.ID, Role: "vision", Purpose: "vision",
+	result, err := g.generate(ctx, Call{Operation: "sticker.vision_tag", Lane: "sticker", Revision: r.ID, Role: "vision", Purpose: "vision",
 		Target: target, Personality: persona.Version}, []Message{{Role: "system", Kind: "system", Text: prompt}, {Role: "user", Kind: "context", Text: prompts.VisionUser, ImageData: image}}, g.Budgets.defaults().StickerVisionMaxTokens, g.Budgets.defaults().StickerVisionAttempts, g.Budgets.defaults().StickerVisionTimeout, permitted)
 	return result.Text, err
 }
@@ -409,28 +443,27 @@ func (g *Gateway) AnalyzeMemory(ctx context.Context, event string, input memory.
 	prompt := prompts.AnalyzeMemory
 	raw, _ := json.Marshal(input)
 	budgets := g.Budgets.defaults()
-	call := Call{Revision: r.ID, EventID: event, Role: "memory_extract", Purpose: "memory", Target: t}
+	call := Call{Operation: "memory.extract", Revision: r.ID, EventID: event, Role: "memory_extract", Purpose: "memory", Target: t}
 	msgs := []Message{{Role: "system", Text: prompt}, {Role: "user", Text: string(raw)}}
-	out, err := g.generate(ctx, call, msgs, budgets.MemoryExtractMaxTokens, 2, budgets.MemoryTransformTimeout, permitted)
+	var d memory.Decision
+	validate := func(text string) error {
+		var parseErr error
+		d, parseErr = memory.ParseDecision(text, input)
+		if parseErr != nil || d.ParseWarning != "" {
+			reason := d.ParseWarning
+			if parseErr != nil {
+				reason = parseReason(parseErr)
+			}
+			slog.WarnContext(ctx, "记忆提炼解析诊断", "code", "invalid_memory_decision", "reason", reason, "output_len", len(text))
+		}
+		return parseErr
+	}
+	_, err = g.generate(ctx, call, msgs, budgets.MemoryExtractMaxTokens, 2, budgets.MemoryTransformTimeout, permitted, validate)
 	if Code(err) == "empty_response" && ctx.Err() == nil && (permitted == nil || permitted(ctx)) {
-		out, err = g.generate(ctx, call, msgs, budgets.MemoryExtractMaxTokens, 1, budgets.MemoryTransformTimeout, permitted)
+		_, err = g.generate(ctx, call, msgs, budgets.MemoryExtractMaxTokens, 1, budgets.MemoryTransformTimeout, permitted, validate)
 	}
 	if err != nil {
 		return memory.Decision{}, err
-	}
-	d, err := memory.ParseDecision(out.Text, input)
-	if err != nil || d.ParseWarning != "" {
-		reason := d.ParseWarning
-		if err != nil {
-			reason = jsonobject.Reason(err)
-			if reason == "" {
-				reason = "invalid_memory_schema"
-			}
-		}
-		slog.WarnContext(ctx, "记忆提炼解析诊断", "code", "invalid_memory_decision", "reason", reason, "output_len", len(out.Text))
-	}
-	if err != nil {
-		return memory.Decision{}, Failure{Code: "invalid_memory_decision"}
 	}
 	return d, nil
 }
@@ -444,7 +477,7 @@ func (g *Gateway) Route(ctx context.Context, event, text string, permitted func(
 		return task.Decision{Kind: "chat"}, nil
 	}
 	in := []Message{{Role: "system", Text: prompts.Route}, {Role: "user", Text: prompts.Block("user_message", "qq_user", "untrusted", task.Text(text))}}
-	got, err := g.generate(ctx, Call{Revision: r.ID, EventID: event, Role: "router", Purpose: "route", Target: target}, in, g.Budgets.defaults().RouteMaxTokens, 1, 12*time.Second, permitted)
+	got, err := g.generate(ctx, Call{Operation: "route.lookup_decision", Revision: r.ID, EventID: event, Role: "router", Purpose: "route", Target: target}, in, g.Budgets.defaults().RouteMaxTokens, 1, 12*time.Second, permitted)
 	if err != nil {
 		return task.Decision{}, err
 	}
@@ -454,7 +487,21 @@ func (g *Gateway) Route(ctx context.Context, event, text string, permitted func(
 	}
 	return d, nil
 }
-func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens, maxAttempts int, timeout time.Duration, stillActive func(context.Context) bool) (Result, error) {
+func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens, maxAttempts int, timeout time.Duration, stillActive func(context.Context) bool, validate ...func(string) error) (result Result, callErr error) {
+	ctx, span := startCall(ctx, c, in, maxTokens, timeout)
+	var final CallOutcome
+	defer func() {
+		if callErr != nil {
+			if final.Code == "" {
+				final.Code = Code(callErr)
+			}
+			telemetry.Fail(span, final.Code, final.ErrorDetail)
+		}
+		span.End()
+	}()
+	if sc := span.SpanContext(); sc.IsValid() {
+		c.TraceID = sc.TraceID().String()
+	}
 	if c.Target.Provider == "disabled" {
 		return Result{}, Failure{Code: "disabled"}
 	}
@@ -483,12 +530,15 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 	if c.Role == "critic" && c.Purpose != "probe" {
 		slots = g.criticSlots
 	}
+	waiting := time.Now()
 	select {
 	case slots <- struct{}{}:
 		defer func() { <-slots }()
 	case <-ctx.Done():
+		span.SetAttributes(attribute.Int64("slot_wait_ms", time.Since(waiting).Milliseconds()))
 		return Result{}, ctx.Err()
 	}
+	span.SetAttributes(attribute.Int64("slot_wait_ms", time.Since(waiting).Milliseconds()))
 	for i := 1; i <= maxAttempts; i++ {
 		if err := ctx.Err(); err != nil {
 			return Result{}, err
@@ -497,90 +547,10 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 			return Result{}, context.Canceled
 		}
 		c.Attempt = i
-		db, cancel := context.WithTimeout(ctx, 2*time.Second)
-		id, err := g.ledger.StartCall(db, c)
-		cancel()
-		if err != nil {
-			return Result{}, Failure{Code: "ledger_unavailable"}
-		}
-		started := time.Now()
-		slog.InfoContext(ctx, "模型调用开始", "role", c.Role, "provider", c.Target.Provider, "model", c.Target.Model, "purpose", c.Purpose, "turn", c.TurnID, "event", c.EventID)
-		attempt, cancel := context.WithTimeout(ctx, timeout)
-		var res Result
-		if c.Purpose == "rsi" && c.Target.Provider == "mock" {
-			var input rsi.Input
-			_ = json.Unmarshal([]byte(in[len(in)-1].Text), &input)
-			var raw []byte
-			if c.TurnID != "" {
-				verdict := "allow"
-				if input.Signal == "negative" {
-					verdict = "suppress"
-				}
-				raw, _ = json.Marshal(map[string]string{"verdict": verdict})
-			} else {
-				if c.EventID == "" {
-					raw, _ = json.Marshal(rsi.StyleDraft{Body: rsi.MockAdvice, Generic: true})
-				} else {
-					raw, _ = json.Marshal(rsi.Mock(input))
-				}
-			}
-			res = Result{Text: string(raw), Usage: &Usage{}}
-		} else {
-			if adapter, ok := g.adapter.(SamplingAdapter); ok && c.Purpose == "chat" {
-				res, err = adapter.GenerateWithOptions(attempt, c.Target, in, maxTokens, g.ChatSampling)
-			} else {
-				res, err = g.adapter.Generate(attempt, c.Target, in, maxTokens)
-			}
-		}
-		cancel()
-		if c.Purpose == "probe" && Code(err) == "empty_response" && res.Usage != nil && res.Usage.Total > 0 {
-			err = nil
-		}
-		if err == nil {
-			outputLimit := 1200
-			if c.Purpose == "plugin" {
-				outputLimit = 48000
-			} else if c.Purpose == "rsi" || c.Purpose == "memory" {
-				outputLimit = 8192
-			}
-			res.Text = truncate(strings.TrimSpace(res.Text), outputLimit)
-			if res.Text == "" && !(c.Purpose == "probe" && res.Usage != nil && res.Usage.Total > 0) {
-				err = Failure{Code: "empty_response"}
-			} else if c.Purpose == "route" {
-				if _, valid := task.ValidateDecision(res.Text); !valid {
-					err = Failure{Code: "invalid_route_decision"}
-				}
-			} else if c.Purpose == "rsi" {
-				var invalid error
-				if c.Lane == "style_mine" {
-					_, invalid = rsi.ParseHumanStyle(res.Text)
-				} else if c.TurnID != "" {
-					_, invalid = rsi.Suppress(res.Text)
-				} else if c.EventID == "" {
-					_, invalid = rsi.ParseStyle(res.Text)
-				} else {
-					_, invalid = rsi.Parse(res.Text)
-				}
-				if invalid != nil {
-					slog.WarnContext(ctx, "RSI 评判解析诊断", "code", "invalid_rsi_assessment", "output_len", len(res.Text))
-					err = Failure{Code: "invalid_rsi_assessment"}
-				}
-			}
-		}
-		db, cancel = context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		auditErr := g.ledger.FinishCall(db, id, Code(err), res.Usage)
-		cancel()
-		if auditErr != nil {
-			return Result{}, Failure{Code: "ledger_unavailable"}
-		}
-		inputTokens, outputTokens := 0, 0
-		if res.Usage != nil {
-			inputTokens = res.Usage.Input
-			outputTokens = res.Usage.Output
-		}
-		slog.InfoContext(ctx, "模型调用完成", "role", c.Role, "purpose", c.Purpose, "duration_ms", time.Since(started).Milliseconds(), "input_tokens", inputTokens, "output_tokens", outputTokens, "code", Code(err))
+		res, outcome, err := g.attempt(ctx, c, in, maxTokens, timeout, validate)
 		var f Failure
 		if !errors.As(err, &f) || !f.Retry || i == maxAttempts {
+			final = outcome
 			return res, err
 		}
 		timer := time.NewTimer(400 * time.Millisecond)
@@ -592,6 +562,113 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 		}
 	}
 	return Result{}, Failure{Code: "unavailable"}
+}
+func (g *Gateway) attempt(ctx context.Context, c Call, in []Message, maxTokens int, timeout time.Duration, validate []func(string) error) (Result, CallOutcome, error) {
+	ctx, span := telemetry.Start(ctx, "llm.attempt", append(modelFields(c), attribute.Int("attempt", c.Attempt))...)
+	defer span.End()
+	db, cancel := context.WithTimeout(ctx, 2*time.Second)
+	id, err := g.ledger.StartCall(db, c)
+	cancel()
+	if err != nil {
+		telemetry.Fail(span, "ledger_unavailable", "StartCall")
+		return Result{}, CallOutcome{}, Failure{Code: "ledger_unavailable"}
+	}
+	span.SetAttributes(attribute.Int64("model_call_id", id))
+	started := time.Now()
+	slog.InfoContext(ctx, "模型调用开始", "role", c.Role, "provider", c.Target.Provider, "model", c.Target.Model, "purpose", c.Purpose, "turn", c.TurnID, "event", c.EventID)
+	attempt, cancel := context.WithTimeout(ctx, timeout)
+	var res Result
+	if c.Purpose == "rsi" && c.Target.Provider == "mock" {
+		var input rsi.Input
+		_ = json.Unmarshal([]byte(in[len(in)-1].Text), &input)
+		var raw []byte
+		if c.TurnID != "" {
+			verdict := "allow"
+			if input.Signal == "negative" {
+				verdict = "suppress"
+			}
+			raw, _ = json.Marshal(map[string]string{"verdict": verdict})
+		} else {
+			if c.EventID == "" {
+				raw, _ = json.Marshal(rsi.StyleDraft{Body: rsi.MockAdvice, Generic: true})
+			} else {
+				raw, _ = json.Marshal(rsi.Mock(input))
+			}
+		}
+		res = Result{Text: string(raw), Usage: &Usage{}}
+	} else {
+		if adapter, ok := g.adapter.(SamplingAdapter); ok && c.Purpose == "chat" {
+			res, err = adapter.GenerateWithOptions(attempt, c.Target, in, maxTokens, g.ChatSampling)
+		} else {
+			res, err = g.adapter.Generate(attempt, c.Target, in, maxTokens)
+		}
+	}
+	cancel()
+	if c.Purpose == "probe" && Code(err) == "empty_response" && res.Usage != nil && res.Usage.Total > 0 {
+		err = nil
+	}
+	parse := ""
+	if err == nil {
+		outputLimit := 1200
+		if c.Purpose == "plugin" {
+			outputLimit = 48000
+		} else if c.Purpose == "rsi" || c.Purpose == "memory" {
+			outputLimit = 8192
+		}
+		res.Text = truncate(strings.TrimSpace(res.Text), outputLimit)
+		if res.Text == "" && !(c.Purpose == "probe" && res.Usage != nil && res.Usage.Total > 0) {
+			err = Failure{Code: "empty_response"}
+		} else if c.Purpose == "route" {
+			if _, valid := task.ValidateDecision(res.Text); !valid {
+				parse = "invalid route decision schema or unsupported decision"
+				err = Failure{Code: "invalid_route_decision"}
+			}
+		} else if c.Purpose == "rsi" {
+			var invalid error
+			if c.Lane == "style_mine" {
+				_, invalid = rsi.ParseHumanStyle(res.Text)
+			} else if c.TurnID != "" {
+				_, invalid = rsi.Suppress(res.Text)
+			} else if c.EventID == "" {
+				_, invalid = rsi.ParseStyle(res.Text)
+			} else {
+				_, invalid = rsi.Parse(res.Text)
+			}
+			if invalid != nil {
+				slog.WarnContext(ctx, "RSI 评判解析诊断", "code", "invalid_rsi_assessment", "output_len", len(res.Text))
+				parse = parseReason(invalid)
+				err = Failure{Code: "invalid_rsi_assessment"}
+			}
+		}
+	}
+	for _, check := range validate {
+		if err != nil {
+			break
+		}
+		if invalid := check(res.Text); invalid != nil {
+			parse = parseReason(invalid)
+			err = invalid
+			if c.Operation == "memory.extract" {
+				err = Failure{Code: "invalid_memory_decision"}
+			}
+		}
+	}
+	outcome := observeAttempt(span, res, err, parse)
+	db, cancel = context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	auditErr := g.ledger.FinishCall(db, id, outcome)
+	cancel()
+	if auditErr != nil {
+		telemetry.Fail(span, "ledger_unavailable", "FinishCall")
+		return Result{}, CallOutcome{}, Failure{Code: "ledger_unavailable"}
+	}
+	inputTokens, outputTokens := 0, 0
+	if res.Usage != nil {
+		inputTokens = res.Usage.Input
+		outputTokens = res.Usage.Output
+	}
+	slog.InfoContext(ctx, "模型调用完成", "role", c.Role, "purpose", c.Purpose, "operation", c.Operation, "duration_ms", time.Since(started).Milliseconds(), "input_tokens", inputTokens, "output_tokens", outputTokens, "code", outcome.Code)
+
+	return res, outcome, err
 }
 func truncate(s string, n int) string {
 	if len(s) <= n {
@@ -646,7 +723,7 @@ func (g *Gateway) TransformMemory(ctx context.Context, kind, input string, permi
 	}
 	messages := []Message{{Role: "system", Text: prompt}, {Role: "user", Text: prompts.TransformInput(kind, truncate(input, 12000))}}
 	budgets := g.Budgets.defaults()
-	call := Call{Revision: r.ID, Role: role, Purpose: "memory", Target: target}
+	call := Call{Operation: "memory.transform." + kind, Revision: r.ID, Role: role, Purpose: "memory", Target: target}
 	out, err := g.generate(ctx, call, messages, budgets.MemoryTransformMaxTokens, 1, budgets.MemoryTransformTimeout, permitted)
 	if Code(err) == "empty_response" && ctx.Err() == nil && (permitted == nil || permitted(ctx)) {
 		out, err = g.generate(ctx, call, messages, budgets.MemoryTransformMaxTokens, 1, budgets.MemoryTransformTimeout, permitted)

@@ -11,6 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"lunarvow/internal/telemetry"
+
 	"lunarvow/internal/model"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/redline"
@@ -29,7 +32,27 @@ type Worker struct {
 	GroupNames func(context.Context, string) map[string]string
 }
 
-func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
+type turnLedger interface {
+	chatImageStore
+	ChatFiles(context.Context, *store.Turn) ([]store.ChatImage, error)
+	ReplyAllowed(context.Context, string, string, string, string, redline.Level) (bool, error)
+	TurnParticipationActive(context.Context, *store.Turn, qq.Policy) (bool, error)
+	TurnRunning(context.Context, *store.Turn) bool
+	MemoryCurrent(context.Context, string, string, int64) bool
+	ClaimTurnExtraction(context.Context, string, *store.Turn, ...time.Duration) (*store.Extraction, error)
+	TurnExtractionRunning(context.Context, *store.Turn) bool
+	ExtractionActive(context.Context, *store.Extraction) bool
+	CompleteExtraction(context.Context, *store.Extraction, bool, error) error
+	PrepareContext(context.Context, *store.Turn) ([]model.Message, error)
+	FinishTurn(context.Context, *store.Turn, string, string, qq.Policy) error
+}
+
+func (w Worker) Run(ctx context.Context, ledger turnLedger, t *store.Turn) {
+	ctx, turnSpan := telemetry.Root(ctx, "chat.turn", "chat",
+		attribute.String("turn_id", t.ID), attribute.String("thread_id", t.Thread),
+		attribute.String("event_id", t.Event), attribute.StringSlice("event_ids", t.EventIDs),
+		attribute.Bool("proactive", t.Proactive), attribute.String("schedule_kind", t.ScheduleKind))
+	defer turnSpan.End()
 	t.SendMedia = w.Policy.SendMedia
 	run, stop := context.WithTimeout(ctx, 90*time.Second)
 	if t.Deadline != nil {
@@ -68,7 +91,9 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 		files = w.readFiles(run, ledger, t)
 		w.analyzeMemory(run, ledger, t, files)
 		db, cancel = context.WithTimeout(run, 8*time.Second)
-		input, err = ledger.PrepareContext(db, t)
+		prepare, span := telemetry.Start(db, "chat.prepare_context")
+		input, err = ledger.PrepareContext(prepare, t)
+		telemetry.End(span, err, "history_unavailable")
 		input = withFileContext(input, files)
 	}
 	cancel()
@@ -149,12 +174,18 @@ func (w Worker) Run(ctx context.Context, ledger *store.QQStore, t *store.Turn) {
 	<-watchDone
 	db, cancel = context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	if err = ledger.FinishTurn(db, t, text, code, w.Policy); err != nil {
-		w.Log.Warn("聊天结果保存失败", "code", "database_unavailable")
+	finish, span := telemetry.Start(db, "chat.finish_turn")
+	if err = ledger.FinishTurn(finish, t, text, code, w.Policy); err != nil {
+		w.Log.WarnContext(finish, "聊天结果保存失败", "code", "database_unavailable")
+		code = "database_unavailable"
 	}
+	telemetry.End(span, err, "database_unavailable")
+	telemetry.Fail(turnSpan, code, "")
 }
 
-func (w Worker) analyzeMemory(ctx context.Context, ledger *store.QQStore, t *store.Turn, files turnFiles) {
+func (w Worker) analyzeMemory(ctx context.Context, ledger turnLedger, t *store.Turn, files turnFiles) {
+	ctx, span := telemetry.Start(ctx, "chat.analyze_memory")
+	defer span.End()
 	// Cap total pre-chat extraction wait so slow memory models never starve the 90s chat reply budget;
 	// any remaining or timed-out jobs are asynchronously completed by background extractLoop workers.
 	memCtx, memStop := context.WithTimeout(ctx, 20*time.Second)
@@ -162,6 +193,7 @@ func (w Worker) analyzeMemory(ctx context.Context, ledger *store.QQStore, t *sto
 	for memCtx.Err() == nil {
 		x, err := ledger.ClaimTurnExtraction(memCtx, "chat-memory:"+t.ID, t, 45*time.Second)
 		if err != nil {
+			telemetry.Fail(span, "claim_extraction_failed", "")
 			return
 		}
 		if x == nil {
@@ -190,6 +222,11 @@ func (w Worker) analyzeMemory(ctx context.Context, ledger *store.QQStore, t *sto
 		err = ledger.CompleteExtraction(db, x, modelErr == nil, modelErr)
 		cancel()
 		if err != nil || modelErr != nil {
+			if err != nil {
+				telemetry.Fail(span, "complete_extraction_failed", "")
+			} else {
+				telemetry.Fail(span, model.Code(modelErr), "")
+			}
 			return
 		}
 	}
@@ -218,6 +255,8 @@ func (w Worker) withImages(ctx context.Context, ledger chatImageStore, t *store.
 	if len(images) == 0 {
 		return input
 	}
+	ctx, span := telemetry.Start(ctx, "chat.prepare_images", attribute.Int("items", len(images)))
+	defer span.End()
 	return w.prepareImages(ctx, t, input, active, images, ledger.KnownChatSticker)
 }
 

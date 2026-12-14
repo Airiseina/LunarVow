@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"lunarvow/internal/telemetry"
 	"strings"
 	"sync"
 	"time"
@@ -16,7 +17,7 @@ import (
 // Generalization is its own critic request, outside transactions. Only style
 // observations cross this boundary: no Q&A, actors, group IDs or persona data.
 // Up to 2 ready keys run concurrently under one watermark fence.
-func (s *RSI) generalize(ctx context.Context, source string, now time.Time) (bool, error) {
+func (s *RSI) generalize(ctx context.Context, source string, now time.Time) (advanced bool, batchErr error) {
 	if s.Generalize == nil {
 		return false, nil
 	}
@@ -88,6 +89,8 @@ func (s *RSI) generalize(ctx context.Context, source string, now time.Time) (boo
 	if err = tx.Commit(work); err != nil {
 		return false, err
 	}
+	work, span := startRSIBatch(work, "rsi.generalize_style", len(items))
+	defer func() { telemetry.End(span, batchErr, "rsi_generalization_failed") }()
 	active := func(c context.Context) bool { return s.batchActive(c, source, fence) }
 	var wg sync.WaitGroup
 	for i := range items {

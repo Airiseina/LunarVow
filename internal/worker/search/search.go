@@ -11,6 +11,8 @@ import (
 	"reflect"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"lunarvow/internal/telemetry"
 	"trpc.group/trpc-go/trpc-agent-go/graph"
 
 	"lunarvow/internal/task"
@@ -23,7 +25,15 @@ type Brave struct {
 	BaseURL string
 }
 
-func (b Brave) Search(ctx context.Context, query string) ([]task.Hit, error) {
+func (b Brave) Search(ctx context.Context, query string) (result []task.Hit, searchErr error) {
+	ctx, span := telemetry.Start(ctx, "search.brave", attribute.String("engine", "brave"))
+	defer func() {
+		span.SetAttributes(attribute.Int("hits", len(result)))
+		if searchErr != nil {
+			telemetry.Fail(span, "brave_failed", searchErr.Error())
+		}
+		span.End()
+	}()
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	base := b.BaseURL
@@ -41,7 +51,7 @@ func (b Brave) Search(ctx context.Context, query string) ([]task.Hit, error) {
 	u.RawQuery = params.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("Brave 请求无效")
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-Subscription-Token", b.Key)
@@ -50,6 +60,7 @@ func (b Brave) Search(ctx context.Context, query string) ([]task.Hit, error) {
 		return nil, requestError(ctx, "Brave", err)
 	}
 	defer res.Body.Close()
+	span.SetAttributes(attribute.Int("http.status_code", res.StatusCode))
 	if res.StatusCode != http.StatusOK {
 		return nil, statusError("Brave", res.StatusCode)
 	}

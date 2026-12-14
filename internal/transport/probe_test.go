@@ -23,7 +23,7 @@ func (*probeLedger) Active(context.Context) (model.Revision, error) { return mod
 func (l *probeLedger) StartCall(context.Context, model.Call) (int64, error) {
 	return int64(l.calls.Add(1)), nil
 }
-func (*probeLedger) FinishCall(context.Context, int64, string, *model.Usage) error { return nil }
+func (*probeLedger) FinishCall(context.Context, int64, model.CallOutcome) error { return nil }
 
 type parallelProbeAdapter struct{ active, max atomic.Int32 }
 

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go.opentelemetry.io/otel/attribute"
+	"lunarvow/internal/telemetry"
 	"strings"
 	"time"
 
@@ -78,6 +80,8 @@ func (s *QQStore) memoryOpening(ctx context.Context, a AccessScope) ([]string, e
 
 // DiagnoseRecall never creates a turn, updates a hit counter, or persists vectors/products.
 func (s *QQStore) DiagnoseRecall(ctx context.Context, a AccessScope, query string) (d RecallDiagnostic, err error) {
+	ctx, span := telemetry.Root(ctx, "admin.recall_diagnose", "admin", attribute.String("thread_id", a.Thread))
+	defer func() { telemetry.End(span, err, "recall_diagnostic_failed") }()
 	if s.Memory.Resolve != nil {
 		services, e := s.Memory.Resolve(ctx)
 		if e != nil {
@@ -85,7 +89,7 @@ func (s *QQStore) DiagnoseRecall(ctx context.Context, a AccessScope, query strin
 		}
 		copy := *s
 		copy.Memory = services
-		return copy.DiagnoseRecall(ctx, a, query)
+		s = &copy
 	}
 	start := time.Now()
 	defer func() { d.DurationMS = float64(time.Since(start).Microseconds()) / 1000 }()

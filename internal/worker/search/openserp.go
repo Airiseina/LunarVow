@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go.opentelemetry.io/otel/attribute"
 	"html"
 	"io"
+	"lunarvow/internal/telemetry"
 	"net"
 	"net/http"
 	"net/url"
@@ -55,7 +57,15 @@ func statusError(source string, status int) error {
 	return fmt.Errorf("%s 返回 HTTP %d", source, status)
 }
 
-func (o OpenSERP) Search(ctx context.Context, query string) ([]task.Hit, error) {
+func (o OpenSERP) Search(ctx context.Context, query string) (result []task.Hit, searchErr error) {
+	ctx, span := telemetry.Start(ctx, "search.openserp")
+	defer func() {
+		span.SetAttributes(attribute.Int("hits", len(result)))
+		if searchErr != nil {
+			telemetry.Fail(span, "openserp_failed", searchErr.Error())
+		}
+		span.End()
+	}()
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	u, err := searchURL(o.BaseURL, "/mega/search")
@@ -67,6 +77,7 @@ func (o OpenSERP) Search(ctx context.Context, query string) ([]task.Hit, error) 
 		engines = "bing,baidu,duckduckgo"
 	}
 	params := u.Query()
+	span.SetAttributes(attribute.String("engines", engines))
 	params.Set("text", query)
 	params.Set("engines", engines)
 	params.Set("limit", "5")
@@ -82,6 +93,7 @@ func (o OpenSERP) Search(ctx context.Context, query string) ([]task.Hit, error) 
 		return nil, requestError(ctx, "OpenSERP", err)
 	}
 	defer res.Body.Close()
+	span.SetAttributes(attribute.Int("http.status_code", res.StatusCode))
 	if res.StatusCode != http.StatusOK {
 		return nil, statusError("OpenSERP", res.StatusCode)
 	}

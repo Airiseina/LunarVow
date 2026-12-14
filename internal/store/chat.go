@@ -19,6 +19,7 @@ import (
 )
 
 type Turn struct {
+	EventIDs                                 []string
 	ID, Thread, Event                        string
 	Message                                  qq.Message
 	Watermark                                int64
@@ -134,8 +135,9 @@ func (s *QQStore) ClaimTurn(ctx context.Context, worker string, allowProactive .
 		t.Thread, t.Event, firstActor, t.Watermark, worker, t.Deadline).Scan(&t.ID); err != nil {
 		return nil, err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE events SET chat_pending=false WHERE source_id=$1 AND thread_id=$2 AND chat_pending
-        AND seq BETWEEN (SELECT seq FROM events WHERE id=$4) AND $3 AND (qq_observed OR kind IN ('qq_dm_open','qq_group_open','qq_schedule_fire'))=$5`, s.SourceID, t.Thread, t.Watermark, t.Event, t.Proactive); err != nil {
+	if err = tx.QueryRow(ctx, `WITH claimed AS (UPDATE events SET chat_pending=false WHERE source_id=$1 AND thread_id=$2 AND chat_pending
+        AND seq BETWEEN (SELECT seq FROM events WHERE id=$4) AND $3 AND (qq_observed OR kind IN ('qq_dm_open','qq_group_open','qq_schedule_fire'))=$5
+        RETURNING id,seq) SELECT array_agg(id::text ORDER BY seq) FROM claimed`, s.SourceID, t.Thread, t.Watermark, t.Event, t.Proactive).Scan(&t.EventIDs); err != nil {
 		return nil, err
 	}
 	return t, tx.Commit(ctx)

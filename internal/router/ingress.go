@@ -7,11 +7,14 @@ import (
 	"reflect"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"trpc.group/trpc-go/trpc-agent-go/graph"
 
 	"lunarvow/internal/napcat"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
+	"lunarvow/internal/telemetry"
 	"lunarvow/internal/workflow"
 )
 
@@ -22,7 +25,15 @@ type envelope struct {
 
 type Ingress struct{ executor *graph.Executor }
 
-func (i *Ingress) Invoke(ctx context.Context, raw json.RawMessage) (bool, error) {
+func (i *Ingress) Invoke(ctx context.Context, raw json.RawMessage) (accepted bool, err error) {
+	var header struct {
+		PostType string `json:"post_type"`
+	}
+	if json.Unmarshal(raw, &header) == nil && header.PostType == "message" {
+		var span oteltrace.Span
+		ctx, span = telemetry.Root(ctx, "qq.ingress", "chat")
+		defer func() { telemetry.End(span, err, "ingress_failed") }()
+	}
 	return workflow.Invoke[json.RawMessage, bool](ctx, i.executor, raw)
 }
 
@@ -40,6 +51,7 @@ func NewIngress(ctx context.Context, ledger *store.QQStore, client *napcat.Clien
 		return "conversation", nil
 	})
 	filtered := func(ctx context.Context, state graph.State) (any, error) {
+		oteltrace.SpanFromContext(ctx).SetAttributes(attribute.String("outcome", "filtered"), attribute.String("filter_reason", state["envelope"].(envelope).Filter))
 		err := ledger.Filter(ctx, state["envelope"].(envelope).Filter)
 		return workflow.Current[json.RawMessage, bool](ctx).Finish(false, err)
 	}

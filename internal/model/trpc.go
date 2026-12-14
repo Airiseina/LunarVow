@@ -3,12 +3,14 @@ package model
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	oai "github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
@@ -17,9 +19,29 @@ import (
 	topenai "trpc.group/trpc-go/trpc-agent-go/model/openai"
 
 	"lunarvow/internal/qq"
+	"lunarvow/internal/trace"
 )
 
 type Provider struct{ BaseURL, Key string }
+
+// DiagnosticError keeps errors.As(..., *Failure) and public error codes stable.
+type DiagnosticError struct {
+	Failure                                 Failure
+	HTTPStatus                              int
+	UpstreamType, UpstreamMsg, FinishReason string
+	ReasoningChars                          int
+	Detail                                  string
+}
+
+func (d DiagnosticError) Unwrap() error { return d.Failure }
+func (d DiagnosticError) Error() string { return d.Failure.Code }
+
+func (d DiagnosticError) wrap(err error) error {
+	if !errors.As(err, &d.Failure) {
+		return err
+	}
+	return d
+}
 
 type TRPC struct {
 	Client    *http.Client
@@ -76,7 +98,7 @@ func (a TRPC) GenerateWithOptions(ctx context.Context, t Target, messages []Mess
 	if client == nil {
 		client = http.DefaultClient
 	}
-	attempt := &providerAttempt{ctx: ctx}
+	attempt := &providerAttempt{ctx: ctx, key: p.Key, messages: messages}
 	cm := topenai.New(t.Model,
 		topenai.WithAPIKey(p.Key),
 		topenai.WithBaseURL(baseURL),
@@ -120,7 +142,7 @@ func (a TRPC) GenerateWithOptions(ctx context.Context, t Target, messages []Mess
 		GenerationConfig: tmodel.GenerationConfig{MaxTokens: &maxTokens, Stream: false, Temperature: sampling.Temperature, PresencePenalty: sampling.PresencePenalty, FrequencyPenalty: sampling.FrequencyPenalty},
 	})
 	if err != nil {
-		return Result{}, classify(ctx, err, 0)
+		return Result{}, attempt.network(err)
 	}
 	var out *tmodel.Response
 	for response := range responses {
@@ -139,17 +161,37 @@ func (a TRPC) GenerateWithOptions(ctx context.Context, t Target, messages []Mess
 		if out.Error.Code != nil {
 			status, _ = strconv.Atoi(*out.Error.Code)
 		}
-		return Result{}, classify(ctx, nil, status)
+		d := DiagnosticError{HTTPStatus: attempt.status, UpstreamType: trace.SafeDiagnostic(out.Error.Type, p.Key, 128),
+			UpstreamMsg: trace.SafeDiagnostic(out.Error.Message, p.Key, 300, attempt.inputs()...)}
+		if status > 0 {
+			d.HTTPStatus = status
+		}
+		d.Detail = trace.SafeText(fmt.Sprintf("HTTP %d embedded error %s: %s", attempt.status, d.UpstreamType, d.UpstreamMsg), 300)
+		return Result{}, d.wrap(classify(ctx, nil, status))
 	}
 	if out == nil || len(out.Choices) == 0 {
-		return Result{}, Failure{Code: "empty_response"}
+		return Result{}, DiagnosticError{Failure: Failure{Code: "empty_response"}, HTTPStatus: attempt.status, Detail: "response has no choices"}
 	}
-	result := Result{Text: out.Choices[0].Message.Content}
+	choice := out.Choices[0]
+	result := Result{Text: choice.Message.Content, HTTPStatus: attempt.status, ReasoningChars: utf8.RuneCountInString(choice.Message.ReasoningContent)}
+	if choice.FinishReason != nil {
+		result.FinishReason = trace.SafeDiagnostic(*choice.FinishReason, p.Key, 64)
+	}
 	if u := out.Usage; u != nil && u.TotalTokens > 0 && u.PromptTokens >= 0 && u.CompletionTokens >= 0 {
 		result.Usage = &Usage{Input: u.PromptTokens, Output: u.CompletionTokens, Total: u.TotalTokens}
 	}
 	if strings.TrimSpace(result.Text) == "" {
-		return Result{Usage: result.Usage}, Failure{Code: "empty_response"}
+		result.Text = ""
+		reason := "empty response"
+		if result.FinishReason == "length" && result.ReasoningChars > 0 {
+			reason = "reasoning exhausted output budget"
+		}
+		if result.FinishReason == "content_filter" {
+			reason = "content filtered"
+		}
+		return result, DiagnosticError{Failure: Failure{Code: "empty_response"}, HTTPStatus: attempt.status,
+			FinishReason: result.FinishReason, ReasoningChars: result.ReasoningChars,
+			Detail: fmt.Sprintf("%s (finish_reason=%s, reasoning_chars=%d)", reason, result.FinishReason, result.ReasoningChars)}
 	}
 	return result, nil
 }
@@ -157,19 +199,46 @@ func (a TRPC) GenerateWithOptions(ctx context.Context, t Target, messages []Mess
 // The model channel flattens SDK errors to strings. Preserve the HTTP status and
 // body-read timeouts for this one request, before the SDK constructs an event.
 type providerAttempt struct {
-	ctx context.Context
-	err error
+	ctx      context.Context
+	err      error
+	key      string
+	status   int
+	messages []Message
+}
+
+func (a *providerAttempt) inputs() []string {
+	var inputs []string
+	for _, m := range a.messages {
+		inputs = append(inputs, m.Text, m.OriginalText)
+	}
+	return inputs
+}
+
+func (a *providerAttempt) network(err error) error {
+	failure := classify(a.ctx, err, 0)
+	var u *url.Error
+	if errors.As(err, &u) {
+		err = u.Err
+	}
+	return DiagnosticError{HTTPStatus: a.status, Detail: trace.SafeDiagnostic(err.Error(), a.key, 300)}.wrap(failure)
 }
 
 func (a *providerAttempt) observe(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
 	resp, err := next(req)
 	switch {
 	case err != nil:
-		a.err = classify(a.ctx, err, 0)
+		a.err = a.network(err)
 	case resp.StatusCode >= 300:
+		kind, message := trace.UpstreamError(resp.Body, a.key, a.inputs()...)
 		resp.Body.Close()
-		a.err = classify(a.ctx, nil, resp.StatusCode)
+		detail := strings.TrimSpace(kind + " " + message)
+		if detail == "" {
+			detail = http.StatusText(resp.StatusCode)
+		}
+		a.err = DiagnosticError{HTTPStatus: resp.StatusCode, UpstreamType: kind, UpstreamMsg: message,
+			Detail: trace.SafeText(detail, 300)}.wrap(classify(a.ctx, nil, resp.StatusCode))
 	default:
+		a.status = resp.StatusCode
 		resp.Body = providerBody{ReadCloser: resp.Body, attempt: a}
 		return resp, nil
 	}
@@ -184,7 +253,7 @@ type providerBody struct {
 func (b providerBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if err != nil && err != io.EOF {
-		b.attempt.err = classify(b.attempt.ctx, err, 0)
+		b.attempt.err = b.attempt.network(err)
 		return n, b.attempt.err
 	}
 	return n, err

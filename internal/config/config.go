@@ -17,6 +17,7 @@ import (
 	"lunarvow/internal/fault"
 	"lunarvow/internal/memory/retriever"
 	"lunarvow/internal/redline"
+	"lunarvow/internal/telemetry"
 )
 
 type Config struct {
@@ -27,15 +28,16 @@ type Config struct {
 	Surf            struct {
 		RSSURLs []string `json:"rss_urls"`
 	} `json:"surf"`
-	QQ      QQ            `json:"qq"`
-	Model   Model         `json:"model"`
-	Storage Storage       `json:"storage"`
-	Search  Search        `json:"search"`
-	Memory  Memory        `json:"memory"`
-	RSI     RSI           `json:"rsi"`
-	Log     Log           `json:"log"`
-	Redline redline.Terms `json:"redline"`
-	dir     string
+	QQ        QQ               `json:"qq"`
+	Model     Model            `json:"model"`
+	Storage   Storage          `json:"storage"`
+	Search    Search           `json:"search"`
+	Memory    Memory           `json:"memory"`
+	RSI       RSI              `json:"rsi"`
+	Log       Log              `json:"log"`
+	Telemetry telemetry.Config `json:"telemetry"`
+	Redline   redline.Terms    `json:"redline"`
+	dir       string
 }
 type Search struct {
 	BraveBaseURL    string `json:"brave_base_url"`
@@ -163,6 +165,8 @@ func Load(path string) (Config, error) {
 	}
 	for name, target := range map[string]*string{
 		"PLUGIN_RUNNER_URL":            &c.PluginRunnerURL,
+		"OTEL_EXPORTER_OTLP_ENDPOINT":  &c.Telemetry.OTLPEndpoint,
+		"OTEL_EXPORTER_OTLP_PROTOCOL":  &c.Telemetry.OTLPProtocol,
 		"STORAGE_SEAWEEDFS_FILER_URL":  &c.Storage.SeaweedFS.FilerURL,
 		"SEARCH_BRAVE_BASE_URL":        &c.Search.BraveBaseURL,
 		"SEARCH_BRAVE_PROXY_URL":       &c.Search.BraveProxyURL,
@@ -298,6 +302,20 @@ func Load(path string) (Config, error) {
 	}
 	if c.Search.BraveProxyURL != "" && !proxyEndpoint(c.Search.BraveProxyURL) {
 		return c, invalid("search.brave_proxy_url requires an http(s) or socks5(h) proxy URL")
+	}
+	if value, ok := os.LookupEnv("LUNARVOW_OTEL_EXPORTER_OTLP_HEADERS"); ok {
+		headers, err := telemetry.ParseHeaders(value)
+		if err != nil {
+			return c, invalid(err.Error())
+		}
+		c.Telemetry.OTLPHeaders = headers
+	}
+	c.Telemetry.OTLPProtocol = strings.ToLower(strings.TrimSpace(c.Telemetry.OTLPProtocol))
+	if c.Telemetry.OTLPProtocol == "" {
+		c.Telemetry.OTLPProtocol = "http"
+	}
+	if err := c.Telemetry.Validate(); err != nil {
+		return c, invalid(err.Error())
 	}
 	c.Log.Level = strings.ToLower(strings.TrimSpace(c.Log.Level))
 	c.Log.Format = strings.ToLower(strings.TrimSpace(c.Log.Format))

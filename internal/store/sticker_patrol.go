@@ -9,8 +9,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"go.opentelemetry.io/otel/attribute"
 	"lunarvow/internal/memory"
 	"lunarvow/internal/model"
+	"lunarvow/internal/telemetry"
 	"lunarvow/internal/worker/sticker"
 )
 
@@ -18,7 +20,7 @@ var stickerPatrolLocks sync.Map
 
 // Manual and automatic schedulers share a mutex scoped to their QQ source.
 // The mutex prevents overlapping paid calls without holding a SQL transaction.
-func (s *QQStore) RunStickerPatrol(ctx context.Context, now time.Time, manual bool) (string, error) {
+func (s *QQStore) RunStickerPatrol(ctx context.Context, now time.Time, manual bool) (report string, patrolErr error) {
 	lock, _ := stickerPatrolLocks.LoadOrStore(s.SourceID, &sync.Mutex{})
 	mu := lock.(*sync.Mutex)
 	if !mu.TryLock() {
@@ -54,6 +56,8 @@ func (s *QQStore) RunStickerPatrol(ctx context.Context, now time.Time, manual bo
 		_, err = s.Pool.Exec(ctx, `UPDATE sticker_global_config SET last_patrol_at=$1`, now)
 		return "暂无可巡视的自动收录表情", err
 	}
+	ctx, span := telemetry.Root(ctx, "scheduler.sticker_patrol", "sticker", attribute.Int("items", len(candidates)), attribute.Bool("manual", manual))
+	defer func() { telemetry.End(span, patrolErr, "sticker_patrol_failed") }()
 	if s.StickerPatrol == nil {
 		return "", fmt.Errorf("未配置表情巡视 summary 模型")
 	}

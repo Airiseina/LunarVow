@@ -2,10 +2,12 @@ package scheduler
 
 import (
 	"context"
+	"go.opentelemetry.io/otel/attribute"
 	"log/slog"
 	"lunarvow/internal/pluginhost"
 	"lunarvow/internal/store"
 	"lunarvow/internal/task"
+	"lunarvow/internal/telemetry"
 	"lunarvow/internal/worker/surf"
 	"time"
 )
@@ -53,12 +55,14 @@ func RunSurf(ctx context.Context, s *store.QQStore, w surf.Worker, log *slog.Log
 			return
 		}
 		items := 2
+		ctx, span := telemetry.Root(ctx, "scheduler.surf", "surf", attribute.Bool("manual", manual), attribute.Int("slot", slot))
+		defer span.End()
 		cfgCtx, cfgStop := context.WithTimeout(ctx, 2*time.Second)
 		if cfg, cfgErr := s.ScheduleConfig(cfgCtx); cfgErr == nil && cfg.SurfItemsPerRun > 0 {
 			items = cfg.SurfItemsPerRun
 		}
 		cfgStop()
-		log.Info("自主上网开始", "manual", manual, "slot", slot, "items", items)
+		log.InfoContext(ctx, "自主上网开始", "manual", manual, "slot", slot, "items", items)
 		work, cancel := context.WithTimeout(ctx, time.Duration(50+max(0, items-2)*5)*time.Second)
 		tags, err := s.SurfTags(work)
 		stage := "material"
@@ -73,11 +77,13 @@ func RunSurf(ctx context.Context, s *store.QQStore, w surf.Worker, log *slog.Log
 		saveErr := s.FinishSurf(save, now, slot, hits, err != nil)
 		finish()
 		if saveErr != nil {
-			log.Warn("自主上网保存延后", "code", "surf_failed", "stage", "save", "reason", failureReason(saveErr))
+			telemetry.Fail(span, "surf_save_failed", "")
+			log.WarnContext(ctx, "自主上网保存延后", "code", "surf_failed", "stage", "save", "reason", failureReason(saveErr))
 			return
 		}
 		if err != nil && ctx.Err() == nil {
-			log.Warn("自主上网本轮结束", "code", "surf_failed", "stage", stage, "reason", failureReason(err))
+			telemetry.Fail(span, "surf_failed", failureReason(err))
+			log.WarnContext(ctx, "自主上网本轮结束", "code", "surf_failed", "stage", stage, "reason", failureReason(err))
 			return
 		}
 
@@ -94,16 +100,17 @@ func RunSurf(ctx context.Context, s *store.QQStore, w surf.Worker, log *slog.Log
 		if len(candidates) > 0 {
 			if signal.TagSticker != nil {
 				if _, e := s.HarvestSurfImages(mediaCtx, "surf", candidates, signal.TagSticker, signal.ReviewAvatar, 6, false); e != nil {
-					log.Warn("上网见闻抓图延后", "code", "surf_media_failed", "reason", e.Error())
+					log.WarnContext(ctx, "上网见闻抓图延后", "code", "surf_media_failed", "reason", e.Error())
 				}
 			} else if signal.ReviewAvatar != nil {
 				if e := s.CollectSurfAvatars(mediaCtx, hits, signal.ReviewAvatar); e != nil {
-					log.Warn("上网头像候选收录延后", "code", "surf_avatar_failed")
+					log.WarnContext(ctx, "上网头像候选收录延后", "code", "surf_avatar_failed")
 				}
 			}
 		}
 		stopMedia()
-		log.Info("自主上网完成", "manual", manual, "hits", len(hits), "plugin_items", added, "candidate_images", len(candidates))
+		span.SetAttributes(attribute.Int("hits", len(hits)), attribute.Int("plugin_items", added))
+		log.InfoContext(ctx, "自主上网完成", "manual", manual, "hits", len(hits), "plugin_items", added, "candidate_images", len(candidates))
 		if (len(hits) > 0 || added > 0) && signal.LifeFeed != nil {
 			signal.LifeFeed()
 		}

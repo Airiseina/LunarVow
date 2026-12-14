@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -9,11 +10,38 @@ import (
 	"testing"
 
 	"lunarvow/internal/task"
+	"lunarvow/internal/telemetry"
 )
 
 type transportFunc func(*http.Request) (*http.Response, error)
 
 func (f transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestSearchFallbackTrace(t *testing.T) {
+	rt, err := telemetry.Setup(t.Context(), telemetry.Config{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Shutdown(t.Context())
+	client := &http.Client{Transport: transportFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Query().Has("q") {
+			return &http.Response{StatusCode: 503, Body: http.NoBody}, nil
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`[{"Title":"Example","URL":"https://example.org","Snippet":"SENTINEL","Engine":"bing"}]`))}, nil
+	})}
+	f, err := NewFlow(t.Context(), &Fallback{Brave: &Brave{Client: client, Key: "SENTINEL"}, OpenSERP: &OpenSERP{Client: client, BaseURL: "http://local"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, root := telemetry.Root(t.Context(), "qq.search", "search")
+	v, err := f.Invoke(ctx, Request{Query: "SENTINEL", Active: func(context.Context) bool { return true }})
+	root.End()
+	d, ok := rt.Projector.Get(root.SpanContext().TraceID().String())
+	raw, _ := json.Marshal(d)
+	if err != nil || v.Hits != 1 || !ok || d.Status != "degraded" || len(d.Spans) != 3 || d.Spans[1].Name != "search.brave" || d.Spans[2].Name != "search.openserp" || strings.Contains(string(raw), "SENTINEL") {
+		t.Fatal("fallback trace", err, v.Hits, d.TraceSummary)
+	}
+}
 
 func TestBraveUsesOnlyPublicQueryAndVettedSources(t *testing.T) {
 	var calls int

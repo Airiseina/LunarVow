@@ -23,7 +23,7 @@ func (*independentCriticLedger) Active(context.Context) (Revision, error) { retu
 func (l *independentCriticLedger) StartCall(context.Context, Call) (int64, error) {
 	return l.next.Add(1), nil
 }
-func (*independentCriticLedger) FinishCall(context.Context, int64, string, *Usage) error { return nil }
+func (*independentCriticLedger) FinishCall(context.Context, int64, CallOutcome) error { return nil }
 
 func TestCriticDoesNotConsumeChatConcurrency(t *testing.T) {
 	ctx, stop := context.WithTimeout(context.Background(), 3*time.Second)

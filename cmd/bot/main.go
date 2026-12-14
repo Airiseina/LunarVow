@@ -30,6 +30,7 @@ import (
 	"lunarvow/internal/storage"
 	"lunarvow/internal/store"
 	"lunarvow/internal/task"
+	"lunarvow/internal/telemetry"
 	"lunarvow/internal/trace"
 	"lunarvow/internal/transport"
 	"lunarvow/internal/worker/search"
@@ -110,8 +111,9 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 			secretValues = append(secretValues, value)
 		}
 	}
-	log = trace.New(os.Stderr, cfg.Log.Level, cfg.Log.Format, ring, secretValues...)
-	slog.SetDefault(log)
+	for _, value := range secretValues {
+		trace.RegisterSecret(value)
+	}
 	providers, defaults, err := modelSettings(cfg, secrets)
 	if err != nil {
 		return err
@@ -137,6 +139,19 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		return err
 	}
 	defer pool.Close()
+	observability, err := telemetry.Setup(ctx, cfg.Telemetry, log)
+	if err != nil {
+		return fault.New(fault.Config, "cannot initialize telemetry")
+	}
+	ring.SetAttachLog(observability.Projector.AttachLog)
+	defer func() {
+		ring.SetAttachLog(nil)
+		flush, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		if err := observability.Shutdown(flush); err != nil {
+			log.Warn("遥测上报未能在停机前完成", "code", "telemetry_shutdown_failed")
+		}
+	}()
 	client := diagnostics.NewClient()
 	defer client.CloseIdleConnections()
 	available := map[string]bool{"mock": true}
@@ -259,6 +274,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		RSI:              rsiService,
 		Personas:         personaStore,
 		Trace:            ring,
+		Executions:       observability.Projector,
 		Console:          &store.Console{Pool: pool, Account: cfg.QQ.AccountID, AdminID: cfg.QQ.AdminID, RSI: rsiService, Memory: mem, Blobs: blobs},
 	}
 	options.HarvestFeedImages = func(c context.Context, feedID int64) (store.SurfImageHarvestReport, error) {

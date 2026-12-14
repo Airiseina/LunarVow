@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go.opentelemetry.io/otel/attribute"
+	"lunarvow/internal/telemetry"
 	"sort"
 	"strings"
 	"sync"
@@ -56,6 +58,8 @@ func reserveForwardSendBudget(ctx context.Context, reserve time.Duration) (conte
 // PullAndForward is a bot-owned operation: it needs pull_read, not the plugin's
 // push_forward grant or scoped token. Push reuses the existing run ledger.
 func (s *ExternalService) PullAndForward(ctx context.Context, id, triggerKind string, options ...PullForwardOptions) (run store.ExternalRun, err error) {
+	ctx, span := telemetry.Root(ctx, "scheduler.plugin_forward", "plugin", attribute.String("plugin_id", id), attribute.String("trigger_kind", triggerKind))
+	defer func() { telemetry.End(span, err, "plugin_forward_failed") }()
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	prepCtx, prepCancel := reserveForwardSendBudget(ctx, 2*time.Minute)

@@ -16,6 +16,7 @@ import (
 	"lunarvow/internal/pluginhost"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
+	"lunarvow/internal/telemetry"
 	"lunarvow/internal/trace"
 	"lunarvow/internal/worker/search"
 	"lunarvow/web"
@@ -29,20 +30,21 @@ type Options struct {
 	TestSurfURL       func(context.Context, string) (store.SurfURLTestReport, error)
 	SendMediaEnabled  bool
 	OneBot            http.Handler
-	QQSummary       func(context.Context) (qq.Summary, error)
-	Models          *ModelAdmin
-	Tasks           *store.Tasks
-	Library         *store.Library
-	Relations       *store.Relations
-	ExternalPlugins *pluginhost.ExternalService
-	PluginStore     *pluginhost.StoreService
-	Plugins         *pluginhost.Service
-	RSI             *store.RSI
-	Personas        *store.Personas
-	Console         *store.Console
-	Trace           *trace.Ring
-	Search          *search.Fallback
-	Push            *ForwardAdmin
+	QQSummary         func(context.Context) (qq.Summary, error)
+	Models            *ModelAdmin
+	Tasks             *store.Tasks
+	Library           *store.Library
+	Relations         *store.Relations
+	ExternalPlugins   *pluginhost.ExternalService
+	PluginStore       *pluginhost.StoreService
+	Plugins           *pluginhost.Service
+	RSI               *store.RSI
+	Personas          *store.Personas
+	Console           *store.Console
+	Trace             *trace.Ring
+	Executions        *telemetry.TraceProjector
+	Search            *search.Fallback
+	Push              *ForwardAdmin
 }
 
 func NewHTTP(status app.StatusService, username, password string, log *slog.Logger, options ...Options) http.Handler {
@@ -66,7 +68,8 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 	router.GET("/", gin.WrapH(web.Frontend()))
 	router.GET("/assets/*path", gin.WrapH(web.Frontend()))
 	api := router.Group("/api/admin", auth.protect, func(c *gin.Context) {
-		if c.Request.URL.Path == "/api/admin/traces/stream" {
+		switch c.Request.URL.Path {
+		case "/api/admin/traces/stream", "/api/admin/executions/stream":
 			c.Next()
 			return
 		}

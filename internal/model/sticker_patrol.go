@@ -32,9 +32,11 @@ func (g *Gateway) PatrolStickers(ctx context.Context, personality string, intere
 		Candidates  []sticker.PatrolCandidate `json:"candidates"`
 	}{personality, interests, candidates})
 	instruction := prompts.StickerPatrol
-	out, err := g.generate(ctx, Call{Lane: "sticker", Revision: r.ID, Role: "summary", Purpose: "memory", Personality: persona.Version, Target: r.Bindings["summary"]}, []Message{{Role: "system", Text: instruction}, {Role: "user", Text: string(input)}}, 1500, 1, 55*time.Second, func(c context.Context) bool { return c.Err() == nil })
-	if err != nil {
-		return nil, err
-	}
-	return sticker.ParsePatrol(out.Text, candidates)
+	var reviews []sticker.PatrolReview
+	_, err = g.generate(ctx, Call{Operation: "sticker.patrol", Lane: "sticker", Revision: r.ID, Role: "summary", Purpose: "memory", Personality: persona.Version, Target: r.Bindings["summary"]}, []Message{{Role: "system", Text: instruction}, {Role: "user", Text: string(input)}}, 1500, 1, 55*time.Second, func(c context.Context) bool { return c.Err() == nil }, func(text string) error {
+		var e error
+		reviews, e = sticker.ParsePatrol(text, candidates)
+		return e
+	})
+	return reviews, err
 }
