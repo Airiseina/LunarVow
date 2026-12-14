@@ -5,7 +5,6 @@ import (
 	"errors"
 	"math"
 	"time"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"lunarvow/internal/memory"
@@ -108,20 +107,6 @@ func topicOverlap(a, b string) float64 {
 		}
 	}
 	return float64(shared) / float64(len(x))
-}
-
-func specificTopicTerms(a, b map[string]bool) bool {
-	han := 0
-	for term := range a {
-		if !b[term] {
-			continue
-		}
-		if term[0] < utf8.RuneSelf {
-			return true
-		}
-		han++
-	}
-	return han >= 2
 }
 
 func (s *QQStore) resolveTopicReference(ctx context.Context, tx pgx.Tx, event, thread, platformID string) (topicReference, error) {

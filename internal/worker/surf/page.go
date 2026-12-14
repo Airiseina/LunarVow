@@ -179,11 +179,6 @@ func DownloadImage(ctx context.Context, raw string) ([]byte, error) {
 	return data, nil
 }
 
-// DownloadMedia downloads a public image suitable for stickers or avatars while preserving GIF/WebP bytes.
-func DownloadMedia(ctx context.Context, raw, referer string) ([]byte, error) {
-	return DownloadMediaWithLimit(ctx, raw, referer, 4<<20)
-}
-
 func DownloadMediaWithLimit(ctx context.Context, raw, referer string, limit int64) ([]byte, error) {
 	if limit <= 0 || limit == 1<<63-1 {
 		return nil, errors.New("invalid image limit")
@@ -235,10 +230,6 @@ func downloadRawImage(ctx context.Context, raw, referer string, maxBytes int64) 
 		return nil, errors.New("image too large")
 	}
 	return data, nil
-}
-
-func ValidateMediaImage(data []byte) error {
-	return validateMediaImage(data, 4<<20)
 }
 
 func validateMediaImage(data []byte, limit int64) error {

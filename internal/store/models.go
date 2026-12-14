@@ -135,10 +135,6 @@ func (s Models) Draft(ctx context.Context, b model.Bindings, actor string) (int6
 	}
 	return id, tx.Commit(ctx)
 }
-func (s Models) MarkProbed(ctx context.Context, id int64) error {
-	_, err := s.Pool.Exec(ctx, `UPDATE model_revisions SET probed_at=now() WHERE id=$1`, id)
-	return err
-}
 func (s Models) Activate(ctx context.Context, id int64, actor string) error {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {

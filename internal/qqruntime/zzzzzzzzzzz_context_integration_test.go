@@ -62,7 +62,7 @@ func TestLookupKeepsPrivateMemoryAndOriginalQuestion(t *testing.T) {
 			hasFact = hasFact || strings.Contains(m.Text, "青色防风风衣")
 		} else if strings.Contains(m.Text, "青色防风风衣") {
 			hasFact = true
-		} else if strings.Contains(m.Text, prompt.Escape(excerpts)) {
+		} else if strings.Contains(m.Text, prompt.EscapeText(excerpts)) {
 			hasSources = true
 		}
 	}

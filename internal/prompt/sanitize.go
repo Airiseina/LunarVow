@@ -10,9 +10,6 @@ func EscapeText(s string) string {
 	return strings.NewReplacer("<", "&lt;", ">", "&gt;").Replace(s)
 }
 
-// Escape retains compatibility for callers embedding element text.
-func Escape(s string) string { return EscapeText(s) }
-
 func cleanAttribute(s string) string {
 	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {

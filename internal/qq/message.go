@@ -212,6 +212,9 @@ func (p Policy) Normalize(raw []byte) (m Message, reason string) {
 		if s.Type == "text" {
 			text.WriteString(s.Data["text"])
 		}
+		if s.Type == "forward" && s.Data["id"] == "" {
+			continue
+		}
 		if s.Type == "file" {
 			text.WriteString(" [文件：" + CleanName(s.Data["name"]) + "] ")
 		}
@@ -294,10 +297,6 @@ func (p Policy) CanSend(kind, group string) bool {
 	return kind == "dm" || kind == "group" && !p.DisabledGroups[group]
 }
 
-func Reply(m Message) (string, map[string]any) {
-	return TextReply(m, FixedReply)
-}
-
 func TextReply(m Message, text string) (string, map[string]any) {
 	segments := []Segment{{Type: "text", Data: map[string]string{"text": text}}}
 	if m.Kind == "group" {
@@ -345,9 +344,10 @@ func ParseSegments(raw json.RawMessage) ([]Segment, error) {
 			s.Data[k] = value
 		}
 		if part.Type == "forward" {
-			s.Data["id"] = ForwardID(s.Data["id"])
-			if s.Data["id"] == "" {
-				continue
+			if id := ForwardID(s.Data["id"]); id != "" {
+				s.Data["id"] = id
+			} else {
+				delete(s.Data, "id")
 			}
 		}
 		result = append(result, s)

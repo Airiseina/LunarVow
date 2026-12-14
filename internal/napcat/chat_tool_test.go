@@ -40,7 +40,7 @@ func TestGetMessageSegments(t *testing.T) {
 				gets.Add(1)
 				switch string(q.Params["message_id"]) {
 				case "-123":
-					data = json.RawMessage(`{"message":[{"type":"image","data":{"url":"https://gchat.qpic.cn/image","file_id":123,"secret":"discard"}},{"type":"forward","data":{"id":"discard"}}]}`)
+					data = json.RawMessage(`{"message":[{"type":"image","data":{"url":"https://gchat.qpic.cn/image","file_id":123,"secret":"discard"}},{"type":"forward","data":{"id":"fwd-1","secret":"discard"}},{"type":"json","data":{"data":"discard"}}]}`)
 				case "124":
 					data = map[string]any{"message": "literal [CQ:image,url=bad]"}
 				default:
@@ -69,7 +69,7 @@ func TestGetMessageSegments(t *testing.T) {
 		t.Fatal("not ready")
 	}
 	segments, err := c.GetMessageSegments(ctx, "-123")
-	if err != nil || len(segments) != 2 || segments[0].Data["file_id"] != "123" || segments[0].Data["secret"] != "" || len(segments[1].Data) != 0 {
+	if err != nil || len(segments) != 3 || segments[0].Data["file_id"] != "123" || segments[0].Data["secret"] != "" || segments[1].Data["id"] != "fwd-1" || segments[1].Data["secret"] != "" || len(segments[2].Data) != 0 {
 		t.Fatal(segments, err)
 	}
 	segments, err = c.GetMessageSegments(ctx, "124")

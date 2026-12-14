@@ -4,7 +4,6 @@ package sticker
 import (
 	"encoding/json"
 	"errors"
-	"lunarvow/internal/prompt"
 	"regexp"
 	"strings"
 	"unicode"
@@ -12,8 +11,6 @@ import (
 
 	"lunarvow/internal/jsonobject"
 )
-
-const VisionPrompt = prompt.Vision
 
 type Vision struct {
 	IsMeme      bool     `json:"is_meme"`

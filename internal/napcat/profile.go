@@ -299,15 +299,6 @@ type QzoneMsgListParams struct {
 	Num       int    `json:"num"`
 }
 
-func (c *Client) GetQzoneMsgList(ctx context.Context, p QzoneMsgListParams, echo string) (QzoneFeeds, error) {
-	raw, e := CallAction(ctx, c, "get_qzone_msg_list", p, echo)
-	var out QzoneFeeds
-	if e == nil {
-		e = json.Unmarshal(raw, &out)
-	}
-	return out, e
-}
-
 func (c *Client) SetQQAvatar(ctx context.Context, p AvatarParams, echo string) error {
 	_, e := CallAction(ctx, c, "set_qq_avatar", p, echo)
 	return e
