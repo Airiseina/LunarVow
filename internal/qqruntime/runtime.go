@@ -206,7 +206,7 @@ func (r Runtime) Run(ctx context.Context) {
 				}
 				return r.Chat.SummarizeLifeFeed(call, input, images, scheduler.ValidateLifeFeed)
 			}
-			scheduler.RunLifeFeed(ctx, store.ExternalPlugins{Pool: r.Pool, SourceID: ledger.SourceID, AdminID: r.AdminID}, summarize, r.Log, r.Signals.LifeFeed)
+			scheduler.RunLifeFeedConcurrent(ctx, store.ExternalPlugins{Pool: r.Pool, SourceID: ledger.SourceID, AdminID: r.AdminID}, summarize, r.Log, r.Chat.RoleConcurrency(), r.Signals.LifeFeed)
 		}()
 		participation := scheduler.Participation{Ledger: ledger, Policy: r.Policy, Client: r.Client, Log: r.Log, GroupWake: r.Signals.Groups}
 		for _, run := range []func(context.Context){participation.Schedules, participation.GroupOpen, participation.CalendarScan, func(c context.Context) {
@@ -225,10 +225,10 @@ func (r Runtime) Run(ctx context.Context) {
 			chatDone = append(chatDone, done)
 			go func() { defer close(done); participation.Friends(ctx) }()
 		}
-		for i := range 2 {
+		for i := range r.Chat.RoleConcurrency() {
 			done := make(chan struct{})
 			chatDone = append(chatDone, done)
-			go func() { defer close(done); r.chatLoop(ctx, ledger, i == 1) }()
+			go func() { defer close(done); r.chatLoop(ctx, ledger, i == 0) }()
 		}
 		// Drain persisted route decisions back to normal chat if lookup was disabled.
 		if r.Lookup != nil {

@@ -120,8 +120,8 @@ func TestAttemptProjectionAndValidation(t *testing.T) {
 		return Result{HTTPStatus: 200, Text: "{INVALID_SENTINEL", Usage: &Usage{Input: 7, Output: 2, Total: 9}}, nil
 	})
 	g := New(l, a, Uniform(Target{Provider: "fixture", Model: "test"}), map[string]bool{"fixture": true})
-	g.memorySlots = make(chan struct{}, 1)
-	g.memorySlots <- struct{}{}
+	g.roleSlots["memory_extract"] = make(chan struct{}, 1)
+	g.roleSlots["memory_extract"] <- struct{}{}
 	done := make(chan error, 1)
 	go func() {
 		_, e := g.AnalyzeMemory(t.Context(), "e1", memory.Input{Text: "我每周末都会去打羽毛球 INPUT_SENTINEL"}, nil)
@@ -132,7 +132,7 @@ func TestAttemptProjectionAndValidation(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	time.Sleep(20 * time.Millisecond)
-	<-g.memorySlots
+	<-g.roleSlots["memory_extract"]
 	if e := <-done; Code(e) != "invalid_memory_decision" {
 		t.Fatal("unexpected result", e)
 	}

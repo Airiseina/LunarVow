@@ -22,14 +22,15 @@ import (
 	"lunarvow/internal/rsi"
 	"lunarvow/internal/task"
 	"lunarvow/internal/telemetry"
+	"lunarvow/internal/worker/digest"
 )
 
 const PersonalityVersion = prompts.DefaultVersion
 const Personality = prompts.DefaultCore
 
-var Roles = []string{"chat", "router", "summary", "memory_extract", "vision", "critic"}
+var Roles = []string{"chat", "router", "summary", "memory_extract", "vision", "critic", "digest"}
 
-func OptionalRole(role string) bool { return role == "vision" || role == "critic" }
+func OptionalRole(role string) bool { return role == "vision" || role == "critic" || role == "digest" }
 
 type Style struct {
 	Revision int64
@@ -139,13 +140,10 @@ type Gateway struct {
 	adapter         Adapter
 	defaults        Bindings
 	providers       map[string]bool
-	slots           chan struct{}
-	criticSlots     chan struct{}
-	memorySlots     chan struct{}
-	profileSlots    chan struct{}
-	qzoneSlots      chan struct{}
-	stickerSlots    chan struct{}
-	pluginSlots     chan struct{}
+	roleSlots       map[string]chan struct{}
+	laneSlots       map[string]map[string]chan struct{}
+	digestWorker    *digest.Worker
+	roleConcurrency int
 	Styles          StyleSource
 	Personas        PersonaSource
 	PublicInterests func(context.Context) ([]string, error)
@@ -193,8 +191,57 @@ func (b Budgets) defaults() Budgets {
 	return b
 }
 
+// Options configures independent role pools. Zero retains five calls per role.
+type Options struct{ RoleConcurrency int }
+
 func New(l Ledger, a Adapter, defaults Bindings, providers map[string]bool) *Gateway {
-	return &Gateway{ledger: l, adapter: a, defaults: defaults, providers: providers, slots: make(chan struct{}, 2), criticSlots: make(chan struct{}, 3), memorySlots: make(chan struct{}, 3), profileSlots: make(chan struct{}, 1), qzoneSlots: make(chan struct{}, 1), stickerSlots: make(chan struct{}, 1), pluginSlots: make(chan struct{}, 3)}
+	g, _ := NewWithOptions(l, a, defaults, providers, Options{})
+	return g
+}
+func NewWithOptions(l Ledger, a Adapter, defaults Bindings, providers map[string]bool, options Options) (*Gateway, error) {
+	n, err := digest.Concurrency(options.RoleConcurrency)
+	if err != nil {
+		return nil, err
+	}
+	worker, err := digest.New(n, digest.QueueCapacity)
+	if err != nil {
+		return nil, err
+	}
+	g := &Gateway{ledger: l, adapter: a, defaults: defaults, providers: providers, roleConcurrency: n, digestWorker: worker,
+		roleSlots: map[string]chan struct{}{}, laneSlots: map[string]map[string]chan struct{}{}}
+	for _, role := range Roles {
+		g.roleSlots[role] = make(chan struct{}, n)
+	}
+	// Low-frequency work retains isolated lanes, separately for each model role.
+	for _, lane := range []string{"profile", "qzone", "sticker"} {
+		g.laneSlots[lane] = map[string]chan struct{}{}
+		for _, role := range Roles {
+			g.laneSlots[lane][role] = make(chan struct{}, 1)
+		}
+	}
+	return g, nil
+}
+func (g *Gateway) RoleConcurrency() int {
+	if g.roleConcurrency == 0 {
+		return digest.DefaultConcurrency
+	}
+	return g.roleConcurrency
+}
+
+// SubmitDigest queues public article/video parsing alongside briefing and life-feed
+// jobs. Callbacks must honor ctx and must not load personal conversation memory.
+func (g *Gateway) SubmitDigest(ctx context.Context, work func(context.Context) (string, error)) (string, error) {
+	return g.digestWorker.Submit(ctx, work)
+}
+func (g *Gateway) Shutdown(ctx context.Context) error { return g.digestWorker.Shutdown(ctx) }
+
+// DigestTarget follows summary for legacy revisions and disabled optional bindings.
+func DigestTarget(bindings Bindings) Target {
+	t := bindings["digest"]
+	if t.Provider == "disabled" || t.Provider == "" || t.Model == "" {
+		return bindings["summary"]
+	}
+	return t
 }
 func Uniform(t Target) Bindings {
 	b := Bindings{}
@@ -267,6 +314,9 @@ func (g *Gateway) Active(ctx context.Context) (Revision, error) {
 			if OptionalRole(role) {
 				if _, ok := r.Bindings[role]; !ok {
 					t := g.defaults[role]
+					if role == "digest" {
+						t = Target{}
+					} // Old revisions follow their own summary binding.
 					if t.Model == "" {
 						t = Target{Provider: "disabled"}
 					}
@@ -508,27 +558,12 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 	if !g.HasProvider(ctx, c.Target.Provider) {
 		return Result{}, Failure{Code: "provider_unavailable"}
 	}
-	slots := g.slots
-	if c.Purpose == "memory" && g.memorySlots != nil {
-		slots = g.memorySlots
-	}
-	if c.Lane == "profile" {
-		slots = g.profileSlots
-	}
-	if c.Lane == "qzone" {
-		slots = g.qzoneSlots
-	}
-	if c.Lane == "sticker" {
-		slots = g.stickerSlots
-	}
-	if c.Lane == "plugin" {
-		slots = g.pluginSlots
+	slots := g.roleSlots[c.Role]
+	if lane := g.laneSlots[c.Lane]; lane != nil {
+		slots = lane[c.Role]
 	}
 	if c.Purpose == "probe" {
 		slots = make(chan struct{}, 1)
-	}
-	if c.Role == "critic" && c.Purpose != "probe" {
-		slots = g.criticSlots
 	}
 	waiting := time.Now()
 	select {

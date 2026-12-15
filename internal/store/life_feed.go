@@ -155,13 +155,6 @@ func (s ExternalPlugins) ClaimLifeFeed(ctx context.Context) (LifeFeed, bool, err
 	if !enabled || count >= limit {
 		return noWork()
 	}
-	var busy bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM bot_life_feeds WHERE state='summarizing')`).Scan(&busy); err != nil {
-		return LifeFeed{}, false, err
-	}
-	if busy {
-		return noWork()
-	}
 	f, err := scanFeed(tx.QueryRow(ctx, `SELECT `+feedColumns+` FROM bot_life_feeds WHERE source_id=$1 AND state='pending' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1`, s.SourceID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return noWork()

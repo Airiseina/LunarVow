@@ -46,7 +46,8 @@
 
 ### 3.1 模型配置、服务商与搜索探测
 - **多服务商**：`GET/POST/DELETE /api/admin/providers` 维护自定义服务商（`base_url` 支持内网 `http://`、`https://` 及 Query 参数；`api_key` 仅返掩码，编辑留空保留原值；活动绑定引用中不可删除）。
-- **8 角色热绑定**：独立绑定 6 个 LLM 角色（`chat`/`router`/`summary`/`memory_extract`/`vision`/`critic`）与 2 个检索角色（`embedding`/`reranker`），保存即写入配置版本与审计并热生效，支持删除非激活的历史版本（保留用量与审计记录）。
+- **9 角色热绑定**：独立绑定 7 个 LLM 角色（`chat`/`router`/`summary`/`memory_extract`/`vision`/`critic`/`digest`）与 2 个检索角色（`embedding`/`reranker`），保存即写入配置版本与审计并热生效，支持删除非激活的历史版本（保留用量与审计记录）。
+- `digest`（内容解析）服务于每日简报与见闻，允许独立绑定服务商；选择“跟随摘要”（disabled）或旧版本未配置时使用 `summary`，仍使用独立队列与并发池，无需迁移。
 - **连通性探测**：`POST /api/admin/models/probe` 按 `(protocol, provider, model, path)` 去重并发探测（Embedding 返回向量维度、Reranker 实测排序，仅作诊断）；`POST /api/admin/search/probe` 并行实测 Brave 与 OpenSERP 连通性、命中数与耗时。
 
 ### 3.2 角色人设

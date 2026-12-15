@@ -10,15 +10,17 @@ LunarVow 是一个面向个人日常使用的**高度拟人化 QQ 聊天机器�
 
 - **普通用户视角**：如同真人好友或群友。Bot 根据语境自然决定是否临时联网查资料、发送应景表情包、阅读当轮发送的 TXT/Markdown 文件、记下私聊或群聊中的口头提醒约定，并记住高好感度好友的偏好与共同经历。普通用户**零控制开关权限**，仅保留本人历史记忆的口头遗忘与隐私收紧权利。
 - **管理员视角（17 页 Vue 3 单二进制管理面板 + 管理员本人非匿名私聊 `/管理` / `/bot` 命令）**：
-  - 掌握负分好友/群聊的唯一解封权限、多套热切换角色人设（内置默认星奈 `sena-v3`）、多 Provider 与 8 角色模型热绑定/探测、通用合并转发推送（`POST /api/admin/push/forward`）、全局知识库管理、表情池配置与低频巡视、高分群双态节奏与主动开场配置、主动私聊配置、L0–L3 记忆检查/只读召回沙盒与 RAPTOR/Graph 运行期热开关、RSI 启停与风格版本回滚、星奈见闻池与条数配额、定时与日程、纯 NapCat 形象与空间开关/熔断恢复、外部插件平台与实时 SSE 链路日志。
+  - 掌握负分好友/群聊的唯一解封权限、多套热切换角色人设（内置默认星奈 `sena-v3`）、多 Provider 与 9 角色模型热绑定/探测、通用合并转发推送（`POST /api/admin/push/forward`）、全局知识库管理、表情池配置与低频巡视、高分群双态节奏与主动开场配置、主动私聊配置、L0–L3 记忆检查/只读召回沙盒与 RAPTOR/Graph 运行期热开关、RSI 启停与风格版本回滚、星奈见闻池与条数配额、定时与日程、纯 NapCat 形象与空间开关/熔断恢复、外部插件平台与实时 SSE 链路日志。
   - 热点简报、本地刷 B 站、追番/听歌采集等外部业务统一作为独立插件容器/进程通过外部插件协议 v2.1 接入，主程序不硬编码具体业务采集器。
 
 ### 1.2 核心技术栈与资源约束
 
+模型普通调用按角色独立限流，默认各 5 并发（`model.role_concurrency` / `LUNARVOW_MODEL_ROLE_CONCURRENCY`：0 使用默认，允许 1..32），QQ 聊天消费协程与之对齐。资料、空间、表情维持各角色独立低频槽，管理探测不等待业务槽。数据库连接池默认 16、允许 1..64；事务只做短状态读写。每日简报和见闻共用 `digest` 独立 64 容量 FIFO 队列，满载等待 context，不丢弃；关闭时停止接收并排空，截止时间取消任务。后续公开文章/视频解析可经 `Gateway.SubmitDigest` 投递同一 Worker，不加载私人聊天记忆。
+
 - **语言、编排与管理端**：Go + [tRPC-Agent-Go](https://github.com/trpc-group/trpc-agent-go)（OpenAI 兼容模型适配与 `StateGraph` 状态图编排）+ Vue 3 / TypeScript / TDesign 单二进制内嵌管理面板（`//go:embed all:dist`，Cookie 会话 + Basic Auth 双认证、写操作统一 CSRF 校验、实时 SSE 链路日志）。
 - **统一数据与轻量配套底座**：PostgreSQL 17（`pgvector` 向量检索、`pg_jieba` + `pg_textsearch` 中文 BM25 全文检索、L0–L3 四层记忆与状态账本）；Compose 默认配套可选的 **SeaweedFS 3.79**（256 MiB，表情与插件媒体对象存储，留空回退 PostgreSQL）与 **OpenSERP**（128 MiB，`--raw` 纯 HTTP 无浏览器备用搜索）。
 - **QQ 协议接入（纯 NapCat 4.18.42）**：[NapCatQQ](https://github.com/NapNeko/NapCatQQ)（OneBot 11 反向 WebSocket `/onebot/v11/ws` 优先，兼容正向 WS；支持固定 `hostname` / `mac_address` 与 512 MiB `shm_size`）。所有聊天收发以及换头像、改个签、自定义在线状态、QQ 空间说说与好友空间互动均直连 NapCat 4.18.42 原生扩展 Action，不依赖 `onebot-qzone` 等第三方桥接。
-- **全远程 API 模型策略（4 核 4G 云端红线）**：**所有 AI 模型一律通过远程 API Key 调用**（支持内网 `http://` 代理与合法 Query 参数），涵盖 6 个 LLM 角色（`chat`、`router`、`summary`、`memory_extract`、`vision`、`critic`）与 2 个检索角色（`embedding`、`reranker`），禁止在云端 Go 服务内引入本地模型权重、Python 推理进程或无头浏览器。
+- **全远程 API 模型策略（4 核 4G 云端红线）**：**所有 AI 模型一律通过远程 API Key 调用**（支持内网 `http://` 代理与合法 Query 参数），涵盖 7 个 LLM 角色（`chat`、`router`、`summary`、`memory_extract`、`vision`、`critic`、`digest`）与 2 个检索角色（`embedding`、`reranker`），禁止在云端 Go 服务内引入本地模型权重、Python 推理进程或无头浏览器。
 
 ---
 
@@ -196,7 +198,7 @@ flowchart TD
 ### 3.4 统一见闻池、自主上网、表情池与纯 NapCat 形象维护
 
 1. **统一热态见闻池（`bot_life_feeds`）与云端大脑总结**：
-   - 外部插件（`life_feed` 授权）与云端自主上网采集的公开原始素材统一异步落入 `bot_life_feeds`（免外部插件配置 LLM API Key）；后台单并发协程每 30 秒（或入库/手动即时唤醒）在事务外调用可选 `vision` 与 `summary`（`purpose=memory`）结合激活人设打分（1–10）并生成客观摘要与第一人称感受。
+   - 外部插件（`life_feed` 授权）与云端自主上网采集的公开原始素材统一异步落入 `bot_life_feeds`（免外部插件配置 LLM API Key）；后台默认 5 个消费者每 30 秒（或入库/手动即时唤醒）领取并持续排空待处理见闻，在事务外经独立内容解析 Worker 调用可选 `vision` 与 `digest`（未绑定/disabled 时跟随 `summary`，`purpose=memory`）结合激活人设打分（1–10）并生成客观摘要与第一人称感受。
    - 达到晋升门槛且具长期价值的条目写入 `user_memories(subject='bot_self', visibility='BOT_PUBLIC', visibility_level='chat_shareable', thread_id=NULL, admin_curated=false)`，不自动污染管理员全局知识库（仅支持管理员在面板手动精选晋升）。
    - 管理员可在面板热调四项见闻条数参数：单次自主上网带回条数（`surf_items_per_run`）、主动发言参考条数（`chat_context_limit`）、形象空间参考条数（`profile_context_limit`）与每日外部见闻主动分享上限（`external_event_daily_limit`）。
 2. **定时自主上网探索（`internal/worker/surf`）**：

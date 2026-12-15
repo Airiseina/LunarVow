@@ -64,8 +64,9 @@ func TestPublicProfilePromptsAndIndependentModelSlots(t *testing.T) {
 		return Result{Text: `{"action":"send_qzone_msg","params":{"content":"听点爵士","images":["image:0","https://invented.invalid/image"]}}`}, nil
 	}), bindings, map[string]bool{"fixture": true})
 	// Saturating chat slots must not stop an isolated public profile decision.
-	g.slots <- struct{}{}
-	g.slots <- struct{}{}
+	for range g.RoleConcurrency() {
+		g.roleSlots["chat"] <- struct{}{}
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	d, e := g.ProfileDecision(ctx, "send_qzone_msg", json.RawMessage(`{}`), profile.Material{Self: []string{"爵士见闻"}, Images: []string{"base64://BASE64_BODY_SENTINEL"}})

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -14,6 +15,7 @@ import (
 	"lunarvow/internal/model"
 	"lunarvow/internal/store"
 	"lunarvow/internal/telemetry"
+	"lunarvow/internal/worker/digest"
 )
 
 type LifeFeedSummary func(context.Context, string, []string) (string, error)
@@ -87,7 +89,14 @@ func parseLifeFeedResult(raw string) (r store.LifeFeedResult, err error) {
 	return r, nil
 }
 
-func ProcessLifeFeed(ctx context.Context, repo store.ExternalPlugins, summarize LifeFeedSummary) (processed bool, runErr error) {
+type LifeFeedRepository interface {
+	ClaimLifeFeed(context.Context) (store.LifeFeed, bool, error)
+	RecentSelfTitles(context.Context) ([]string, error)
+	FinishLifeFeed(context.Context, store.LifeFeed, store.LifeFeedResult, error) error
+	CleanupLifeFeeds(context.Context) error
+}
+
+func ProcessLifeFeed(ctx context.Context, repo LifeFeedRepository, summarize LifeFeedSummary) (processed bool, runErr error) {
 	f, ok, err := repo.ClaimLifeFeed(ctx)
 	if err != nil || !ok {
 		return false, err
@@ -119,18 +128,47 @@ func ProcessLifeFeed(ctx context.Context, repo store.ExternalPlugins, summarize 
 	}
 	return true, nil
 }
-func RunLifeFeed(ctx context.Context, repo store.ExternalPlugins, summarize LifeFeedSummary, log *slog.Logger, wake ...<-chan struct{}) {
+
+// RunLifeFeed retains the original call contract and defaults to five consumers.
+func RunLifeFeed(ctx context.Context, repo LifeFeedRepository, summarize LifeFeedSummary, log *slog.Logger, wake ...<-chan struct{}) {
+	RunLifeFeedConcurrent(ctx, repo, summarize, log, digest.DefaultConcurrency, wake...)
+}
+
+func RunLifeFeedConcurrent(ctx context.Context, repo LifeFeedRepository, summarize LifeFeedSummary, log *slog.Logger, concurrency int, wake ...<-chan struct{}) {
+	n, err := digest.Concurrency(concurrency)
+	if err != nil {
+		log.Error("见闻并发配置无效", "code", "invalid_role_concurrency")
+		return
+	}
 	repeatWake(ctx, 30*time.Second, firstWake(wake), func(bool) {
-		work, cancel := context.WithTimeout(ctx, 120*time.Second)
-		if err := repo.CleanupLifeFeeds(work); err != nil && ctx.Err() == nil {
+		cleanup, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if err := repo.CleanupLifeFeeds(cleanup); err != nil && ctx.Err() == nil {
 			log.Warn("见闻清理延后", "code", "life_feed_cleanup_failed")
 		}
-		_, err := ProcessLifeFeed(work, repo, summarize)
 		cancel()
-		if err != nil && ctx.Err() == nil {
-			var failed lifeFeedFailure
-			_ = errors.As(err, &failed)
-			log.Warn("见闻总结延后", "code", "life_feed_summary_failed", "feed_id", failed.ID, "reason", failureReason(err))
+		var workers sync.WaitGroup
+		for range n {
+			workers.Go(func() {
+				for ctx.Err() == nil {
+					// Each claim commits before any LLM/Blob IO; bound work below the lease.
+					work, cancel := context.WithTimeout(ctx, 120*time.Second)
+					processed, err := ProcessLifeFeed(work, repo, summarize)
+					cancel()
+					if err != nil {
+						if ctx.Err() == nil {
+							var failed lifeFeedFailure
+							_ = errors.As(err, &failed)
+							log.Warn("见闻总结延后", "code", "life_feed_summary_failed", "feed_id", failed.ID, "reason", failureReason(err))
+						}
+						// Retry on the next wake instead of spinning on unavailable APIs.
+						return
+					}
+					if !processed {
+						return
+					}
+				}
+			})
 		}
+		workers.Wait()
 	})
 }

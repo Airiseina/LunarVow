@@ -163,7 +163,17 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	sort.Strings(names)
 	modelStore := store.Models{Pool: pool}
 	providerStore := &store.Providers{Pool: pool, Defaults: providers, Fallback: defaults}
-	gateway := model.New(modelStore, model.TRPC{Providers: providers, Client: client, Source: providerStore}, defaults, available)
+	gateway, err := model.NewWithOptions(modelStore, model.TRPC{Providers: providers, Client: client, Source: providerStore}, defaults, available, model.Options{RoleConcurrency: cfg.Model.RoleConcurrency})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		if err := gateway.Shutdown(shutdown); err != nil {
+			log.Warn("内容解析 Worker 停机超时", "code", "digest_shutdown_timeout")
+		}
+	}()
 	gateway.Budgets = model.Budgets{
 		CriticMaxTokens: cfg.RSI.CriticMaxTokens, CriticTimeout: time.Duration(cfg.RSI.CriticTimeoutSeconds) * time.Second,
 		ChatMaxTokens: cfg.Model.ChatMaxTokens, MemoryExtractMaxTokens: cfg.Model.MemoryExtractMaxTokens,

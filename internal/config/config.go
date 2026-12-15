@@ -18,6 +18,7 @@ import (
 	"lunarvow/internal/memory/retriever"
 	"lunarvow/internal/redline"
 	"lunarvow/internal/telemetry"
+	"lunarvow/internal/worker/digest"
 )
 
 type Config struct {
@@ -108,6 +109,7 @@ type QQ struct {
 	RequestTimeoutSeconds int      `json:"request_timeout_seconds"`
 }
 type Model struct {
+	RoleConcurrency               int     `json:"role_concurrency"`
 	ChatTemperature               float64 `json:"chat_temperature"`
 	ChatPresencePenalty           float64 `json:"chat_presence_penalty"`
 	ChatFrequencyPenalty          float64 `json:"chat_frequency_penalty"`
@@ -131,8 +133,8 @@ func Load(path string) (Config, error) {
 	c := Config{
 		HTTP:     HTTP{Listen: "127.0.0.1:8080"},
 		Admin:    Admin{Username: "admin"},
-		Database: Database{Host: "127.0.0.1", Port: 5432, Name: "lunarvow", User: "lunarvow", SSLMode: "disable", MaxConnections: 8},
-		Model: Model{Mode: "disabled", ChatTemperature: 0.9, ChatMaxTokens: 2048, MemoryExtractMaxTokens: 2048,
+		Database: Database{Host: "127.0.0.1", Port: 5432, Name: "lunarvow", User: "lunarvow", SSLMode: "disable", MaxConnections: 16},
+		Model: Model{Mode: "disabled", RoleConcurrency: 5, ChatTemperature: 0.9, ChatMaxTokens: 2048, MemoryExtractMaxTokens: 2048,
 			MemoryTransformMaxTokens: 4096, MemoryTransformTimeoutSeconds: 45, StickerVisionTimeoutSeconds: 90, RouteMaxTokens: 1024},
 		QQ:  QQ{RequestTimeoutSeconds: 10},
 		Log: Log{Level: "info", Format: "text"},
@@ -211,7 +213,8 @@ func Load(path string) (Config, error) {
 	}
 	for name, target := range map[string]*int{
 		"DB_PORT": &c.Database.Port, "DB_MAX_CONNECTIONS": &c.Database.MaxConnections, "QQ_REQUEST_TIMEOUT_SECONDS": &c.QQ.RequestTimeoutSeconds,
-		"MODEL_CHAT_MAX_TOKENS": &c.Model.ChatMaxTokens, "MODEL_MEMORY_EXTRACT_MAX_TOKENS": &c.Model.MemoryExtractMaxTokens,
+		"MODEL_ROLE_CONCURRENCY": &c.Model.RoleConcurrency,
+		"MODEL_CHAT_MAX_TOKENS":  &c.Model.ChatMaxTokens, "MODEL_MEMORY_EXTRACT_MAX_TOKENS": &c.Model.MemoryExtractMaxTokens,
 		"MODEL_MEMORY_TRANSFORM_MAX_TOKENS": &c.Model.MemoryTransformMaxTokens, "MODEL_MEMORY_TRANSFORM_TIMEOUT_SECONDS": &c.Model.MemoryTransformTimeoutSeconds,
 		"MODEL_STICKER_VISION_TIMEOUT_SECONDS": &c.Model.StickerVisionTimeoutSeconds,
 		"MODEL_ROUTE_MAX_TOKENS":               &c.Model.RouteMaxTokens,
@@ -314,6 +317,11 @@ func Load(path string) (Config, error) {
 	if c.Telemetry.OTLPProtocol == "" {
 		c.Telemetry.OTLPProtocol = "http"
 	}
+	if n, err := digest.Concurrency(c.Model.RoleConcurrency); err != nil {
+		return c, invalid(err.Error())
+	} else {
+		c.Model.RoleConcurrency = n
+	}
 	if err := c.Telemetry.Validate(); err != nil {
 		return c, invalid(err.Error())
 	}
@@ -338,8 +346,8 @@ func (c Config) DatabasePassword() (string, error) {
 		return "", invalid("database.user is required (LUNARVOW_DB_USER)")
 	case c.Database.Port < 1 || c.Database.Port > 65535:
 		return "", invalid("database.port must be between 1 and 65535")
-	case c.Database.MaxConnections < 1 || c.Database.MaxConnections > 8:
-		return "", invalid("database.max_connections must be between 1 and 8")
+	case c.Database.MaxConnections < 1 || c.Database.MaxConnections > 64:
+		return "", invalid("database.max_connections must be between 1 and 64")
 	}
 	switch c.Database.SSLMode {
 	case "disable", "verify-full":

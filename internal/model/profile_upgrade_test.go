@@ -31,8 +31,9 @@ func TestStickerVisionBudgetDefaultsAndOverrides(t *testing.T) {
 		return Result{Text: "可爱"}, nil
 	}), bindings, map[string]bool{"fixture": true})
 	// Saturating chat slots must not block sticker vision on its dedicated lane.
-	g.slots <- struct{}{}
-	g.slots <- struct{}{}
+	for range g.RoleConcurrency() {
+		g.roleSlots["chat"] <- struct{}{}
+	}
 	if _, e := g.StickerTag(t.Context(), "base64://fixture", func(context.Context) bool { return true }); e != nil || calls != 1 {
 		t.Fatal(e, calls)
 	}
