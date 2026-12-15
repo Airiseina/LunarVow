@@ -31,7 +31,7 @@
 | `/#/stickers` 表情收藏 | `GET /api/admin/stickers`、`GET /api/admin/stickers/:id/image`、`POST /api/admin/stickers/config`、`/upload`、`/update`、`/scope` |
 | `/#/rsi` 回复改进 | `GET/POST /api/admin/rsi`：启停总开关、评判记录、规则发布/回滚与快评覆写 |
 | `/#/tasks` 后台任务 | `GET /api/admin/tasks`、`/triggers`，`POST /api/admin/triggers`、`/tasks/:id/cancel` |
-| `/#/plugins` 插件管理 | `GET/POST /api/admin/plugins`、`GET /plugins/:id`、`/commands`、`/runs`、`PUT /plugins/:id/config`、`/capabilities`、`/schedule`、`POST /token`、`/pull-forward`、`/actions/:actionId`、`POST/DELETE /recipients` 及插件商店 `/plugin-store/*` |
+| `/#/plugins` 插件管理 | `GET/POST /api/admin/plugins`、`GET /plugins/:id`、`/commands`、`/runs`、`PUT /plugins/:id/config`、`/capabilities`、`/schedule`、`POST /token`、`/actions/:actionId`、`POST/DELETE /recipients` 及插件商店 `/plugin-store/*` |
 | `/#/life-feeds` 星奈见闻 | `GET /api/admin/life-feeds`、`PUT /api/admin/life-feeds/config`、`POST /api/admin/life-feeds/summarize-now`、`POST /api/admin/life-feeds/:id/:action` |
 | `/#/schedules` 定时与日程 | `GET/POST /api/admin/schedules`、`POST /schedules/:id/:action`、`/schedules/config`、`/schedules/surf-now`、`POST /api/admin/groups/open-config` |
 | `/#/profile` 形象与空间 | `GET /api/admin/profile`、`PUT /profile/config`、`POST /profile/test`、`POST /profile/breakers/:module/reset`、`GET/POST /profile/assets`、`DELETE /profile/assets/:id`、`POST /profile/assets/cleanup`、`GET /profile/assets/:id/image` |
@@ -69,7 +69,7 @@
 - **先审后存、硬删除与手工豁免**：自动候选经内存清洗与单次 Vision 鉴图达标后才落盘 PG/SeaweedFS；未通过记 30 天拒收指纹；管理员上传或私聊引用收藏豁免自动淘汰；删除执行硬删除并在事务外回收无引用对象。
 
 ### 3.6 外部插件、星奈见闻、定时与日程、形象与空间
-- **外部插件管理**：内置「已安装插件」与「插件商店」双 Tab，支持接入 `pull`/`http` 插件、通过伴生 `plugin-runner` 一键安装/升级云端托管插件、签发/轮换一次性 Scoped Token、勾选管理员实授能力（`pull_read` / `push_forward` / `life_feed` / `profile_write` / `chat_tool`）、渲染动态配置表单（支持分组折叠、多选芯片组、排序与字段级标红 `field_errors`）、查看 15 行脱敏心跳日志、命令队列与推送历史；HTTP 插件支持主程序手动拉取并推送 QQ 合并转发（`POST /api/admin/plugins/:id/pull-forward`）以及北京时间每日最多 6 个时间点的定时自动拉取转发（`PUT /api/admin/plugins/:id/schedule`，热生效，详见 [plugin-protocol.md](plugin-protocol.md)）。
+- **外部插件管理**：内置「已安装插件」与「插件商店」双 Tab，支持接入 `pull`/`http` 插件、通过伴生 `plugin-runner` 一键安装/升级云端托管插件、签发/轮换一次性 Scoped Token、勾选管理员实授能力（`llm_digest` / `pull_read` / `push_forward` / `life_feed` / `profile_write` / `chat_tool`）、渲染动态配置表单（支持分组折叠、多选芯片组、排序与字段级标红 `field_errors`）、查看 15 行脱敏心跳日志、命令队列与推送历史；声明了 actions 的插件可配置「定时触发动作」：启用、选择动作、最多6个北京时间时间点与可选JSON对象参数，保存到 `PUT /api/admin/plugins/:id/schedule` 并热生效。`pull_read`供自主上网拉取素材；`llm_digest`允许插件调用宿主无状态解析模型；`push_forward`允许所有运行时主动推送QQ图文卡片。托管插件自动注入Scoped回连凭据，Token轮换后自动更新Runner并重启运行中进程，失败时面板展示warning；容器插件使用生成Compose中的回连配置。详见 [plugin-protocol.md](plugin-protocol.md)。
 - **星奈见闻**（`/#/life-feeds`）：展示最近 100 条来自插件或自主上网的见闻、兴趣分、标签、摘要与第一人称感受，支持立即总结（`POST /api/admin/life-feeds/summarize-now`）、重新总结、丢弃及手动精选至全局知识库。配置卡片热调：
   - `enabled`（收集总开关，默认开启）
   - `promote_threshold`（记忆晋升分数，1–10，默认 7）

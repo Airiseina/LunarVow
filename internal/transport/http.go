@@ -90,7 +90,7 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 			timeout = 90 * time.Second
 			_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(timeout))
 		}
-		if strings.HasPrefix(c.Request.URL.Path, "/api/admin/plugins/") && (strings.HasSuffix(c.Request.URL.Path, "/pull-forward") || strings.Contains(c.Request.URL.Path, "/actions/")) {
+		if strings.HasPrefix(c.Request.URL.Path, "/api/admin/plugins/") && strings.Contains(c.Request.URL.Path, "/actions/") {
 			timeout = 10 * time.Minute
 			_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(timeout))
 		}

@@ -25,6 +25,8 @@ type Entrypoint struct {
 	Env    map[string]string `json:"env" yaml:"env"`
 }
 type InstallRequest struct {
+	BotBaseURL    string     `json:"bot_base_url,omitempty"`
+	PluginToken   string     `json:"plugin_token,omitempty"`
 	Version       string     `json:"version"`
 	ArtifactURL   string     `json:"artifact_url"`
 	DownloadProxy string     `json:"download_proxy"`

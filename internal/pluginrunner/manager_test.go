@@ -32,6 +32,7 @@ func TestRunnerHelperProcess(t *testing.T) {
 	}
 	token := os.Getenv("PLUGIN_SERVER_BEARER_TOKEN")
 	fmt.Println("Bearer " + token)
+	fmt.Println(os.Getenv("LUNARVOW_PLUGIN_TOKEN"))
 	fmt.Println("-----BEGIN PRIVATE KEY-----\nprivate-material\n-----END PRIVATE KEY-----")
 	mux := http.NewServeMux()
 	mux.HandleFunc("/manifest", func(w http.ResponseWriter, r *http.Request) {
@@ -54,6 +55,9 @@ func TestRunnerHelperProcess(t *testing.T) {
 	mux.HandleFunc("/echo", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Auth", r.Header.Get("Authorization"))
 		w.Write([]byte(r.Method + ":" + r.URL.RawQuery))
+	})
+	mux.HandleFunc("/callback-env", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(CallbackRequest{BotBaseURL: os.Getenv("LUNARVOW_BASE_URL"), PluginToken: os.Getenv("LUNARVOW_PLUGIN_TOKEN")})
 	})
 	mux.HandleFunc("/binary-tail", func(w http.ResponseWriter, r *http.Request) {
 		path, err := os.Executable()

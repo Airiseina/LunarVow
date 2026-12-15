@@ -22,11 +22,12 @@ import (
 )
 
 type Config struct {
-	PluginRunnerURL string   `json:"plugin_runner_url"`
-	HTTP            HTTP     `json:"http"`
-	Admin           Admin    `json:"admin"`
-	Database        Database `json:"database"`
-	Surf            struct {
+	PluginRunnerURL   string   `json:"plugin_runner_url"`
+	PluginCallbackURL string   `json:"plugin_callback_url"`
+	HTTP              HTTP     `json:"http"`
+	Admin             Admin    `json:"admin"`
+	Database          Database `json:"database"`
+	Surf              struct {
 		RSSURLs []string `json:"rss_urls"`
 	} `json:"surf"`
 	QQ        QQ               `json:"qq"`
@@ -167,6 +168,7 @@ func Load(path string) (Config, error) {
 	}
 	for name, target := range map[string]*string{
 		"PLUGIN_RUNNER_URL":            &c.PluginRunnerURL,
+		"PLUGIN_CALLBACK_URL":          &c.PluginCallbackURL,
 		"OTEL_EXPORTER_OTLP_ENDPOINT":  &c.Telemetry.OTLPEndpoint,
 		"OTEL_EXPORTER_OTLP_PROTOCOL":  &c.Telemetry.OTLPProtocol,
 		"STORAGE_SEAWEEDFS_FILER_URL":  &c.Storage.SeaweedFS.FilerURL,
@@ -298,7 +300,7 @@ func Load(path string) (Config, error) {
 	if (c.RSI.CriticProvider != "" && c.RSI.CriticProvider != "disabled" && c.RSI.CriticModel == "") || len(c.RSI.CriticModel) > 128 {
 		return c, invalid("rsi.critic_model is required for a configured critic provider (maximum 128 bytes)")
 	}
-	for name, value := range map[string]string{"plugin_runner_url": c.PluginRunnerURL, "storage.seaweedfs.filer_url": c.Storage.SeaweedFS.FilerURL, "storage.seaweedfs.napcat_url": c.Storage.SeaweedFS.NapCatURL, "search.brave_base_url": c.Search.BraveBaseURL, "search.openserp_url": c.Search.OpenSERPURL} {
+	for name, value := range map[string]string{"plugin_callback_url": c.PluginCallbackURL, "plugin_runner_url": c.PluginRunnerURL, "storage.seaweedfs.filer_url": c.Storage.SeaweedFS.FilerURL, "storage.seaweedfs.napcat_url": c.Storage.SeaweedFS.NapCatURL, "search.brave_base_url": c.Search.BraveBaseURL, "search.openserp_url": c.Search.OpenSERPURL} {
 		if value != "" && !endpoint(value) {
 			return c, invalid(name + " requires an HTTP(S) URL")
 		}

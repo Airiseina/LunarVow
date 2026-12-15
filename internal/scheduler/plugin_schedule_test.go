@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"lunarvow/internal/pluginhost"
 	"lunarvow/internal/store"
 	"testing"
 	"testing/synctest"
@@ -27,21 +26,21 @@ func (f *scheduledPluginFake) ClaimDuePluginSchedules(ctx context.Context, _ tim
 		f.cancel()
 		return nil, nil
 	}
-	return []store.DuePluginSchedule{{PluginID: "bad", Options: store.PluginForwardOptions{MaxItems: 12, DedupHours: 6}}, {PluginID: "good", Options: store.PluginForwardOptions{MaxItems: 12, DedupHours: 6}}}, nil
+	return []store.DuePluginSchedule{{PluginID: "bad", Options: store.PluginScheduleOptions{ActionID: "custom"}}, {PluginID: "good", Options: store.PluginScheduleOptions{ActionID: "custom"}}}, nil
 }
-func (f *scheduledPluginFake) PullAndForward(ctx context.Context, id, kind string, opts ...pluginhost.PullForwardOptions) (store.ExternalRun, error) {
+func (f *scheduledPluginFake) TriggerScheduledAction(ctx context.Context, id, kind string, opts store.PluginScheduleOptions) (int64, error) {
 	if f.claimCtx.Err() == nil {
 		f.t.Error("claim context not released before remote work")
 	}
 	d, ok := ctx.Deadline()
-	if !ok || time.Until(d) != 10*time.Minute || kind != "scheduled" || len(opts) != 1 || opts[0].MaxItems != 12 {
+	if !ok || time.Until(d) != 10*time.Minute || opts.ActionID != "custom" {
 		f.t.Error(kind, opts, time.Until(d))
 	}
 	f.calls = append(f.calls, id)
 	if id == "bad" {
-		return store.ExternalRun{ID: 1, State: "failed"}, errors.New("fixture failure")
+		return 1, errors.New("fixture failure")
 	}
-	return store.ExternalRun{ID: 2, State: "completed"}, nil
+	return 2, nil
 }
 func TestPluginSchedulePollsAndContinuesAfterFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

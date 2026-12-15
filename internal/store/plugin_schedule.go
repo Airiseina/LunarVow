@@ -4,22 +4,22 @@ import (
 	"context"
 	"encoding/json"
 	"sort"
+	"strings"
 	"time"
 )
 
-type PluginForwardOptions struct {
-	MaxItems   int      `json:"max_items,omitempty"`
-	Topics     []string `json:"topics"`
-	DedupHours int      `json:"dedup_hours,omitempty"`
+type PluginScheduleOptions struct {
+	ActionID string          `json:"action_id"`
+	Payload  json.RawMessage `json:"payload,omitempty"`
 }
 type PluginSchedule struct {
-	ScheduleEnabled bool                 `json:"schedule_enabled"`
-	ScheduleTimes   []string             `json:"schedule_times"`
-	ScheduleOptions PluginForwardOptions `json:"schedule_options"`
+	ScheduleEnabled bool                  `json:"schedule_enabled"`
+	ScheduleTimes   []string              `json:"schedule_times"`
+	ScheduleOptions PluginScheduleOptions `json:"schedule_options"`
 }
 type DuePluginSchedule struct {
 	PluginID string
-	Options  PluginForwardOptions
+	Options  PluginScheduleOptions
 	Slot     string
 }
 
@@ -41,17 +41,15 @@ func normalizePluginSchedule(s PluginSchedule) (PluginSchedule, error) {
 	}
 	sort.Strings(times)
 	s.ScheduleTimes = times
-	if s.ScheduleOptions.MaxItems == 0 {
-		s.ScheduleOptions.MaxItems = 10
+	s.ScheduleOptions.ActionID = strings.TrimSpace(s.ScheduleOptions.ActionID)
+	if s.ScheduleOptions.ActionID == "" {
+		s.ScheduleOptions.ActionID = "run_now"
 	}
-	if s.ScheduleOptions.MaxItems < 3 || s.ScheduleOptions.MaxItems > 20 {
-		return s, InputError("定时转发条数须为3–20")
-	}
-	if s.ScheduleOptions.DedupHours == 0 {
-		s.ScheduleOptions.DedupHours = 24
-	}
-	if s.ScheduleOptions.DedupHours < -1 || s.ScheduleOptions.DedupHours > int((1<<63-1)/int64(time.Hour)) {
-		return s, InputError("去重小时数须为正整数或-1（不去重）")
+	if len(s.ScheduleOptions.Payload) > 0 {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(s.ScheduleOptions.Payload, &obj) != nil || obj == nil {
+			return s, InputError("定时动作 payload 须为 JSON 对象")
+		}
 	}
 	return s, nil
 }
@@ -64,9 +62,9 @@ func (s ExternalPlugins) SavePluginSchedule(ctx context.Context, id string, in P
 	if e != nil {
 		return e
 	}
-	tag, e := s.Pool.Exec(ctx, `UPDATE external_plugins SET schedule_enabled=$2,schedule_times=$3,schedule_options=$4,updated_at=now() WHERE plugin_id=$1 AND mode='http'`, id, in.ScheduleEnabled, in.ScheduleTimes, raw)
+	tag, e := s.Pool.Exec(ctx, `UPDATE external_plugins SET schedule_enabled=$2,schedule_times=$3,schedule_options=$4,updated_at=now() WHERE plugin_id=$1 AND (NOT $2 OR EXISTS (SELECT 1 FROM jsonb_array_elements(actions) a WHERE a->>'id'=$5))`, id, in.ScheduleEnabled, in.ScheduleTimes, raw, in.ScheduleOptions.ActionID)
 	if e == nil && tag.RowsAffected() == 0 {
-		return InputError("仅支持为已接入的 HTTP 插件设置定时")
+		return InputError("插件不存在或未声明所选动作")
 	}
 	return e
 }
@@ -78,7 +76,7 @@ func (s ExternalPlugins) ClaimDuePluginSchedules(ctx context.Context, now time.T
 		return nil, e
 	}
 	defer tx.Rollback(ctx)
-	rows, e := tx.Query(ctx, `WITH due AS(SELECT plugin_id FROM external_plugins WHERE mode='http' AND enabled AND granted_capabilities ? 'pull_read' AND schedule_enabled AND $1=ANY(schedule_times) AND last_scheduled_slot<>$2 FOR UPDATE SKIP LOCKED) UPDATE external_plugins p SET last_scheduled_slot=$2 FROM due WHERE p.plugin_id=due.plugin_id RETURNING p.plugin_id,p.schedule_options,p.last_scheduled_slot`, local.Format("15:04"), slot)
+	rows, e := tx.Query(ctx, `WITH due AS(SELECT plugin_id FROM external_plugins WHERE enabled AND schedule_enabled AND $1=ANY(schedule_times) AND last_scheduled_slot<>$2 FOR UPDATE SKIP LOCKED) UPDATE external_plugins p SET last_scheduled_slot=$2 FROM due WHERE p.plugin_id=due.plugin_id RETURNING p.plugin_id,p.schedule_options,p.last_scheduled_slot`, local.Format("15:04"), slot)
 	if e != nil {
 		return nil, e
 	}

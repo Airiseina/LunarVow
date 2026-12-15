@@ -75,7 +75,22 @@ func registerPluginPlatformAdmin(admin *gin.RouterGroup, s *pluginhost.ExternalS
 			return
 		}
 		token, err := repo.RotatePluginToken(c.Request.Context(), c.Param("id"))
-		pluginResult(c, gin.H{"plugin_id": c.Param("id"), "plugin_token": token}, err)
+		if err != nil {
+			pluginResult(c, nil, err)
+			return
+		}
+		trace.RegisterSecret(token)
+		warning := ""
+		p, readErr := repo.Plugin(c.Request.Context(), c.Param("id"))
+		if readErr != nil {
+			warning = "Token 已轮换，但无法读取插件状态，请检查回连配置"
+		} else if p.ManagedByRunner && s.Runner.Configured() {
+			botURL := s.PluginCallbackURL("")
+			if updateErr := s.Runner.UpdateCallback(c.Request.Context(), p.PluginID, botURL, token); updateErr != nil {
+				warning = "Token 已轮换，但 Runner 回连更新失败，请重试轮换 Token"
+			}
+		}
+		pluginResult(c, gin.H{"plugin_id": c.Param("id"), "plugin_token": token, "warning": warning}, nil)
 	})
 	admin.PUT("/plugins/:id/config", func(c *gin.Context) {
 		var values map[string]any
@@ -96,16 +111,6 @@ func registerPluginPlatformAdmin(admin *gin.RouterGroup, s *pluginhost.ExternalS
 			return
 		}
 		pluginResult(c, gin.H{"saved": true}, s.SavePluginSchedule(c.Request.Context(), c.Param("id"), in))
-	})
-	admin.POST("/plugins/:id/pull-forward", func(c *gin.Context) {
-		var opts pluginhost.PullForwardOptions
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)
-		if err := json.NewDecoder(c.Request.Body).Decode(&opts); err != nil && !errors.Is(err, io.EOF) {
-			c.JSON(400, gin.H{"error": "推送参数无效"})
-			return
-		}
-		run, err := s.PullAndForward(c.Request.Context(), c.Param("id"), "manual", opts)
-		pluginResult(c, gin.H{"run": run}, err)
 	})
 	admin.POST("/plugins/:id/actions/:actionId", func(c *gin.Context) {
 		var payload json.RawMessage
@@ -130,6 +135,9 @@ func registerScopedPluginAPI(router *gin.Engine, s *pluginhost.ExternalService, 
 		timeout := 20 * time.Second
 		if c.Request.URL.Path == "/api/plugins/v1/push" {
 			timeout = 55 * time.Second
+		}
+		if c.Request.URL.Path == "/api/plugins/v1/digest" {
+			timeout = 185 * time.Second
 		}
 		ctx, stop := context.WithTimeout(c.Request.Context(), timeout)
 		defer stop()
@@ -161,6 +169,7 @@ func registerScopedPluginAPI(router *gin.Engine, s *pluginhost.ExternalService, 
 			return
 		}
 		c.Set("granted_capabilities", p.GrantedCapabilities)
+		c.Set("plugin_enabled", p.Enabled)
 		c.Set("plugin_id", id)
 		c.Set("plugin_repo", repo)
 		c.Next()
@@ -222,6 +231,29 @@ func registerScopedPluginAPI(router *gin.Engine, s *pluginhost.ExternalService, 
 		}
 		repo := c.MustGet("plugin_repo").(pluginhost.PlatformRepository)
 		pluginResult(c, gin.H{"saved": true}, repo.FinishPluginCommand(c.Request.Context(), id(c), cid, in.State, in.Result))
+	})
+	api.POST("/digest", func(c *gin.Context) {
+		if !requireCap(c, "llm_digest") {
+			return
+		}
+		if !c.GetBool("plugin_enabled") {
+			pluginResult(c, nil, store.ErrPluginDisabled)
+			return
+		}
+		_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(190 * time.Second))
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 256<<10)
+		var in pluginhost.PluginDigestRequest
+		raw, readErr := io.ReadAll(c.Request.Body)
+		if readErr != nil || json.Unmarshal(raw, &in) != nil {
+			c.JSON(400, gin.H{"error": "解析请求无效或超过 256 KiB"})
+			return
+		}
+		if s.Digest == nil {
+			c.JSON(503, gin.H{"error": "宿主解析模型不可用"})
+			return
+		}
+		out, err := s.Digest(c.Request.Context(), in)
+		pluginResult(c, out, err)
 	})
 	api.POST("/push", func(c *gin.Context) {
 		if !requireCap(c, "push_forward") {

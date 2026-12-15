@@ -318,7 +318,7 @@ func (s *ExternalService) httpPlugin(ctx context.Context, base, token, method, p
 	if token != "" {
 		trace.RegisterSecret(token)
 	}
-	if strings.HasPrefix(path, "chat-tools/") {
+	if strings.HasPrefix(path, "chat-tools/") || strings.HasPrefix(path, "actions/") || path == "pull" {
 		// Retain the configured transport but let this call's context own its deadline.
 		copyClient := *client
 		copyClient.Timeout = 0
@@ -375,7 +375,7 @@ func (s *ExternalService) httpPlugin(ctx context.Context, base, token, method, p
 func ValidateCapabilities(caps []string) error {
 	for _, v := range caps {
 		switch v {
-		case "push_forward", "life_feed", "profile_write", "chat_tool", "pull_read":
+		case "push_forward", "life_feed", "profile_write", "chat_tool", "pull_read", "llm_digest":
 		default:
 			return store.InputError("未知能力：" + v)
 		}

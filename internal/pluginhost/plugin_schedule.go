@@ -2,9 +2,31 @@ package pluginhost
 
 import (
 	"context"
+	"encoding/json"
 	"lunarvow/internal/store"
+	"strings"
 	"time"
 )
+
+func (s *ExternalService) TriggerScheduledAction(ctx context.Context, id, slot string, opts store.PluginScheduleOptions) (int64, error) {
+	action := strings.TrimSpace(opts.ActionID)
+	if action == "" {
+		action = "run_now"
+	}
+	payload := map[string]json.RawMessage{}
+	if len(opts.Payload) > 0 {
+		if json.Unmarshal(opts.Payload, &payload) != nil || payload == nil {
+			return 0, store.InputError("定时动作 payload 须为 JSON 对象")
+		}
+	}
+	payload["trigger_kind"] = json.RawMessage(`"scheduled"`)
+	payload["slot"], _ = json.Marshal(slot)
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return 0, err
+	}
+	return s.PluginAction(ctx, id, action, raw)
+}
 
 type pluginScheduleRepository interface {
 	SavePluginSchedule(context.Context, string, store.PluginSchedule) error

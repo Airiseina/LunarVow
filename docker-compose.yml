@@ -16,6 +16,7 @@ services:
     environment:
       LUNARVOW_HTTP_LISTEN: 0.0.0.0:8080
       LUNARVOW_DB_HOST: postgres
+      LUNARVOW_PLUGIN_CALLBACK_URL: "${LUNARVOW_PLUGIN_CALLBACK_URL:-http://bot:8080}"
       LUNARVOW_PLUGIN_RUNNER_URL: "${LUNARVOW_PLUGIN_RUNNER_URL:-http://plugin-runner:8099}"
       LUNARVOW_PLUGIN_RUNNER_TOKEN: "${LUNARVOW_PLUGIN_RUNNER_TOKEN:-}"
       # 这两个值只给对应的服务使用。

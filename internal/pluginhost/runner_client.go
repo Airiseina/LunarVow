@@ -24,6 +24,10 @@ type RunnerClient struct {
 }
 
 func (r *RunnerClient) Configured() bool { return r != nil && r.BaseURL != "" && r.Token != "" }
+func (r *RunnerClient) UpdateCallback(ctx context.Context, id, botURL, token string) error {
+	trace.RegisterSecret(token)
+	return r.call(ctx, "POST", "runner/v1/plugins/"+url.PathEscape(id)+"/callback", pluginrunner.CallbackRequest{BotBaseURL: botURL, PluginToken: token}, nil)
+}
 func (r *RunnerClient) call(ctx context.Context, method, path string, in, out any) error {
 	if !r.Configured() {
 		return ErrRunnerUnavailable

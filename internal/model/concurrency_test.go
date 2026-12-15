@@ -93,7 +93,7 @@ func TestDigestBindingsAndBothQueuedEntryPoints(t *testing.T) {
 			if !OptionalRole("digest") || !g.Validate(b) {
 				t.Fatal("legacy or optional binding rejected")
 			}
-			if _, err := g.SummarizePluginMaterials(t.Context(), "public"); err != nil {
+			if _, err := g.DigestPlugin(t.Context(), PluginDigestRequest{User: "public"}); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := g.SummarizeLifeFeed(t.Context(), "public", nil); err != nil {
@@ -113,7 +113,7 @@ func TestDigestBindingsAndBothQueuedEntryPoints(t *testing.T) {
 			if _, err := g.SummarizeLifeFeed(t.Context(), "public", nil); err == nil {
 				t.Fatal("entry point bypasses closed queue")
 			}
-			if _, err := g.SummarizePluginMaterials(t.Context(), "public"); err == nil {
+			if _, err := g.DigestPlugin(t.Context(), PluginDigestRequest{User: "public"}); err == nil {
 				t.Fatal("plugin bypasses closed queue")
 			}
 		})
@@ -160,7 +160,10 @@ func TestDigestEntryPointsShareWorkerAndCancelBeforeModelCall(t *testing.T) {
 	<-started
 	var callers sync.WaitGroup
 	for _, run := range []func(context.Context) (string, error){
-		func(c context.Context) (string, error) { return g.SummarizePluginMaterials(c, "public") },
+		func(c context.Context) (string, error) {
+			r, err := g.DigestPlugin(c, PluginDigestRequest{User: "public"})
+			return r.Text, err
+		},
 		func(c context.Context) (string, error) { return g.SummarizeLifeFeed(c, "public", nil) },
 	} {
 		callers.Go(func() {

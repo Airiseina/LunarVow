@@ -228,7 +228,7 @@ func (g *Gateway) RoleConcurrency() int {
 	return g.roleConcurrency
 }
 
-// SubmitDigest queues public article/video parsing alongside briefing and life-feed
+// SubmitDigest queues public article/video parsing alongside plugin and life-feed
 // jobs. Callbacks must honor ctx and must not load personal conversation memory.
 func (g *Gateway) SubmitDigest(ctx context.Context, work func(context.Context) (string, error)) (string, error) {
 	return g.digestWorker.Submit(ctx, work)

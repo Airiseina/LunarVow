@@ -140,11 +140,12 @@ describe('插件商店两步安装', () => {
     expect(JSON.parse(String(confirmCall[1]?.body))).toEqual({ stage_token: 'stage-test', granted_capabilities: ['pull_read'] })
     expect(fetch.mock.calls.some(([p]) => p.endsWith('/capabilities'))).toBe(false)
   })
-  it('一键升级保持原授权，不发额外授权请求；Compose 可预填接入', async () => {
+  it('一键升级保持原授权；Compose 安装不再重复接入', async () => {
     const { s, fetch, refresh } = fixture([{ plugin_id: item.plugin_id, version: '2.1.0', granted_capabilities: ['push_forward'], registry_id: 1 }]); await s.upgrade(item.plugin_id)
     expect(fetch.mock.calls.some(([p]) => p.endsWith('/upgrade'))).toBe(true); expect(fetch.mock.calls.some(([p]) => p.endsWith('/capabilities'))).toBe(false); expect(refresh).toHaveBeenCalledOnce()
-    const p = view(); p.preview.value = preview({ ...item, runtime: 'docker_compose' }); p.installResult.value = { plugin_id: 'container', runtime: 'docker_compose', endpoint_url: 'http://plugin-container:8080', bearer_token: 'outbound-only', docker_compose_override: 'services:\n  plugin-container: {}' }; p.grants.value = ['pull_read']; p.connectCompose()
-    expect(p.connection.mode).toBe('http'); expect(p.connection.bearer_token).toBe('outbound-only'); expect(p.connection.granted_capabilities).toEqual(['pull_read']); expect(p.connecting.value).toBe(true)
+    const p = view(); p.preview.value = preview({ ...item, runtime: 'docker_compose' }); p.installResult.value = { plugin_id: 'container', runtime: 'docker_compose', plugin_token: 'callback-once', docker_compose_override: 'services: {}' }
+    expect(p.connectCompose).toBeUndefined(); p.closeInstall(); expect(p.connecting.value).toBe(false)
+
   })
 })
 

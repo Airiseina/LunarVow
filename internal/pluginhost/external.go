@@ -9,6 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"lunarvow/internal/model"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
 )
@@ -25,15 +26,19 @@ type ExternalRepository interface {
 	Finish(context.Context, string, store.ExternalRun) error
 }
 type ExternalService struct {
-	HTTPClient        *http.Client
-	Open              func(context.Context) (ExternalRepository, error)
-	AdminID           string
-	Send              func(context.Context, qq.ForwardRequest) qq.ForwardResult
-	Prepare           func(context.Context, []qq.ForwardNode) ([]qq.ForwardNode, error)
-	SummarizeBriefing func(context.Context, []PullItem) ([]qq.ForwardNode, json.RawMessage, string, error)
-	// The original callback remains available to existing integrations.
-	SummarizeBriefingWithOptions func(context.Context, []PullItem, PullForwardOptions) ([]qq.ForwardNode, json.RawMessage, string, error)
+	HTTPClient     *http.Client
+	Open           func(context.Context) (ExternalRepository, error)
+	AdminID        string
+	Send           func(context.Context, qq.ForwardRequest) qq.ForwardResult
+	Prepare        func(context.Context, []qq.ForwardNode) ([]qq.ForwardNode, error)
+	Digest         func(context.Context, PluginDigestRequest) (PluginDigestResult, error)
+	Runner         *RunnerClient
+	CallbackURL    string
+	CallbackListen string
 }
+
+type PluginDigestRequest = model.PluginDigestRequest
+type PluginDigestResult = model.PluginDigestResult
 type PluginPush struct {
 	IdempotencyKey string           `json:"idempotency_key"`
 	TriggerKind    string           `json:"trigger_kind"`

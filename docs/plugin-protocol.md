@@ -1,6 +1,6 @@
-# 外部插件协议 v2.3 与纯 Go SDK 规范
+# 外部插件协议 v2.4 与纯 Go SDK 规范
 
-外部插件部署在独立仓库与独立进程/容器中。云端主程序仅提供注册、热配置、动作队列、目标策略、图文合并转发、见闻大脑总结、形象请求队列与回执查询，不执行外部插件代码或宿主机命令。内置编译期插件继续使用 [sdk/plugin.go](../sdk/plugin.go)。
+外部插件部署在独立仓库与独立进程/容器中。云端主程序仅提供注册、热配置、动作队列、目标策略、图文合并转发、无状态模型解析、见闻大脑总结、形象请求队列与回执查询，不执行外部插件代码或宿主机命令。内置编译期插件继续使用 [sdk/plugin.go](../sdk/plugin.go)。
 
 ---
 
@@ -70,6 +70,7 @@ LUNARVOW_PLUGIN_TOKEN=<面板生成的一次性 Token>
 | `POST /register` | Manifest JSON（可直接提交或置于 `manifest` 字段） | `plugin_id, enabled, config_version, config_values, granted_capabilities` |
 | `POST /heartbeat` | 可选 `plugin_id, status, summary, recent_logs` | 上述配置快照及 `pending_commands` |
 | `POST /commands/:cid/finish` | `state: completed\|failed, result` | `saved: true` |
+| `POST /digest` | `system, user, max_tokens?, json_object?, operation?`（需 `llm_digest`） | `200 {"text":"..."}` |
 | `POST /push` | 通用图文合并转发推送（需 `push_forward`） | `run_id, state, duplicate, delivery_report` |
 | `GET /runs` | 可选与 Token 一致的 `plugin_id` 查询参数 | `runs`（最近 20 次记录） |
 | `POST /life-feed` | 上报原始公开素材或外部事件（需 `life_feed`） | `202 {"feed_id":123,"duplicate":false}` |
@@ -85,7 +86,8 @@ LUNARVOW_PLUGIN_TOKEN=<面板生成的一次性 Token>
 
 | 能力标识 | 对应接口 | 职责与边界 |
 | --- | --- | --- |
-| `push_forward` | `POST /api/plugins/v1/push` | 简报类图文合并转发卡片（不写聊天轨迹、好感度、记忆与 RSI） |
+| `llm_digest` | `POST /api/plugins/v1/digest` | 复用面板 digest 模型处理插件自带提示词与公开素材，不加载聊天记忆/用户画像，插件无需模型 Key |
+| `push_forward` | `POST /api/plugins/v1/push` | 所有运行时的通用图文合并转发卡片（不写聊天轨迹、好感度、记忆与 RSI） |
 | `life_feed` | `POST /api/plugins/v1/life-feed` | 上报原始公开素材（视频/字幕/番剧/听歌/文章/高优事件），**插件免配模型 Key**，由云端大脑统一总结入 `bot_life_feeds`、按门槛沉淀至 `bot_self` 记忆，并在 `trigger_event=true` 且高分时触发私聊/群聊见闻分享 |
 | `profile_write` | `POST /api/plugins/v1/profile-actions` | 提交 9 项 NapCat 原生形象/空间动作请求，统一收口到云端频控账本、隐私过滤与双独立熔断器 |
 | `pull_read` | Bot → HTTP 插件 `POST /pull` | Bot 按自身调度读取公开素材；复用见闻入库与云端模型总结，插件无需模型 Key，也不获得 `/life-feed` 主动上报权限 |
@@ -173,9 +175,8 @@ LUNARVOW_PLUGIN_TOKEN=<面板生成的一次性 Token>
 | `PUT /api/admin/plugins/:id/capabilities` | 更新实授能力列表并写审计 |
 | `POST /api/admin/plugins/:id/token` | 轮换插件 Token |
 | `PUT /api/admin/plugins/:id/config` | 校验并保存动态配置，失败返回 `field_errors` |
-| `PUT /api/admin/plugins/:id/schedule` | 保存 HTTP 插件北京时间定时自动拉取转发配置（`schedule_enabled`、`schedule_times` 最多 6 项、`schedule_options`），热生效 |
-| `POST /api/admin/plugins/:id/pull-forward` | 管理员手动触发主程序拉取公开素材、总结并推送 QQ 合并转发（超时与 WriteDeadline 180 秒） |
-| `POST /api/admin/plugins/:id/actions/:actionId` | 下发动作并返回 `command_id`（超时与 WriteDeadline 180 秒） |
+| `PUT /api/admin/plugins/:id/schedule` | 保存所有插件的北京时间定时动作配置（`schedule_enabled`、`schedule_times` 最多 6 项、`schedule_options`），热生效 |
+| `POST /api/admin/plugins/:id/actions/:actionId` | 下发动作并返回 `command_id`（管理请求上限 10 分钟，单次 HTTP 动作上限 5 分钟） |
 | `GET /api/admin/plugins/:id/commands` | 查看最近命令与回执 |
 | `GET /api/admin/life-feeds` | 返回见闻配置及最近 100 条见闻详情 |
 | `PUT /api/admin/life-feeds/config` | 热调 `enabled`、`promote_threshold`、`hourly_summary_limit`、`raw_retention_days`、`chat_context_limit`、`profile_context_limit`、`external_event_daily_limit` |
@@ -187,10 +188,10 @@ LUNARVOW_PLUGIN_TOKEN=<面板生成的一次性 Token>
 ## 10. 纯标准库 Go 插件 SDK（`sdk/external`）
 
 `github.com/Airiseina/LunarVow/sdk/external` 为独立嵌套 Go 模块，**零第三方依赖**，开箱提供：
-- 强类型 Manifest / Schema Builder 与五项能力常量（`CapPushForward`、`CapLifeFeed`、`CapProfileWrite`、`CapChatTool`、`CapPullRead`）；
+- 强类型 Manifest / Schema Builder 与六项能力常量（`CapPushForward`、`CapLifeFeed`、`CapProfileWrite`、`CapChatTool`、`CapPullRead`、`CapLLMDigest`）；
 - `pull` / `http` 双模 `Runner`（30 秒心跳、配置热回调、原子命令持久化防重、指数退避与优雅停机）；
 - 对接 `log/slog` 的脱敏环形日志处理器 `RingLogHandler`（保留最近 15 行，自动脱敏 Token 与 secret 字段）；
-- 强类型客户端（`Push`、`ReportLifeFeed`、`RequestProfileAction`、`HasCapability`）。
+- 强类型客户端（`Digest`、`Push`、`ReportLifeFeed`、`RequestProfileAction`、`HasCapability`）。
 
 详细用法与示例见 [sdk/external/README.md](../sdk/external/README.md)。
 
@@ -212,19 +213,27 @@ Bot 调用 POST /pull，请求字段均可选，{} 表示最新资讯：
 {"items":[{"idempotency_key":"hot-briefing:sha256","kind":"article","title":"标题","url":"https://example.com/news","source":"来源","section":"科技","text":"精简摘录","images":[],"published_at":"2026-12-07T08:00:00Z"}],"summary":"采集说明"}
 ```
 
-单次响应≤1MiB，Bot调用上限55秒；daily-briefing 内部总预算14秒，抓正文时先为列表采集分配7秒，余下时间并发抓取正文和缺失配图。请求 `fetch_article=true` 或面板 `fetch_article` 开启均会抓取。默认8条、最多30条候选，text≤2000字符，最多6个有效HTTP(S)图片链接，不下载配图、不调用插件LLM。SDK使用现有Bearer鉴权、4MiB请求上限，停用409，未实现回调404。HandlePull 在 Runner 锁外执行，回调自行获取一份业务配置快照，不阻塞配置更新。
+单次响应≤1MiB，宿主 HTTP 拉取上限5分钟，自主上网使用自身更短预算。SDK沿用Bearer鉴权、4MiB请求上限，停用409，未实现回调404。HandlePull 在 Runner 锁外执行，回调自行获取业务配置快照。公开素材的采集策略完全由插件定义。
 
 Bot 在已有自主上网窗口（含管理员“立即上网”）读取 SurfTags，先调用获授的 HTTP 插件，发现/拉取累计预算25秒，各插件独立限时并为后续插件保留份额；入库从外层上下文另取最多15秒，不消耗拉取预算；按现有本轮条数设置补足其他来源。HTTP请求均在数据库短状态读写完成之后发起。离线、超时、错误只记录安全码并降级。
 
 原始条目复用 ReportLifeFeed 的验证、图片准备与 AddLifeFeed 的幂等写入，再唤醒 RunLifeFeed；元数据保存 source/section，设置 trigger_event=true，按既有高分分享规则处理。pull_read 不需要额外授予 life_feed，也不让插件调用该上报接口。
 
-管理员可调用 `POST /api/admin/plugins/:id/pull-forward`（会话与 CSRF 鉴权，请求及 WriteDeadline 均为 180 秒）或点击详情中的“主程序拉取并推送 QQ 合并转发”：主程序拉取最多30条候选素材，复用面板的 summary 模型按关注主题语义精选，生成“概览 → 分板块目录 → 全局连续编号详情”三段式节点，再按素材编号附上真实平台名、原文链接与配图（每条最多2张、总计最多15张），通过现有 QQ 转发链路发送给管理员及启用目标，返回 `{ "run": ... }` 并写入现有 `external_plugin_runs` 历史。仅需插件为 HTTP 模式、已启用且实授 `pull_read`，不需要插件出站 Token、插件模型密钥或 `push_forward`；发送前的拉取失败、去重后无新热点或模型总结失败均会持久化为 `failed` 记录写入推送历史并返回明确诊断，不发送空卡片。
+### v2.4 通用宿主模型解析与定时动作
 
-迁移 `00004_plugin_forward_schedule.sql`（版本 4）新增 HTTP 插件定时自动转发配置：管理员可通过 `PUT /api/admin/plugins/:id/schedule` 或面板「运行与操作 / 推送与历史」热调 `schedule_enabled`、`schedule_times`（北京时间 `HH:MM`，每日最多 6 项，自动去重排序）及 `schedule_options`（`max_items` 3–20、`topics`、`dedup_hours` 正整数或 `-1` 不去重）。后台独立协程每 30 秒在短事务内按 `last_scheduled_slot` 原子占位当分钟槽位后提交事务，在事务外调用 `PullAndForward(..., "scheduled", opts)`（单次限时 180 秒），停用插件或撤销 `pull_read` 后自动跳过，同分钟不重复触发。
+`POST /api/plugins/v1/digest` 使用 Scoped Token 与管理员实授 `llm_digest`，请求体最多 256 KiB。`user` 必须非空且最多 128 KiB，`system` 最多 16 KiB；`max_tokens` 默认4096并钳位128–8192；`json_object=true` 要求响应包含合法JSON对象。返回 `200 {"text":"模型原文"}`，无授权403，格式/体积错误400，模型错误走既有脱敏错误响应。模型使用面板 `digest` 绑定（未配置则跟随 `summary`），账本角色 `digest`、purpose `plugin`，不读取个人聊天记忆或画像。单次生成180秒，API上下文185秒、响应期限190秒。`operation` 仅接收1–48字符 `[a-z0-9._-]` 标签，记为 `plugin.digest.<tag>`，非法标签忽略并使用 `plugin.digest`。
 
-推送请求 body 可省略或使用 `{}`，也可传 `{ "max_items": 12, "topics": ["动漫", "游戏"], "dedup_hours": 24 }`。目标条数限制为3–20，未指定时沿用插件 `config_values.max_items`、缺省10；未传 `topics`（或传 `null`）沿用 `config_values.topics`，显式 `topics: []` 则按综合热榜精选。模型收到 `target_count`、`focus_topics` 与编号 `items`（含标题、来源、板块、正文），按语义优先选择主题相关资讯并归类置顶，不做字面关键词硬过滤。`dedup_hours` 缺省24，负数表示强制重推；按现有最近20次历史读取窗口内 completed 记录的 `cards[*].urls`（兼容旧 `items[*].links`），无新内容时明确提示并停止推送。Summary 保存每条的 `section/title/lead/facts/sources/source_names/urls`，运行条数记录实际精选数。
+定时配置复用既有 `schedule_enabled`、`schedule_times` 和 `schedule_options` JSONB，零新增迁移：
 
-daily-briefing 3.1.0 在 `PLUGIN_MODE=http` 且 `PLUGIN_AUTO_SCHEDULE=false` 时仅声明 `pull_read` 和 `test_sources` 动作，隐藏旧独立推送的定时、模型和图片预算字段，保留全部采集配置。非被动模式仍可使用 `run_now`、插件出站 Scoped Token 与自己的模型（需独立授予 `push_forward`）；本地/NAT注册、30秒心跳、自定时及 CLI 保持兼容。
+```json
+{"schedule_enabled":true,"schedule_times":["08:30","20:00"],"schedule_options":{"action_id":"run_now","payload":{"custom":"value"}}}
+```
+
+每日最多6个北京时间槽位，自动去重排序；空 `action_id` 默认 `run_now`，历史简报参数被忽略。启用时校验插件声明了该动作。后台每30秒用短事务原子占位后提交，在事务外调用通用 `PluginAction`。自定义 `payload` 必须是JSON对象，宿主覆盖注入 `trigger_kind=scheduled` 与 `slot=YYYY-MM-DD HH:MM`。HTTP 插件立即执行 `/actions/{action_id}`；pull 插件进入持久命令队列，由心跳领取。同分钟不重复领取，错误记录在动作历史。旧版简报专属手动拉取转发入口和条数/主题/去重表单已移除；内容选择、提示词、排版及业务去重由独立插件负责。
+
+托管二进制安装/升级先提交插件Scoped Token的hash，再将同一明文Token与回连地址送给Runner，首次启动注入 `LUNARVOW_BASE_URL`、`LUNARVOW_PLUGIN_ID`、`LUNARVOW_PLUGIN_TOKEN`。容器安装先创建槽位，再生成带三项回连环境变量的Compose片段，插件启动后注册Manifest。回连地址优先 配置 `plugin_callback_url` / `LUNARVOW_PLUGIN_CALLBACK_URL`（Compose默认 `http://bot:8080`），其次安装请求BotURL，最后 `http://127.0.0.1:<listenPort>`。首次安装失败保留可重试槽位；未通过Manifest校验的新进程会被清理。
+
+管理员轮换Token后，通过Runner控制面 `POST /runner/v1/plugins/{id}/callback` 更新 `{bot_base_url,plugin_token}`，持久化并重启运行中的插件；已停止的插件保持停止。更新失败保留数据库中的新hash，API返回明确 `warning`；容器插件轮换后需更新容器环境变量。Runner状态文件权限0600，回连凭据加入宿主trace与Runner日志脱敏。所有Runner/HTTP/模型调用均在数据库事务外执行。
 
 ## 12. 插件商店与伴生 Runner
 
@@ -266,15 +275,15 @@ Runner 仅加入 `lunarvow_qq` 网络，不暴露宿主机端口、不挂载 Doc
 
 - `managed_binary`：优先选择与 Runner `os/arch` 对应的产物，未命中时兼容旧自定义源的 `os_arch` 键。下载校验后的新包先保留在临时目录，停进程后再替换版本目录；同版本重装也会应用新包，启动失败时恢复旧包与旧进程，并清理失败版本目录。通过固定 `<runner_url>/p/<id>` 复用 v2.2 HTTP Manifest/Config。新装失败且没有有效数据库槽位时，使用独立五秒上下文清理 Runner 孤儿进程并保留业务数据。
 - `local_pull`：创建槽位并返回一次性 Scoped Token、各平台下载链接和启动命令。命令中的 bot 地址取当前管理请求的源站；通过反向代理访问时核对地址即可。升级该槽位会轮换一次性 Token，配置保留，授权按本次 confirm 保存。
-- `docker_compose`：条目需包含 `docker_image`；返回随机出站 Bearer、唯一服务名、`lunarvow_qq` 外部网络及 Compose override 片段。管理员启动后用返回的 endpoint/Bearer 通过既有 HTTP 接入接口连接。
+- `docker_compose`：条目需包含 `docker_image`；返回随机出站 Bearer、唯一服务名、`lunarvow_qq` 外部网络及 Compose override 片段。先创建插件槽位并将回连地址、插件ID和Scoped Token写入Compose环境变量，启动后由插件注册Manifest，无需重复手动接入。
 
-Runner 的 `/runner/v1/health`、`/runner/v1/plugins/:id/install|start|stop|logs` 和 `DELETE /runner/v1/plugins/:id?purge_data=false` 需要控制面 Bearer；`/p/:id/*` 透传插件自身的 Authorization，不复用控制面密钥。安装请求包含 `version, artifact_url, download_proxy, sha256, max_bytes, entrypoint`，默认下载上限 64 MiB，拒绝路径穿越、链接和特殊文件。`entrypoint` 使用 `binary, args, env`，`{data_dir}` 展开为跨版本数据目录。Runner 强制覆盖 HTTP 模式、关闭插件自定时，并注入随机回环端口和独立 32 字节 hex Bearer；不继承 bot 或 Runner 控制面密钥。
+Runner 的 `/runner/v1/health`、`/runner/v1/plugins/:id/install|start|stop|logs|callback` 和 `DELETE /runner/v1/plugins/:id?purge_data=false` 需要控制面 Bearer；`/p/:id/*` 透传插件自身的 Authorization，不复用控制面密钥。安装请求包含 `version, artifact_url, download_proxy, sha256, max_bytes, entrypoint, bot_base_url, plugin_token`，默认下载上限 64 MiB，拒绝路径穿越、链接和特殊文件。`entrypoint` 使用 `binary, args, env`，`{data_dir}` 展开为跨版本数据目录。Runner 强制覆盖 HTTP 模式、关闭插件自定时，并注入随机回环端口、独立 32 字节 hex Bearer 与宿主回连凭据（`LUNARVOW_BASE_URL` / `LUNARVOW_PLUGIN_ID` / `LUNARVOW_PLUGIN_TOKEN`）；不继承 bot 或 Runner 控制面密钥。
 
 `state.json` 原子替换并记录期望启停状态；重启恢复运行，SIGTERM/SIGINT 给子进程十秒退出时间。异常退出指数退避，十分钟内五次崩溃停止重试并标记 `crashed`；管理员可重新启用。日志每行最多 512 字符，脱敏 Bearer 和 PRIVATE KEY 块。卸载默认保留业务数据，Runner 离线时允许清理数据库记录并返回残留清理提示。所有下载、Runner 请求、Manifest/Config 同步均在数据库事务之外。
 
 ### 商店索引格式
 
-插件仓库用 `plugin.yaml` 声明条目，发布工具将条目和各平台 Release 资产汇总为 `plugins.json`。版本使用语义化版本，当前最小协议写作 `2.2`；运行形态支持 `managed_binary`、`local_pull`、`docker_compose`，后者额外提供 `docker_image`。
+插件仓库用 `plugin.yaml` 声明条目，发布工具将条目和各平台 Release 资产汇总为 `plugins.json`。版本使用语义化版本，使用通用模型解析的插件最小协议写作 `2.4`；运行形态支持 `managed_binary`、`local_pull`、`docker_compose`，后者额外提供 `docker_image`。
 
 ```yaml
 schema_version: 1
@@ -312,6 +321,10 @@ entrypoint:
 | `PLUGIN_SERVER_HOST` / `HOST` | `127.0.0.1` |
 | `PLUGIN_SERVER_PORT` / `PORT` | 本次分配的随机回环端口 |
 | `PLUGIN_SERVER_BEARER_TOKEN` / `BEARER_TOKEN` | 插件独立的 32 字节随机 hex Token |
+| `DATA_DIR` / `PLUGIN_DATA_DIR` | 插件跨版本持久化业务数据目录（`{data_dir}`） |
+| `LUNARVOW_BASE_URL` | Bot 回连地址（`LUNARVOW_PLUGIN_CALLBACK_URL`，Compose 默认 `http://bot:8080`） |
+| `LUNARVOW_PLUGIN_ID` | 当前插件 ID |
+| `LUNARVOW_PLUGIN_TOKEN` | 当前插件的 Scoped Plugin Token（用于调 `/api/plugins/v1/digest`、`push` 等） |
 | `TZ` | Compose 提供的 `Asia/Shanghai` |
 
 `entrypoint.env` 可以配置其他业务变量，以上模式、监听地址、端口及 Bearer 由 Runner 强制覆盖。插件工作目录是当前版本目录；`args` 中 `{data_dir}` 展开为独立的持久业务目录。控制面密钥与 Scoped Plugin Token 是不同凭据，插件不需要配置任何云端模型 Key。
@@ -322,7 +335,7 @@ entrypoint:
 
 安装先调用 prepare 展示来源、版本变更、声明能力、新增能力与外部依赖，再由管理员勾选实授能力并 confirm。新安装按 `recommended_grants` 预选，可自由取消；只提交勾选项，声明本身不产生授权。升级预览沿用已有授权，管理员在确认页明确更改勾选时，后端在同一次 confirm 中保存并审计实授能力，再向插件同步配置；已安装卡片的「一键升级」更换同源版本、保留配置与仍被声明的旧授权，并清理已移除能力。失败的 confirm 需要重新预览，避免重用已消耗的 stage_token。
 
-托管安装完成后可直接打开 SchemaForm 配置；本地安装结果仅在当前弹窗展示一次性 Token、下载链接和可复制命令，不持久保存到浏览器；Compose 结果可复制 override 片段，启动后预填 HTTP 接入信息。托管插件抽屉按需读取 Runner 状态、重启次数和最近日志。卸载弹窗默认保留业务数据，仅勾选「同时清理插件业务数据目录」才传 `purge_data=true`。
+托管安装完成后可直接打开 SchemaForm 配置；本地安装结果仅在当前弹窗展示一次性 Token、下载链接和可复制命令，不持久保存到浏览器；Compose 结果可复制带回连凭据的override片段，启动后刷新插件列表。托管插件抽屉按需读取 Runner 状态、重启次数和最近日志。卸载弹窗默认保留业务数据，仅勾选「同时清理插件业务数据目录」才传 `purge_data=true`。
 
 ## v2.3 聊天指令工具（Stage 1）
 

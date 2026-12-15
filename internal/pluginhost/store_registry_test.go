@@ -59,6 +59,7 @@ type installFake struct {
 	createErr   error
 	grantActors []string
 	readHook    func() error
+	tokenHash   string
 }
 
 func (f *installFake) Plugin(ctx context.Context, id string) (store.ExternalPlugin, error) {
@@ -97,6 +98,7 @@ func (f *installFake) CreatePlugin(_ context.Context, m store.ExternalManifest, 
 		return "", store.ErrPluginConflict
 	}
 	f.plugins[m.PluginID] = store.ExternalPlugin{ExternalManifest: m, ConfigValues: map[string]any{}, Enabled: true, EndpointToken: token, GrantedCapabilities: grants}
+	f.tokenHash = store.PluginTokenHash("fixture-plugin-token")
 	return "fixture-plugin-token", nil
 }
 func (f *installFake) UpdatePluginInstallMeta(_ context.Context, id, source string, rid *int64, managed bool, runtime string) error {
@@ -145,6 +147,9 @@ func (f *installFake) GrantPluginCapabilities(_ context.Context, id string, gran
 	return nil
 }
 func (f *installFake) RotatePluginToken(context.Context, string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tokenHash = store.PluginTokenHash("rotated-fixture-token")
 	return "rotated-fixture-token", nil
 }
 func (f *installFake) Operate(_ context.Context, id, op, actor string) error {
@@ -329,6 +334,10 @@ func TestManagedUpgradePersistsExplicitGrantsAndPreservesConfig(t *testing.T) {
 		case "/runner/v1/health":
 			json.NewEncoder(w).Encode(pluginrunner.Health{OK: true, Platform: "linux/amd64"})
 		case "/runner/v1/plugins/demo/install":
+			var in pluginrunner.InstallRequest
+			if json.NewDecoder(r.Body).Decode(&in) != nil || in.BotBaseURL == "" || store.PluginTokenHash(in.PluginToken) != repo.tokenHash {
+				t.Error("Runner credential differs from committed token hash")
+			}
 			json.NewEncoder(w).Encode(pluginrunner.InstallResult{PluginID: "demo", Version: "2.0.0", BearerToken: "outbound-test-token", Status: "running"})
 		case "/p/demo/manifest":
 			json.NewEncoder(w).Encode(store.ExternalManifest{PluginID: "demo", Name: "Demo", Version: "2.0.0", Capabilities: p.Capabilities})

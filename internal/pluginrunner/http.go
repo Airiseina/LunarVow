@@ -73,6 +73,15 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var out any
 	var e error
 	switch {
+	case len(parts) == 2 && parts[1] == "callback" && r.Method == "POST":
+		var in CallbackRequest
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in) != nil {
+			reply(w, 400, map[string]string{"error": "invalid callback"})
+			return
+		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
+		e = m.UpdateCallback(r.Context(), id, in)
+		out = map[string]bool{"updated": e == nil}
 	case len(parts) == 2 && parts[1] == "install" && r.Method == "POST":
 		var in InstallRequest
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)

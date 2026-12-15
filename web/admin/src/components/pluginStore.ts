@@ -40,11 +40,12 @@ export const runtimeDescriptions: Record<Runtime, string> = {
   local_pull: '运行在本地电脑或家庭内网，通过反向心跳接入，无需公网 IP 或 FRP',
 }
 export const capabilityLabels: Record<string, string> = {
-  push_forward: '推送图文卡片', pull_read: '读取公开素材', life_feed: '上报公开见闻', profile_write: '个人形象与空间', chat_tool: '聊天指令工具',
+  llm_digest: '调用宿主解析模型', push_forward: '推送图文卡片', pull_read: '读取公开素材', life_feed: '上报公开见闻', profile_write: '个人形象与空间', chat_tool: '聊天指令工具',
 }
 export const capabilityDescriptions: Record<string, string> = {
-  pull_read: '允许星奈拉取该插件的公开素材，同时用于「自主上网 / 见闻流」以及「主程序总结并推送 QQ 图文转发卡片」（无需插件 Token 或模型密钥）',
-  push_forward: '仅用于外部独立脚本或本地插件自行主动推回 Bot；云端托管插件已由主程序通过「读取公开素材」代为总结并推送，无需勾选此项',
+  llm_digest: '允许插件复用面板 digest 模型处理公开素材，不访问个人聊天记忆，插件无需自带模型密钥',
+  pull_read: '允许自主上网与见闻流拉取插件公开素材',
+  push_forward: '允许插件主动推送 QQ 图文转发卡片，适用于所有运行时',
   life_feed: '允许插件主动上报公开见闻动态，进入「见闻流」供星奈在闲聊中自然提及',
   profile_write: '允许插件更新星奈头像、个性签名、在线状态或 QQ 空间动态（受风控熔断保护）',
   chat_tool: 'HTTP 聊天指令工具，默认不自动授权，须管理员手动授予；仅向好感度 ≥60 的好友开放',

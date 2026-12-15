@@ -17,3 +17,19 @@ func TestOptionalPluginRunnerURL(t *testing.T) {
 		}
 	}
 }
+
+func TestOptionalPluginCallbackURL(t *testing.T) {
+	for _, endpoint := range []string{"", "http://bot:8080/prefix?tenant=a", "https://bot.example"} {
+		t.Setenv("LUNARVOW_PLUGIN_CALLBACK_URL", endpoint)
+		c, err := Load("")
+		if err != nil || c.PluginCallbackURL != endpoint {
+			t.Fatal(endpoint, err)
+		}
+	}
+	for _, endpoint := range []string{"file:///data", "http://user:pass@bot", "gopher://bot"} {
+		t.Setenv("LUNARVOW_PLUGIN_CALLBACK_URL", endpoint)
+		if _, err := Load(""); err == nil {
+			t.Fatal(endpoint)
+		}
+	}
+}

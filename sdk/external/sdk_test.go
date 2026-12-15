@@ -19,7 +19,7 @@ import (
 )
 
 func TestProtocolFixtures(t *testing.T) {
-	for name, v := range map[string]any{"manifest": &Manifest{}, "sync": &Sync{}, "heartbeat": &Heartbeat{}, "life-feed": &LifeFeed{}, "feed-result": &FeedResult{}} {
+	for name, v := range map[string]any{"manifest": &Manifest{}, "sync": &Sync{}, "heartbeat": &Heartbeat{}, "life-feed": &LifeFeed{}, "feed-result": &FeedResult{}, "digest-request": &DigestRequest{}, "digest-response": &DigestResponse{}} {
 		raw, e := os.ReadFile("testdata/protocol/" + name + ".json")
 		if e != nil {
 			t.Fatal(e)

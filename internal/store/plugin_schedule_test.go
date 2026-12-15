@@ -1,13 +1,18 @@
 package store
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 )
 
 func TestPluginScheduleValidationAndNormalization(t *testing.T) {
-	s, e := normalizePluginSchedule(PluginSchedule{ScheduleEnabled: true, ScheduleTimes: []string{"20:00", "08:30", "20:00"}, ScheduleOptions: PluginForwardOptions{MaxItems: 10, DedupHours: -1}})
-	if e != nil || !reflect.DeepEqual(s.ScheduleTimes, []string{"08:30", "20:00"}) || s.ScheduleOptions.DedupHours != -1 {
+	var opts PluginScheduleOptions
+	if e := json.Unmarshal([]byte(`{"max_items":10,"topics":["old"],"dedup_hours":-1}`), &opts); e != nil {
+		t.Fatal(e)
+	}
+	s, e := normalizePluginSchedule(PluginSchedule{ScheduleEnabled: true, ScheduleTimes: []string{"20:00", "08:30", "20:00"}, ScheduleOptions: opts})
+	if e != nil || !reflect.DeepEqual(s.ScheduleTimes, []string{"08:30", "20:00"}) || s.ScheduleOptions.ActionID != "run_now" {
 		t.Fatal(s, e)
 	}
 	for _, clock := range []string{"8:30", "24:00", "12:60", " 08:30", "08:30:00"} {
@@ -15,13 +20,12 @@ func TestPluginScheduleValidationAndNormalization(t *testing.T) {
 			t.Fatal(clock)
 		}
 	}
-	for _, opts := range []PluginForwardOptions{{MaxItems: 2}, {MaxItems: 21}, {MaxItems: 10, DedupHours: -2}} {
-		if _, e = normalizePluginSchedule(PluginSchedule{ScheduleOptions: opts}); e == nil {
-			t.Fatal(opts)
+	for _, raw := range []string{`[]`, `null`, `"text"`} {
+		if _, e = normalizePluginSchedule(PluginSchedule{ScheduleOptions: PluginScheduleOptions{Payload: json.RawMessage(raw)}}); e == nil {
+			t.Fatal(raw)
 		}
 	}
-	s, e = normalizePluginSchedule(PluginSchedule{})
-	if e != nil || s.ScheduleOptions.MaxItems != 10 || s.ScheduleOptions.DedupHours != 24 || s.ScheduleTimes == nil {
-		t.Fatal(s, e)
+	if _, e = normalizePluginSchedule(PluginSchedule{ScheduleOptions: PluginScheduleOptions{ActionID: "custom", Payload: json.RawMessage(`{"value":42}`)}}); e != nil {
+		t.Fatal(e)
 	}
 }

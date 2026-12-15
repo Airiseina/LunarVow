@@ -19,6 +19,8 @@ import (
 )
 
 type State struct {
+	BotBaseURL      string     `json:"bot_base_url,omitempty"`
+	PluginToken     string     `json:"plugin_token,omitempty"`
 	PluginID        string     `json:"plugin_id"`
 	Version         string     `json:"version"`
 	PreviousVersion string     `json:"previous_version"`
@@ -87,7 +89,7 @@ func New(dir, token string) (*Manager, error) {
 			cancel()
 			return nil, e
 		}
-		m.plugins[s.PluginID] = &process{state: s, committed: s, status: "stopped", logs: logRing{secrets: []string{token, s.BearerToken}}}
+		m.plugins[s.PluginID] = &process{state: s, committed: s, status: "stopped", logs: logRing{secrets: []string{token, s.BearerToken, s.PluginToken}}}
 	}
 	return m, nil
 }
@@ -185,7 +187,10 @@ func (m *Manager) Install(ctx context.Context, id string, in InstallRequest) (In
 	p.mu.Lock()
 	old := p.state
 	p.mu.Unlock()
-	s := State{PluginID: id, Version: in.Version, PreviousVersion: old.Version, DesiredState: "running", Entrypoint: in.Entrypoint, BearerToken: old.BearerToken}
+	s := State{PluginID: id, Version: in.Version, PreviousVersion: old.Version, DesiredState: "running", Entrypoint: in.Entrypoint, BearerToken: old.BearerToken, BotBaseURL: in.BotBaseURL, PluginToken: in.PluginToken}
+	if s.BotBaseURL == "" && s.PluginToken == "" {
+		s.BotBaseURL, s.PluginToken = old.BotBaseURL, old.PluginToken
+	}
 	if old.Version == in.Version {
 		s.PreviousVersion = old.PreviousVersion
 	}
@@ -227,7 +232,7 @@ func (m *Manager) Install(ctx context.Context, id string, in InstallRequest) (In
 		p.restarts = 0
 		p.mu.Unlock()
 		p.logs.mu.Lock()
-		p.logs.secrets = []string{m.token, s.BearerToken}
+		p.logs.secrets = append(p.logs.secrets, m.token, s.BearerToken, s.PluginToken)
 		p.logs.mu.Unlock()
 		if e = m.startProcess(work, p); e == nil {
 			e = m.save(p)
@@ -393,6 +398,9 @@ func (m *Manager) startProcess(ctx context.Context, p *process) error {
 	p.status = "starting"
 	s := p.state
 	p.mu.Unlock()
+	p.logs.mu.Lock()
+	p.logs.secrets = append(p.logs.secrets, s.PluginToken)
+	p.logs.mu.Unlock()
 	ready := make(chan error, 1)
 	go m.supervise(run, p, s, ready, done)
 	select {
@@ -500,6 +508,11 @@ func (m *Manager) launch(ctx context.Context, p *process, s State) (*exec.Cmd, <
 	}
 	for k, v := range s.Entrypoint.Env {
 		env[k] = v
+	}
+	if s.BotBaseURL != "" && s.PluginToken != "" {
+		env["LUNARVOW_BASE_URL"] = s.BotBaseURL
+		env["LUNARVOW_PLUGIN_ID"] = s.PluginID
+		env["LUNARVOW_PLUGIN_TOKEN"] = s.PluginToken
 	}
 	for k, v := range map[string]string{"DATA_DIR": filepath.Join(m.dir, s.PluginID, "data"), "PLUGIN_DATA_DIR": filepath.Join(m.dir, s.PluginID, "data"), "PLUGIN_MODE": "http", "PLUGIN_AUTO_SCHEDULE": "false", "PLUGIN_SERVER_HOST": "127.0.0.1", "PLUGIN_SERVER_PORT": strconv.Itoa(port), "PLUGIN_SERVER_BEARER_TOKEN": s.BearerToken, "HOST": "127.0.0.1", "PORT": strconv.Itoa(port), "BEARER_TOKEN": s.BearerToken} {
 		env[k] = v

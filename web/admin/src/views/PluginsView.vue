@@ -13,7 +13,7 @@ const builtin = ref<any[]>([]), external = ref<any[]>([]), error = ref(''), busy
 const connecting = ref(false), selected = ref<any>(null), detailTab = ref<'config' | 'ops' | 'security' | 'delivery'>('config')
 const token = ref(''), configValues = ref<Record<string, any>>({})
 const connection = reactive({ plugin_id: '', name: '', mode: 'pull', repo_url: '', endpoint_url: '', bearer_token: '', granted_capabilities: ['push_forward'] })
-const caps = ['pull_read', 'push_forward', 'life_feed', 'profile_write', 'chat_tool']
+const caps = ['llm_digest', 'pull_read', 'push_forward', 'life_feed', 'profile_write', 'chat_tool']
 const fieldErrors = ref<Record<string, string>>({})
 const activeTab = ref('installed')
 const store = usePluginStore(external, load)
@@ -37,53 +37,30 @@ const otherCaps = computed(() => caps.filter(cap => !declaredCaps.value.includes
 function hasCap(p: any, cap: string) {
   return !!(p?.capabilities?.includes(cap) || p?.granted_capabilities?.includes(cap))
 }
-function supportsPullForward(p: any) {
-  return p?.mode === 'http' && hasCap(p, 'pull_read')
-}
-function supportsDelivery(p: any) {
-  return supportsPullForward(p) || hasCap(p, 'push_forward') || (p?.recent_runs?.length > 0)
-}
-const showPullForward = computed(() => supportsPullForward(selected.value))
-const showDelivery = computed(() => supportsDelivery(selected.value))
-const pullForwardBusy = ref(false)
-const pullForwardOptions = reactive({ max_items: 10, topics: '', dedup_hours: 24 })
-const pullForwardReason = computed(() => !selected.value?.enabled ? '请先启用插件' : !selected.value?.granted_capabilities?.includes('pull_read') ? '请先授予「读取公开素材（pull_read）」能力' : '')
 
+function supportsDelivery(p: any) {
+  return hasCap(p, 'push_forward') || (p?.recent_runs?.length > 0)
+}
+const showDelivery = computed(() => supportsDelivery(selected.value))
 const scheduleBusy=ref(false)
-const schedule=reactive({enabled:false,times:[] as string[],max_items:10,topics:'',dedup_hours:24})
+const schedule=reactive({enabled:false,times:[] as string[],action_id:'run_now',payload:''})
 function syncSchedule(p:any){
  const opts=p.schedule_options||{}
- const fallbackTopics=Array.isArray(p.config_values?.topics)?p.config_values.topics:[]
- const topics=Array.isArray(opts.topics)?opts.topics:fallbackTopics
- Object.assign(schedule,{enabled:!!p.schedule_enabled,times:[...(p.schedule_times||[])],max_items:opts.max_items||10,topics:topics.join('、'),dedup_hours:opts.dedup_hours||24})
+ const actions=p.actions||[]
+ const action=opts.action_id || (actions.some((a:any)=>a.id==='run_now')?'run_now':actions[0]?.id) || 'run_now'
+ Object.assign(schedule,{enabled:!!p.schedule_enabled,times:[...(p.schedule_times||[])],action_id:action,payload:opts.payload?JSON.stringify(opts.payload,null,2):''})
 }
 function addScheduleTime(){if(schedule.times.length<6)schedule.times.push('08:30')}
 async function saveSchedule(){
  const id=selected.value?.plugin_id;if(!id||scheduleBusy.value)return
  scheduleBusy.value=true
  try{
-  await api(`/api/admin/plugins/${encodeURIComponent(id)}/schedule`,{method:'PUT',body:JSON.stringify({schedule_enabled:schedule.enabled,schedule_times:schedule.times,schedule_options:{max_items:Number(schedule.max_items),topics:schedule.topics.split(/[,，、\n]/).map(v=>v.trim()).filter(Boolean),dedup_hours:Number(schedule.dedup_hours)}})})
+  await api(`/api/admin/plugins/${encodeURIComponent(id)}/schedule`,{method:'PUT',body:JSON.stringify({schedule_enabled:schedule.enabled,schedule_times:schedule.times,schedule_options:{action_id:schedule.action_id,...(schedule.payload.trim()?{payload:JSON.parse(schedule.payload)}:{})}})})
   await load();if(selected.value?.plugin_id===id)syncSchedule(selected.value)
-  MessagePlugin.success('定时转发已保存并热生效')
+  MessagePlugin.success('定时动作已保存并热生效')
  }catch(e:any){MessagePlugin.error(e.message)}finally{scheduleBusy.value=false}
 }
 
-async function pullForward() {
-  if (!selected.value || pullForwardBusy.value || pullForwardReason.value) return
-  const plugin = selected.value
-  pullForwardBusy.value = true
-  try {
-    const topics = pullForwardOptions.topics.split(/[,，、]/).map(topic => topic.trim()).filter(Boolean)
-    const { run } = await post(`/api/admin/plugins/${encodeURIComponent(plugin.plugin_id)}/pull-forward`, {
-      max_items: Math.min(20, Math.max(3, Number(pullForwardOptions.max_items) || 10)),
-      topics, dedup_hours: Number(pullForwardOptions.dedup_hours),
-    })
-    if (run.state === 'completed') MessagePlugin.success('素材已总结并推送')
-    else MessagePlugin.error(run.error || `推送结果：${run.state}，请查看送达报告`)
-    await history(plugin)
-  } catch (e: any) { MessagePlugin.error(e.message);await history(plugin) }
-  finally { pullForwardBusy.value = false }
-}
 
 function closeDetail() { selected.value = null; token.value = ''; logRequest++; runnerLogs.value = null; runnerLogsLoading.value = false }
 async function loadRunnerLogs() {
@@ -110,15 +87,6 @@ function configureInstalled(id: string) {
   if (!p) { MessagePlugin.error('插件列表尚未刷新，请刷新后打开配置'); return }
   closeInstall(); activeTab.value = 'installed'; detail(p, 'config')
 }
-function connectCompose() {
-  if (!installResult.value) return
-  Object.assign(connection, {
-    mode: 'http', plugin_id: installResult.value.plugin_id, name: preview.value?.entry.name || '',
-    endpoint_url: installResult.value.endpoint_url || '', bearer_token: installResult.value.bearer_token || '',
-    granted_capabilities: [...grants.value],
-  })
-  closeInstall(); connecting.value = true; token.value = ''
-}
 async function refreshAll() { await Promise.allSettled([load(), loadCatalog()]) }
 function changeTab(value: string | number) { if (value === 'store') void loadCatalog() }
 async function saveCaps() {
@@ -131,17 +99,11 @@ async function connect() {
     await load(); MessagePlugin.success('插件已接入，请保存一次性 Token')
   } catch (e: any) { MessagePlugin.error(e.message) }
 }
-function syncPullForwardOptions(p: any, resetDedup = false) {
-  pullForwardOptions.max_items = Math.min(20, Math.max(3, Number(p?.config_values?.max_items) || 10))
-  pullForwardOptions.topics = Array.isArray(p?.config_values?.topics) ? p.config_values.topics.join('、') : ''
-  if (resetDedup) pullForwardOptions.dedup_hours = 24
-}
 function detail(p: any, tab: 'config' | 'ops' | 'security' | 'delivery' = 'config') {
   logRequest++; runnerLogs.value = null; runnerLogsError.value = ''; runnerLogsLoading.value = false
   fieldErrors.value = {}; selected.value = p
   detailTab.value = tab === 'delivery' && !supportsDelivery(p) ? 'config' : tab
   configValues.value = hydrateConfig(p.config_schema || {}, p.config_values || {})
-  syncPullForwardOptions(p, true)
  syncSchedule(p)
   token.value = ''
   if (detailTab.value === 'delivery') void history(p)
@@ -166,7 +128,6 @@ async function saveConfig() {
     await load()
     if (selected.value) {
       configValues.value = hydrateConfig(selected.value.config_schema || {}, selected.value.config_values || {})
-      syncPullForwardOptions(selected.value)
     }
     MessagePlugin.success('配置已保存并热同步')
   } catch (e: any) {
@@ -176,7 +137,7 @@ async function saveConfig() {
   } finally { busy.value = false }
 }
 async function rotate() {
-  try { token.value = (await post(`/api/admin/plugins/${selected.value.plugin_id}/token`, {})).plugin_token }
+  try { const result = await post(`/api/admin/plugins/${selected.value.plugin_id}/token`, {}); token.value = result.plugin_token; if(result.warning) MessagePlugin.warning(result.warning) }
   catch (e: any) { MessagePlugin.error(e.message) }
 }
 async function runAction(id: string) {
@@ -464,39 +425,21 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
         <p v-else class="muted empty-box">该插件尚未声明可配置项（config_schema），升级接入协议 v2 后即可在此动态配置。</p>
       </section>
 
-      <section v-if="showPullForward" v-show="detailTab==='ops'||detailTab==='delivery'" class="drawer-section plugin-schedule-card">
-        <h3>定时自动拉取并转发（北京时间）</h3>
-        <p class="muted">到点由主程序总结并转发，使用已启用的推送目标；需要插件启用且已授 pull_read。</p>
-        <form @submit.prevent="saveSchedule"><fieldset class="pull-forward-options" :disabled="scheduleBusy">
+      <section v-if="selected.actions?.length" v-show="detailTab==='ops'||detailTab==='delivery'" class="drawer-section plugin-schedule-card">
+        <h3>定时触发动作（北京时间）</h3>
+        <p class="muted">到点触发所选插件动作，支持云端、本地和容器插件。</p>
+        <form @submit.prevent="saveSchedule"><fieldset class="schedule-options" :disabled="scheduleBusy">
           <label>启用定时<t-switch v-model="schedule.enabled" /></label>
           <label>每日时间点（最多6项）<div v-for="(_,i) in schedule.times" :key="i" class="toolbar"><input v-model="schedule.times[i]" type="time" required /><t-button type="button" size="small" variant="text" @click="schedule.times.splice(i,1)">删除</t-button></div><t-button type="button" size="small" variant="outline" :disabled="schedule.times.length>=6" @click="addScheduleTime">添加时间</t-button></label>
-          <label>默认条数<input v-model.number="schedule.max_items" type="number" min="3" max="20" required /></label>
-          <label class="pull-forward-topics">关注主题<input v-model="schedule.topics" placeholder="动漫, 游戏" /></label>
-          <label>去重策略<select v-model.number="schedule.dedup_hours"><option :value="24">跳过近24小时已推</option><option :value="6">跳过近6小时已推</option><option :value="72">跳过近72小时已推</option><option :value="-1">不去重</option></select></label>
+          <label>触发动作<select v-model="schedule.action_id"><option v-for="a in selected.actions" :key="a.id" :value="a.id">{{ a.label || a.id }}</option></select></label>
+          <label>动作参数（可选 JSON 对象）<textarea v-model="schedule.payload" placeholder="{}" /></label>
         </fieldset><p v-if="schedule.enabled && !schedule.times.length" class="muted">已开启定时，请至少添加一个时间点后保存才会自动触发。</p><p class="muted">上次定时执行槽位：{{selected.last_scheduled_slot||'尚无记录'}}</p><t-button type="submit" :loading="scheduleBusy">保存定时设置</t-button></form>
       </section>
 
       <!-- 分区 2: 运行与操作 -->
       <section v-show="detailTab==='ops'" class="drawer-section">
-        <div v-if="showPullForward" class="section-intro">
-          <fieldset class="pull-forward-options" :disabled="busy || pullForwardBusy">
-            <legend>本次推送参数</legend>
-            <label>本次条数<input v-model.number="pullForwardOptions.max_items" type="number" min="3" max="20" /></label>
-            <label class="pull-forward-topics">关注主题<input v-model="pullForwardOptions.topics" placeholder="动漫, 游戏" /><small class="muted">留空则按所选热榜综合精选；填写后优先召回并按语义归类置顶</small></label>
-            <label>去重策略<select v-model.number="pullForwardOptions.dedup_hours">
-              <option :value="24">跳过近 24 小时已推（推荐）</option>
-              <option :value="6">跳过近 6 小时已推</option>
-              <option :value="72">跳过近 72 小时已推</option>
-              <option :value="-1">不去重（强制重推当前热榜）</option>
-            </select></label>
-          </fieldset>
-          <t-button :disabled="busy || pullForwardBusy || !!pullForwardReason" :loading="pullForwardBusy" @click="pullForward">主程序拉取并推送 QQ 合并转发</t-button>
-          <p class="muted">由 LunarVow 拉取公开素材并使用面板已配模型总结后直接推送给管理员及已启用目标，无需插件 Token 或插件模型密钥；需先授予「读取公开素材（pull_read）」能力。</p>
-          <p v-if="pullForwardReason" class="muted">{{ pullForwardReason }}</p>
-        </div>
         <div class="section-intro">
           <h3>快捷动作</h3>
-          <p v-if="selected.mode==='http'&&selected.granted_capabilities?.includes('pull_read')&&!selected.granted_capabilities?.includes('push_forward')" class="muted">被动采集插件请使用上方「主程序拉取并推送 QQ 合并转发」，插件自身旧式回推动作可能需要额外 Token 或权限。</p>
           <p class="muted">手动触发插件声明的操作（如检测信源连通性、立即执行任务、核对送达状态）。插件需处于「已启用」状态。</p>
         </div>
         <div v-if="selected.chat_triggers?.length" class="action-card">
@@ -600,25 +543,9 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
 
       <!-- 分区 4: 推送与历史 -->
       <section v-if="showDelivery" v-show="detailTab==='delivery'" class="drawer-section">
-        <div v-if="showPullForward" class="section-intro">
-          <fieldset class="pull-forward-options" :disabled="busy || pullForwardBusy">
-            <legend>本次推送参数</legend>
-            <label>本次条数<input v-model.number="pullForwardOptions.max_items" type="number" min="3" max="20" /></label>
-            <label class="pull-forward-topics">关注主题<input v-model="pullForwardOptions.topics" placeholder="动漫, 游戏" /><small class="muted">留空则按所选热榜综合精选；填写后优先召回并按语义归类置顶</small></label>
-            <label>去重策略<select v-model.number="pullForwardOptions.dedup_hours">
-              <option :value="24">跳过近 24 小时已推（推荐）</option>
-              <option :value="6">跳过近 6 小时已推</option>
-              <option :value="72">跳过近 72 小时已推</option>
-              <option :value="-1">不去重（强制重推当前热榜）</option>
-            </select></label>
-          </fieldset>
-          <t-button :disabled="busy || pullForwardBusy || !!pullForwardReason" :loading="pullForwardBusy" @click="pullForward">主程序拉取并推送 QQ 合并转发</t-button>
-          <p class="muted">由 LunarVow 拉取公开素材并使用面板已配模型总结后直接推送给管理员及已启用目标，无需插件 Token 或插件模型密钥；需先授予「读取公开素材（pull_read）」能力。</p>
-          <p v-if="pullForwardReason" class="muted">{{ pullForwardReason }}</p>
-        </div>
         <div class="section-intro">
           <h3>转发推送目标</h3>
-          <p class="muted">主程序拉取推送仅需「读取公开素材」能力；插件自行主动推送需「推送图文卡片」能力。两者均转发给管理员 QQ 及下方启用的目标。好友需已确认好友关系，负分用户与静默群不会收到推送。</p>
+          <p class="muted">插件主动推送需授予「推送图文卡片」能力，发送给管理员 QQ 及下方启用的目标。好友需已确认好友关系，负分用户与静默群不会收到推送。</p>
         </div>
         <div class="admin-recipient-bar">
           <span>管理员 QQ（默认必选）</span>
@@ -802,7 +729,7 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
         <pre>{{ installResult.docker_compose_override }}</pre>
         <div class="toolbar">
           <t-button @click="copyPluginText(installResult.docker_compose_override || '')">复制 Compose</t-button>
-          <t-button variant="outline" :disabled="installing" @click="connectCompose">已启动，填写接入信息</t-button>
+          <t-button variant="outline" :disabled="installing" @click="closeInstall();refreshAll()">已启动，刷新插件</t-button>
         </div>
       </template>
       <div class="toolbar"><t-button variant="text" :disabled="installing" @click="closeInstall">完成</t-button></div>
@@ -925,8 +852,8 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
 .plugin-schedule-card { padding: 14px; margin-bottom: 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
 .plugin-schedule-card h3 { margin: 0; font-size: 15px; }
 .plugin-schedule-card p { margin: 0; font-size: 13px; }
-.pull-forward-options { display: flex; flex-wrap: wrap; gap: 12px; padding: 12px; margin: 0 0 12px; border: 1px solid var(--border); border-radius: 8px; }
-.pull-forward-options label { display: flex; flex-direction: column; gap: 6px; min-width: 120px; }
-.pull-forward-options .pull-forward-topics { flex: 1 1 240px; }
-.pull-forward-options input, .pull-forward-options select { width: 100%; box-sizing: border-box; }
+.schedule-options { display: flex; flex-wrap: wrap; gap: 12px; padding: 12px; margin: 0 0 12px; border: 1px solid var(--border); border-radius: 8px; }
+.schedule-options label { display: flex; flex-direction: column; gap: 6px; min-width: 120px; }
+.schedule-options .schedule-payload { flex: 1 1 240px; }
+.schedule-options input, .schedule-options select { width: 100%; box-sizing: border-box; }
 </style>

@@ -17,6 +17,7 @@ import (
 
 	"lunarvow/internal/pluginrunner"
 	"lunarvow/internal/store"
+	"lunarvow/internal/trace"
 )
 
 type StoreService struct {
@@ -267,7 +268,7 @@ func compatibleProtocol(p StoreEntry) bool {
 	if strings.Count(v, ".") == 1 {
 		v += ".0"
 	}
-	c, err := compareVersion(v, "2.3.0")
+	c, err := compareVersion(v, "2.4.0")
 	return err == nil && c <= 0
 }
 func (s *StoreService) PrepareStoreInstall(ctx context.Context, in PrepareInstall) (InstallPreview, error) {
@@ -403,31 +404,46 @@ func (s *StoreService) ConfirmStoreInstall(ctx context.Context, in ConfirmInstal
 		if !ok {
 			return out, store.InputError("此版本尚无 Runner 平台产物：" + h.Platform)
 		}
-		run, e := s.Runner.Install(ctx, p.PluginID, pluginrunner.InstallRequest{Version: p.Version, ArtifactURL: a.URL, DownloadProxy: st.Proxy, SHA256: a.SHA256, MaxBytes: 64 << 20, Entrypoint: p.Entrypoint})
+
+		// Commit the scoped credential before starting the plugin. Runner IO never holds a DB transaction.
+		if installed {
+			out.PluginToken, e = repo.RotatePluginToken(ctx, p.PluginID)
+		} else {
+			out.PluginToken, e = repo.CreatePlugin(ctx, store.ExternalManifest{PluginID: p.PluginID, Name: p.Name, Version: p.Version, Description: p.Description, Capabilities: p.Capabilities, Mode: "http", RepoURL: p.RepoURL}, "", grants)
+		}
 		if e != nil {
 			return out, e
 		}
+		trace.RegisterSecret(out.PluginToken)
+		if e = repo.UpdatePluginInstallMeta(ctx, p.PluginID, st.Source, st.RegistryID, true, p.Runtime); e != nil {
+			return out, e
+		}
+		botURL := s.External.PluginCallbackURL(in.BotURL)
+		run, e := s.Runner.Install(ctx, p.PluginID, pluginrunner.InstallRequest{Version: p.Version, ArtifactURL: a.URL, DownloadProxy: st.Proxy, SHA256: a.SHA256, MaxBytes: 64 << 20, Entrypoint: p.Entrypoint, BotBaseURL: botURL, PluginToken: out.PluginToken})
+		if e != nil {
+			// A failed upgrade may restore the previous binary; keep its callback in sync with DB.
+			if installed {
+				repair, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				if updateErr := s.Runner.UpdateCallback(repair, p.PluginID, botURL, out.PluginToken); updateErr != nil {
+					out.Warning = "Token 已轮换，但 Runner 回连更新失败，请重试轮换 Token"
+				}
+				cancel()
+			}
+			return out, e
+		}
 		out.EndpointURL = run.EndpointURL
-		createdSlot := false
+		validated := false
 		if !installed {
 			defer func() {
-				if err == nil {
-					return
+				if err != nil && !validated {
+					cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					defer stop()
+					_ = s.Runner.Operate(cleanup, p.PluginID, "delete", false)
 				}
-				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer cancel()
-				partial, readErr := repo.Plugin(cleanupCtx, p.PluginID)
-				validSlot := createdSlot
-				if readErr == nil {
-					validSlot = partial.PluginID == p.PluginID && partial.Mode == "http" && partial.EndpointURL == run.EndpointURL && partial.EndpointToken == run.BearerToken
-				}
-				if validSlot {
-					// A config delivery can fail after Connect creates a valid slot.
-					_ = repo.UpdatePluginInstallMeta(cleanupCtx, p.PluginID, st.Source, st.RegistryID, true, p.Runtime)
-					return
-				}
-				_ = s.Runner.Operate(cleanupCtx, p.PluginID, "delete", false)
 			}()
+		}
+		if e = repo.UpdateEndpoint(ctx, p.PluginID, run.EndpointURL, run.BearerToken, p.Version, st.Source); e != nil {
+			return out, e
 		}
 		var manifest store.ExternalManifest
 		if e = s.External.httpPlugin(ctx, run.EndpointURL, run.BearerToken, "GET", "manifest", nil, &manifest); e != nil {
@@ -436,34 +452,24 @@ func (s *StoreService) ConfirmStoreInstall(ctx context.Context, in ConfirmInstal
 		if manifest.PluginID != p.PluginID || manifest.Version != p.Version {
 			return out, store.InputError("运行中 Manifest 与预览版本不一致")
 		}
-		if installed {
-			if e = repo.UpdateEndpoint(ctx, p.PluginID, run.EndpointURL, run.BearerToken, p.Version, st.Source); e != nil {
-				return out, e
-			}
-			if _, e = s.External.RegisterManifest(ctx, p.PluginID, manifest); e != nil {
-				return out, e
-			}
-			if !sameCapabilities(grants, old.GrantedCapabilities) {
-				if e = repo.GrantPluginCapabilities(ctx, p.PluginID, grants, in.Actor); e != nil {
-					return out, e
-				}
-			}
-			if e = s.External.SyncControl(ctx, p.PluginID); e != nil {
-				return out, e
-			}
-			if !old.Enabled {
-				if e = s.Runner.Operate(ctx, p.PluginID, "disable", false); e != nil {
-					return out, e
-				}
-			}
-		} else {
-			var token string
-			token, _, e = s.External.Connect(ctx, PluginConnect{ExternalManifest: store.ExternalManifest{PluginID: p.PluginID, Mode: "http", EndpointURL: run.EndpointURL}, BearerToken: run.BearerToken, GrantedCapabilities: &grants})
-			createdSlot = token != ""
-			if e != nil {
+		validated = true
+		if _, e = s.External.RegisterManifest(ctx, p.PluginID, manifest); e != nil {
+			return out, e
+		}
+		if installed && !sameCapabilities(grants, old.GrantedCapabilities) {
+			if e = repo.GrantPluginCapabilities(ctx, p.PluginID, grants, in.Actor); e != nil {
 				return out, e
 			}
 		}
+		if e = s.External.SyncControl(ctx, p.PluginID); e != nil {
+			return out, e
+		}
+		if installed && !old.Enabled {
+			if e = s.Runner.Operate(ctx, p.PluginID, "disable", false); e != nil {
+				return out, e
+			}
+		}
+
 	case "local_pull":
 		if installed {
 			out.PluginToken, e = repo.RotatePluginToken(ctx, p.PluginID)
@@ -518,9 +524,29 @@ func (s *StoreService) ConfirmStoreInstall(ctx context.Context, in ConfirmInstal
 		// JSON strings are valid YAML scalars, including untrusted image names.
 		quote := func(v string) string { b, _ := json.Marshal(v); return string(b) }
 		out.EndpointURL = "http://" + alias + ":8080"
-		out.Compose = fmt.Sprintf("services:\n  %s:\n    image: %s\n    environment:\n      PLUGIN_MODE: http\n      PLUGIN_AUTO_SCHEDULE: 'false'\n      PLUGIN_SERVER_HOST: 0.0.0.0\n      PLUGIN_SERVER_PORT: '8080'\n      PLUGIN_SERVER_BEARER_TOKEN: %s\n    networks: [lunarvow_qq]\nnetworks:\n  lunarvow_qq:\n    external: true\n", alias, quote(p.DockerImage), quote(out.BearerToken))
-		out.Warning = "启动此 Compose 服务后，使用 endpoint_url 与 bearer_token 接入 HTTP 插件"
-		return out, nil
+
+		if installed {
+			out.PluginToken, e = repo.RotatePluginToken(ctx, p.PluginID)
+			if e == nil {
+				e = repo.UpdateEndpoint(ctx, p.PluginID, out.EndpointURL, out.BearerToken, p.Version, st.Source)
+			}
+			if e == nil && !sameCapabilities(grants, old.GrantedCapabilities) {
+				e = repo.GrantPluginCapabilities(ctx, p.PluginID, grants, in.Actor)
+			}
+		} else {
+			out.PluginToken, e = repo.CreatePlugin(ctx, store.ExternalManifest{PluginID: p.PluginID, Name: p.Name, Version: p.Version, Description: p.Description, Capabilities: p.Capabilities, Mode: "http", EndpointURL: out.EndpointURL, RepoURL: p.RepoURL}, out.BearerToken, grants)
+		}
+		if e != nil {
+			return out, e
+		}
+		trace.RegisterSecret(out.PluginToken)
+		trace.RegisterSecret(out.BearerToken)
+		botURL := s.External.PluginCallbackURL(in.BotURL)
+		// Escape Compose interpolation as well as YAML syntax.
+		composeQuote := func(v string) string { return quote(strings.ReplaceAll(v, "$", "$$")) }
+		out.Compose = fmt.Sprintf("services:\n  %s:\n    image: %s\n    environment:\n      PLUGIN_MODE: http\n      PLUGIN_AUTO_SCHEDULE: 'false'\n      PLUGIN_SERVER_HOST: 0.0.0.0\n      PLUGIN_SERVER_PORT: '8080'\n      PLUGIN_SERVER_BEARER_TOKEN: %s\n      LUNARVOW_BASE_URL: %s\n      LUNARVOW_PLUGIN_ID: %s\n      LUNARVOW_PLUGIN_TOKEN: %s\n    networks: [lunarvow_qq]\nnetworks:\n  lunarvow_qq:\n    external: true\n", alias, composeQuote(p.DockerImage), composeQuote(out.BearerToken), composeQuote(botURL), composeQuote(p.PluginID), composeQuote(out.PluginToken))
+		out.Warning = "启动 Compose 服务后，插件使用内置回连凭据注册 Manifest 并调用宿主能力"
+
 	}
 	e = repo.UpdatePluginInstallMeta(ctx, p.PluginID, st.Source, st.RegistryID, p.Runtime == "managed_binary", p.Runtime)
 	return out, e

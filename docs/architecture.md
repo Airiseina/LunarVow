@@ -11,7 +11,7 @@ LunarVow 是一个面向个人日常使用的**高度拟人化 QQ 聊天机器�
 - **普通用户视角**：如同真人好友或群友。Bot 根据语境自然决定是否临时联网查资料、发送应景表情包、阅读当轮发送的 TXT/Markdown 文件、记下私聊或群聊中的口头提醒约定，并记住高好感度好友的偏好与共同经历。普通用户**零控制开关权限**，仅保留本人历史记忆的口头遗忘与隐私收紧权利。
 - **管理员视角（17 页 Vue 3 单二进制管理面板 + 管理员本人非匿名私聊 `/管理` / `/bot` 命令）**：
   - 掌握负分好友/群聊的唯一解封权限、多套热切换角色人设（内置默认星奈 `sena-v3`）、多 Provider 与 9 角色模型热绑定/探测、通用合并转发推送（`POST /api/admin/push/forward`）、全局知识库管理、表情池配置与低频巡视、高分群双态节奏与主动开场配置、主动私聊配置、L0–L3 记忆检查/只读召回沙盒与 RAPTOR/Graph 运行期热开关、RSI 启停与风格版本回滚、星奈见闻池与条数配额、定时与日程、纯 NapCat 形象与空间开关/熔断恢复、外部插件平台与实时 SSE 链路日志。
-  - 热点简报、本地刷 B 站、追番/听歌采集等外部业务统一作为独立插件容器/进程通过外部插件协议 v2.1 接入，主程序不硬编码具体业务采集器。
+  - 热点简报、本地刷 B 站、追番/听歌采集等外部业务统一作为独立插件容器/进程通过外部插件协议 v2.4 接入，主程序不硬编码具体业务采集器。
 
 ### 1.2 核心技术栈与资源约束
 
@@ -252,9 +252,9 @@ RSI 模块与实时聊天主链路解耦（默认关闭，详见 [rsi.md](rsi.md
 | **4C4G 云服务器** | NapCatQQ 4.18.42（≤ 1 GB）+ Go 核心主进程（≤ 512 MB）+ PostgreSQL 17（≤ 1200 MB）+ 可选 SeaweedFS 3.79（256 MB）+ 可选 OpenSERP `--raw`（128 MB） | 24 小时承载 QQ 聊天、好感度、四层记忆、自主上网、统一日程/节日/主动调度、NapCat 形象与空间维护、17 页管理面板与外部插件网关 |
 | **本地电脑（可选）** | 基于 `sdk/external` 的 **`pull` 模式独立 Go 插件**（如本地热点简报、家庭 IP 采集类插件） | 通过 `pull` 30 秒反向心跳直连云端，**免 FRP 内网穿透、免插件侧配置 LLM API Key**；离线时心跳中断自动跳过零积压，不影响云端核心服务 |
 
-### 6.2 外部插件平台 v2.2 与 `sdk/external`
+### 6.2 外部插件平台 v2.4 与 `sdk/external`
 
-详见 [外部插件协议 v2.1 与纯 Go SDK 规范](plugin-protocol.md) 与 [sdk/external/README.md](../sdk/external/README.md)：
-- **双模接入与细粒度权限**：支持 `pull` / `http` 接入与单插件独立 Scoped Bearer Token；数据库严格分离 Manifest 声明的 `capabilities` 与管理员实授 `granted_capabilities`（`/register` 不可覆盖防自提权），涵盖 `pull_read`、`push_forward`、`life_feed`、`profile_write` 与远期预留的 `chat_tool`。HTTP 插件支持在管理台配置每日最多 6 个北京时间定时自动拉取并转发槽位，由后台每 30 秒原子占位后在事务外调用主程序总结并推送。
+详见 [外部插件协议 v2.4 与纯 Go SDK 规范](plugin-protocol.md) 与 [sdk/external/README.md](../sdk/external/README.md)：
+- **双模接入与细粒度权限**：支持 `pull` / `http` 接入与单插件独立 Scoped Bearer Token；数据库严格分离 Manifest 声明的 `capabilities` 与管理员实授 `granted_capabilities`（`/register` 不可覆盖防自提权），涵盖 `pull_read`、`push_forward`、`llm_digest`、`life_feed`、`profile_write` 与 `chat_tool`。所有声明动作的插件均可配置每日最多6个北京时间定时动作槽位，后台每30秒在短事务中原子占位，再在事务外调用通用动作（HTTP直调或pull入队）。`llm_digest`只处理插件自带提示词与公开素材，复用面板digest模型，不加载个人聊天记忆或画像；内容规则与排版由插件负责。`pull_read`继续供自主上网读取公开素材。托管/容器插件自动取得Scoped回连凭据，回连地址由 `LUNARVOW_PLUGIN_CALLBACK_URL` 指定。
 - **动态配置表单与轻量化观测**：支持 `string`/`text`/`int`/`float`/`bool`/`time`/`select`/`secret`/`list`/`object` 完整 Schema、排序、折叠分组与字段级嵌套校验标红；心跳可选上报最近 15 行脱敏日志并在管理台折叠查看。
-- **零第三方依赖 Go SDK（`github.com/Airiseina/LunarVow/sdk/external`）**：内置强类型 Schema Builder、双模 `Runner`、原子命令防重持久化、脱敏环形日志处理器 `RingLogHandler` 与云端能力客户端（`Push` / `ReportLifeFeed` / `RequestProfileAction` / `HasCapability`）。
+- **零第三方依赖 Go SDK（`github.com/Airiseina/LunarVow/sdk/external`）**：内置强类型 Schema Builder、双模 `Runner`、原子命令防重持久化、脱敏环形日志处理器 `RingLogHandler` 与云端能力客户端（`Digest` / `Push` / `ReportLifeFeed` / `RequestProfileAction` / `HasCapability`）。

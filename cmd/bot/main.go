@@ -303,7 +303,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		ledger.Blobs = blobs
 		return ledger.TestSurfURL(c, rawURL, gateway.StickerTag, gateway.ReviewProfileAvatar)
 	}
-	options.ExternalPlugins = &pluginhost.ExternalService{HTTPClient: client, AdminID: cfg.QQ.AdminID, SummarizeBriefingWithOptions: pluginhost.BriefingSummarizerWithOptions(gateway.SummarizePluginMaterials), Open: func(c context.Context) (pluginhost.ExternalRepository, error) {
+	options.ExternalPlugins = &pluginhost.ExternalService{HTTPClient: client, AdminID: cfg.QQ.AdminID, Digest: gateway.DigestPlugin, CallbackURL: cfg.PluginCallbackURL, CallbackListen: cfg.HTTP.Listen, Open: func(c context.Context) (pluginhost.ExternalRepository, error) {
 		ledger, err := options.Console.Ledger(c)
 		if err != nil {
 			return nil, err
@@ -325,6 +325,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 			return ids, nil
 		},
 	}
+	options.ExternalPlugins.Runner = options.PluginStore.Runner
 	srv := &http.Server{
 		ReadHeaderTimeout: 3 * time.Second,
 		WriteTimeout:      30 * time.Second,
