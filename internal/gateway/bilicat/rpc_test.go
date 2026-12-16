@@ -1,0 +1,97 @@
+package bilicat
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"lunarvow/internal/gateway"
+	"lunarvow/internal/gateway/bilicat/internal/v1"
+)
+
+func (c *client) request() request {
+	c.Helper()
+	b, err := json.Marshal(c.read())
+	if err != nil {
+		c.Fatal(err)
+	}
+	var f struct{ Data request }
+	if err = json.Unmarshal(b, &f); err != nil || f.Data.TimeoutMS > 6000 || f.Data.Echo == "" {
+		c.Fatal(f, err)
+	}
+	return f.Data
+}
+
+func TestRPC(t *testing.T) {
+	c := setup(t, "resume")
+	c.connect("resume")
+	r := gateway.OutboundRequest{
+		PeerID:         "2",
+		Text:           "hello",
+		ActionID:       other,
+		IdempotencyKey: "key",
+		ReplyTo: gateway.ReplyTarget{MsgKey: "3",
+			Seq:        "4",
+			OccurredAt: time.Now()},
+		ExpiresAt: time.Now().Add(time.Minute),
+	}
+	receipt := v1.Receipt{ActionID: other, PeerID: "2", MsgKey: "5", MsgType: 1, Format: "text", Evidence: "platform_ack", ConfirmedAt: utc(time.Now())}
+	results := make(chan gateway.OutboundResult, 1)
+	send := func() { out, _ := c.hub.SendDM(c.ctx, "source", r); results <- out }
+	for _, outcome := range []string{"confirmed", "not_sent", "unknown"} {
+		go send()
+		q := c.request()
+		if q.Action != v1.SendDMText || q.ActionID != other || q.Key != "key" {
+			t.Fatal(q)
+		}
+		switch outcome {
+		case "confirmed":
+			c.send("action.response", v1.WriteActionResponse{Action: q.Action, Echo: q.Echo, ActionID: other, Outcome: outcome, Status: "ok", Result: receipt})
+		case "not_sent":
+			c.send("action.response", v1.WriteActionFailure{Action: q.Action, Echo: q.Echo, ActionID: other, Outcome: outcome, Status: "failed", Code: "BUSY", Retryable: true, RetryAfterMS: new(int64(1000))})
+		case "unknown":
+			c.send("action.response", v1.WriteActionUnknown{Action: q.Action, Echo: q.Echo, ActionID: other, Outcome: outcome, Status: "unconfirmed", Code: "UNCONFIRMED"})
+		}
+		if out := <-results; out.Outcome != outcome || out.Retryable != (outcome == "not_sent") || outcome == "confirmed" && out.PlatformMessageID != "5" {
+			t.Fatal(out)
+		}
+	}
+	go func() { out, _ := c.hub.GetDelivery(c.ctx, "source", other, "key"); results <- out }()
+	q := c.request()
+	if q.Action != v1.GetDelivery {
+		t.Fatal(q)
+	}
+	c.send("action.response", v1.ReadOrAdminResponse[any]{Echo: q.Echo, Action: q.Action, Status: "ok", Result: v1.ConfirmedDelivery{State: "confirmed", Receipt: receipt}})
+	if out := <-results; out.Outcome != "confirmed" || out.PlatformMessageID != "5" {
+		t.Fatal(out)
+	}
+	video := make(chan gateway.InspectEvidence, 1)
+	go func() { v, _ := c.hub.InspectVideo(c.ctx, gateway.VideoRef{AID: "7"}); video <- v }()
+	q = c.request()
+	if q.Action != v1.InspectVideo || len(q.Params.(map[string]any)["include"].([]any)) != 2 {
+		t.Fatal(q)
+	}
+	c.send("action.response", v1.ReadOrAdminResponse[any]{Echo: q.Echo, Action: q.Action, Status: "ok", Result: json.RawMessage(`{"video":{"title":"clip"},"official":{"summary":"story"},"stages":[{"stage":"subtitle","status":"timeout"}]}`)})
+	if v := <-video; v.Video.Title != "clip" || v.OfficialSummary != "story" || !v.Partial {
+		t.Fatal(v)
+	}
+	done := make(chan error, 1)
+	go func() { done <- c.hub.ResetCircuit(c.ctx, "source", "dm.write", 3) }()
+	q = c.request()
+	if q.Action != v1.ResetCircuit {
+		t.Fatal(q)
+	}
+	c.send("action.response", v1.ReadOrAdminResponse[any]{Echo: q.Echo, Action: q.Action, Status: "ok", Result: struct{}{}})
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.hub.BrowseFeed(c.ctx, "source", gateway.BrowseRequest{}); err != gateway.ErrUnsupported {
+		t.Fatal(err)
+	}
+	go send()
+	c.request()
+	c.conn.CloseNow()
+	if out := <-results; out.Outcome != "unknown" || out.Retryable {
+		t.Fatal(out)
+	}
+}
