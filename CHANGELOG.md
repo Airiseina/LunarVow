@@ -1,5 +1,7 @@
 # 变更记录
 
+- 2026-12-16：阶段五多平台聚合网关，升级须执行迁移 `00012_multi_platform_gateway.sql`。新增 `internal/gateway` Hub、`bilicat.v1` 与 `channel.v1`，支持同源私信收发、QQ OneBot `json` 卡片解析和经 `SubmitDigest` 调用 `SummarizeVideo`。各平台由 `gateway_browse` 独立巡航，见闻可按来源筛选。新增 `/api/admin/gateway/*` 与 `GatewayView.vue` 管理凭据、授权、频率及熔断。
+
 - 2026-12-15：外部插件协议 v2.4 解耦业务：新增通用 llm_digest 与纯标准库 SDK Digest；托管/容器插件自动取得 Scoped 回连凭据，托管 Token 轮换同步 Runner；定时配置复用 schedule_options 触发任意声明动作（HTTP/pull），删除主仓简报提示词、专属路由及条数/主题/去重表单，后台已重建；新增 LUNARVOW_PLUGIN_CALLBACK_URL（Compose 默认 http://bot:8080），无新增数据库迁移。
 
 - 2026-12-15：LLM 角色默认各自 5 并发，聊天消费同步扩为 5；`model.role_concurrency` / `LUNARVOW_MODEL_ROLE_CONCURRENCY` 支持 0（默认 5）或 1..32。新增可选 `digest` 内容解析绑定，未配置/disabled 跟随 summary；每日简报与见闻经独立 64 容量 FIFO Worker 队列解析，满载可取消等待，停机排空。见闻持久队列并发持续排空，保留小时额度与租约校验；无新增迁移。数据库默认连接数由 8 调为 16，允许 1..64，旧显式配置兼容。

@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -343,6 +344,34 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	}
 	channelDB := &store.Store{Pool: pool}
 	hub := channels.NewHub(channelDB)
+	hub.OnAlert = func(a channels.PlatformAlert) {
+		// Keep client-supplied reasons, peer IDs and arbitrary status text out of logs.
+		label := func(v string) string {
+			switch v {
+			case "auth", "storage", "link", "global", "browse", "dm", "read", "write",
+				"dm.read", "dm.write", "relation", "video.view", "conclusion", "subtitle", "comment", "danmaku", "dynamic.write",
+				"content.browse", "browse_feed", "degraded", "draining", "open", "half_open", "closed", "expired", "missing", "invalid", "ready", "reset", "offline", "online", "ok", "circuit_open":
+				return v
+			}
+			return "other"
+		}
+		log.Warn("gateway status changed", "source_id", a.SourceID, "scope", label(a.Scope), "state", label(a.Current), "revision", a.Revision, "until", a.Until)
+	}
+	var once sync.Once
+	var runner *scheduler.GatewayBrowseRunner
+	browseRunner := func(source string) *scheduler.GatewayBrowseRunner {
+		once.Do(func() {
+			runner = &scheduler.GatewayBrowseRunner{Store: channelDB, Hub: hub, LifeFeedSourceID: source, WakeLifeFeed: options.WakeLifeFeed}
+		})
+		return runner
+	}
+	options.Gateway = &transport.GatewayAdmin{Store: channelDB, Hub: hub, BrowseNow: func(c context.Context, id string) (scheduler.GatewayBrowseSummary, error) {
+		ledger, err := options.Console.Ledger(c)
+		if err != nil {
+			return scheduler.GatewayBrowseSummary{}, errors.New("gateway life feed source unavailable")
+		}
+		return browseRunner(ledger.SourceID).BrowseNow(c, id)
+	}}
 	dm := channels.NewRuntime(hub, channelDB, gateway)
 	options.BiliCat = bilicat.NewHandler(hub)
 	options.Channel = channel.NewHandler(hub)
@@ -387,8 +416,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		go func() {
 			defer close(qqDone)
 			qqruntime.Runtime{RunGatewayBrowse: func(c context.Context, source string) {
-				runner := &scheduler.GatewayBrowseRunner{Store: channelDB, Hub: hub, LifeFeedSourceID: source, WakeLifeFeed: background.WakeLifeFeed}
-				scheduler.RunGatewayBrowse(c, runner, log)
+				scheduler.RunGatewayBrowse(c, browseRunner(source), log)
 			}, VideoInspector: hub, WeatherCity: cfg.QQ.WeatherCity, RSSURLs: cfg.Surf.RSSURLs,
 				Client: qqClient, Pool: pool, Policy: policy, Log: log, Chat: gateway, Lookup: lookup, Memory: mem,
 				AdminID: cfg.QQ.AdminID, RSI: rsiService, Blobs: blobs, Signals: background, ExternalPlugins: options.ExternalPlugins,

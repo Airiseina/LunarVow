@@ -34,3 +34,56 @@ export async function api<T = any>(path: string, options: RequestInit = {}): Pro
   return body as T
 }
 export const post = <T = any>(path: string, value: unknown) => api<T>(path, { method: 'POST', body: JSON.stringify(value) })
+
+export interface GatewayRegistration {
+  platform: string
+  protocol: 'bilicat.v1' | 'channel.v1'
+  account_id: string
+  display_name: string
+}
+export interface GatewaySettings {
+  dm_enabled: boolean
+  dm_reply_max_chars: number
+  browse_enabled: boolean
+  browse_runs_per_day: number
+  browse_interval_minutes: number
+  browse_items_per_run: number
+  window_start_hour: number
+  window_end_hour: number
+  browse_options: Record<string, unknown>
+  next_browse_at?: string | null
+  last_browse_at?: string | null
+  last_browse_status?: string
+}
+export interface GatewayCircuit { bucket: string; state: string; revision: number; until?: string }
+export interface GatewayPlatform extends GatewayRegistration {
+  id: string
+  source_id: string
+  enabled: boolean
+  online: boolean
+  last_seen_at: string | null
+  advertised_capabilities: string[]
+  granted_capabilities: string[]
+  effective_capabilities: string[]
+  settings: GatewaySettings
+  browse_schema: unknown
+  health_json: {
+    state?: string; auth?: string; baseline?: string; pending_events?: number
+    unknown_writes?: number; circuits?: GatewayCircuit[]
+  }
+}
+const platforms = '/api/admin/gateway/platforms'
+const platformPath = (id: string) => platforms + '/' + encodeURIComponent(id)
+export const gatewayAPI = {
+  list: () => api<{ platforms: GatewayPlatform[] }>(platforms),
+  create: (input: GatewayRegistration) => post<{ platform: GatewayPlatform; token: string }>(platforms, input),
+  rotate: (id: string) => post<{ id: string; token: string }>(platformPath(id) + '/token', {}),
+  grants: (id: string, granted_capabilities: string[], enabled: boolean) =>
+    api<{ id: string }>(platformPath(id) + '/grants', { method: 'PUT', body: JSON.stringify({ granted_capabilities, enabled }) }),
+  settings: (id: string, settings: GatewaySettings) =>
+    api<GatewayPlatform>(platformPath(id) + '/settings', { method: 'PUT', body: JSON.stringify(settings) }),
+  browse: (id: string) => post<{ status: string; fetched: number; added: number }>(platformPath(id) + '/browse-now', {}),
+  reset: (id: string, circuit: GatewayCircuit) =>
+    post<{ id: string }>(platformPath(id) + '/circuit/reset', { bucket: circuit.bucket, expected_revision: circuit.revision }),
+  disable: (id: string) => api<{ id: string }>(platformPath(id), { method: 'DELETE' }),
+}

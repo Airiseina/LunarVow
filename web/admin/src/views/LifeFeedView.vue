@@ -1,9 +1,17 @@
 <script setup lang="ts">
-import { onMounted, onBeforeUnmount, reactive, ref } from 'vue'
+import { computed, onMounted, onBeforeUnmount, reactive, ref } from 'vue'
 import { MessagePlugin } from 'tdesign-vue-next'
 import { api, post } from '../api'
 
 const feeds = ref<any[]>([])
+const origin = ref('all')
+const origins: Record<string, string> = { all: '全部来源', plugin: '外部插件', surf: '自主上网', gateway: '多平台网关' }
+const filteredFeeds = computed(() => feeds.value.filter(f => origin.value === 'all' || (f.origin || 'plugin') === origin.value))
+function originLabel(f: any) {
+  const meta = f.raw_meta || f.meta
+  if (f.origin === 'gateway') return [origins.gateway, meta?.platform, meta?.account_id].filter(Boolean).join(' · ')
+  return f.plugin_id || origins[f.origin] || origins.plugin
+}
 const config = ref<any>({})
 const error = ref('')
 const busy = ref(false)
@@ -205,18 +213,22 @@ onBeforeUnmount(() => {
     </div>
   </section>
 
-  <section v-if="!feeds.length" class="card empty">
+  <div class="toolbar">
+    <t-select v-model="origin" style="width: 180px" :options="Object.entries(origins).map(([value, label]) => ({ value, label }))" />
+    <span class="muted">{{ filteredFeeds.length }} 条见闻</span>
+  </div>
+  <section v-if="!filteredFeeds.length" class="card empty">
     <span>✦</span>
     <h2>还没有带回来的见闻</h2>
-    <p class="muted">授权插件上报素材，或到「定时与日程」点一次立即上网。</p>
+    <p class="muted">可在「多平台网关」试刷、授权插件上报素材，或到「定时与日程」立即上网。</p>
   </section>
 
-  <section v-for="f in feeds" :key="f.id" class="card feed-card">
+  <section v-for="f in filteredFeeds" :key="f.id" class="card feed-card">
     <div class="feed-heading">
       <div>
         <div class="feed-meta">
           <t-tag :theme="states[f.state]?.theme || 'default'" variant="light">{{ states[f.state]?.label || f.state }}</t-tag>
-          <t-tag variant="outline">{{ f.plugin_id || (f.origin === 'surf' ? '自主上网' : '外部插件') }}</t-tag>
+          <t-tag variant="outline">{{ originLabel(f) }}</t-tag>
           <t-tag :theme="(f.images?.length || 0) > 0 ? 'primary' : 'default'" variant="light">
             {{ (f.images?.length || 0) > 0 ? `含 ${f.images.length} 张图片` : '未提取到图片' }}
           </t-tag>
