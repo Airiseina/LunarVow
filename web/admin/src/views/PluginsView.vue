@@ -137,7 +137,12 @@ async function saveConfig() {
   } finally { busy.value = false }
 }
 async function rotate() {
-  try { const result = await post(`/api/admin/plugins/${selected.value.plugin_id}/token`, {}); token.value = result.plugin_token; if(result.warning) MessagePlugin.warning(result.warning) }
+  try {
+    const result = await post(`/api/admin/plugins/${selected.value.plugin_id}/token`, {})
+    token.value = result.plugin_token
+    if (result.warning) MessagePlugin.warning(result.warning)
+    else MessagePlugin.success(selected.value?.managed_by_runner ? '新 Token 已生成并自动同步至 plugin-runner，无需手动填写' : '新 Token 已生成，请复制到外部插件环境变量')
+  }
   catch (e: any) { MessagePlugin.error(e.message) }
 }
 async function runAction(id: string) {
@@ -264,7 +269,6 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
               <span class="meta-label">已授能力</span>
               <div v-if="p.granted_capabilities?.length" class="chip-list compact">
                 <t-tag v-for="cap in p.granted_capabilities" :key="cap" size="small" variant="light">{{ capabilityLabels[cap] || cap }}</t-tag>
-                <t-tag v-if="p.mode === 'http' && p.granted_capabilities.includes('pull_read')" size="small" theme="success" variant="light">支持主程序图文推送</t-tag>
               </div>
               <span v-else class="muted">未授予任何能力（点击「配置与管理」授权）</span>
             </div>
@@ -518,7 +522,7 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
 
         <details class="sub-block">
           <summary>其他平台能力（该插件未声明）</summary>
-          <p class="muted">该插件未实现以下能力，勾选不会生效；注：「推送图文卡片」仅用于外部插件自行推回 Bot，云端托管插件只需在上方勾选「读取公开素材」，即可由主程序直接总结并推送 QQ 图文卡片；聊天指令工具仅向好感度 ≥60 的好友开放，低分群须真实 @机器人。</p>
+          <p class="muted">该插件未实现以下能力，勾选不会生效；注：「调用宿主解析模型」与「推送图文卡片」适用于云端托管、容器及本地插件；「读取公开素材」仅用于自主上网与见闻流拉取素材；聊天指令工具仅向好感度 ≥60 的好友开放，低分群须真实 @机器人。</p>
           <div class="cap-grid">
             <label v-for="cap in otherCaps" :key="cap" class="cap-card" :class="{checked: selected.granted_capabilities?.includes(cap)}">
               <input v-model="selected.granted_capabilities" type="checkbox" :value="cap" @change="saveCaps" />
@@ -529,13 +533,14 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
 
         <div class="sub-block token-card">
           <h3>插件接入 Token 轮换</h3>
-          <p class="muted">用于本地电脑（拉取模式）或外部推送认证。轮换后旧 Token 立即失效，请同步更新外部插件配置；云端托管插件仅被动提供 HTTP 素材时通常无需手动轮换。</p>
+          <p v-if="selected.managed_by_runner" class="muted">用于云端托管插件回连主程序（如调用宿主解析模型、推送图文卡片等）。安装和升级时由 <code>plugin-runner</code> 自动注入，无需手动填写；若旧版升级后缺少凭据或需重置，点击下方按钮会自动同步新 Token 并重启插件。</p>
+          <p v-else class="muted">用于本地电脑（拉取模式）或独立容器插件回连主程序认证。轮换后旧 Token 立即失效，请同步更新外部插件的 <code>LUNARVOW_PLUGIN_TOKEN</code> 环境变量。</p>
           <div class="toolbar">
-            <t-button variant="outline" @click="rotate">生成新 Token</t-button>
+            <t-button variant="outline" @click="rotate">{{ selected.managed_by_runner ? '生成并自动同步新 Token' : '生成新 Token' }}</t-button>
             <t-button v-if="token" variant="text" @click="copyPluginText(token)">复制 Token</t-button>
           </div>
           <label v-if="token" class="token-field">
-            一次性 Token（关闭抽屉后不再展示）
+            {{ selected.managed_by_runner ? '一次性 Token（已自动同步给云端托管插件，无需手动填写；关闭抽屉后不再展示）' : '一次性 Token（请复制到外部插件环境变量，关闭抽屉后不再展示）' }}
             <input :value="token" readonly @focus="($event.target as HTMLInputElement).select()" />
           </label>
         </div>
@@ -708,7 +713,7 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
       <p class="notice" role="status">{{ installResult.runtime==='docker_compose' ? 'Compose 片段已准备好。' : `${preview?.entry.name || installResult.plugin_id} 已安装。` }}</p>
       <p v-if="installResult.warning" class="error">{{ installResult.warning }}</p>
       <template v-if="installResult.runtime==='managed_binary'">
-        <p>插件已由云端运行时托管，可立即进入动态配置勾选信源或调整参数。</p>
+        <p>插件已由云端运行时托管并自动注入回连凭据，无需手动填写 Token，可立即进入动态配置调整参数。</p>
         <t-button :disabled="installing" @click="configureInstalled(installResult.plugin_id)">打开插件配置</t-button>
       </template>
       <template v-if="installResult.runtime==='local_pull'">
