@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"lunarvow/internal/app"
+	"lunarvow/internal/gateway/channel"
 	"lunarvow/internal/pluginhost"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
@@ -30,6 +31,8 @@ type Options struct {
 	TestSurfURL       func(context.Context, string) (store.SurfURLTestReport, error)
 	SendMediaEnabled  bool
 	OneBot            http.Handler
+	BiliCat           http.Handler
+	Channel           http.Handler
 	QQSummary         func(context.Context) (qq.Summary, error)
 	Models            *ModelAdmin
 	Tasks             *store.Tasks
@@ -117,6 +120,12 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 	router.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"state": "alive"})
 	})
+	if len(options) > 0 && options[0].Channel != nil {
+		router.GET(channel.Path, gin.WrapH(options[0].Channel))
+	}
+	if len(options) > 0 && options[0].BiliCat != nil {
+		router.GET("/bilicat/v1/ws", gin.WrapH(options[0].BiliCat))
+	}
 	if len(options) > 0 && options[0].OneBot != nil {
 		router.GET("/onebot/v11/ws", gin.WrapH(options[0].OneBot))
 	}

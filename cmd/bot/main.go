@@ -20,6 +20,9 @@ import (
 	"lunarvow/internal/config"
 	"lunarvow/internal/diagnostics"
 	"lunarvow/internal/fault"
+	channels "lunarvow/internal/gateway"
+	"lunarvow/internal/gateway/bilicat"
+	"lunarvow/internal/gateway/channel"
 	"lunarvow/internal/memory/retriever"
 	"lunarvow/internal/model"
 	"lunarvow/internal/napcat"
@@ -338,6 +341,15 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	if err != nil {
 		return fault.New(fault.HTTP, "cannot bind http.listen; check address and port availability")
 	}
+	channelDB := &store.Store{Pool: pool}
+	hub := channels.NewHub(channelDB)
+	dm := channels.NewRuntime(hub, channelDB, gateway)
+	options.BiliCat = bilicat.NewHandler(hub)
+	options.Channel = channel.NewHandler(hub)
+	channelCtx, stopChannels := context.WithCancel(ctx)
+	channelDone := make(chan struct{})
+	go func() { defer close(channelDone); dm.Run(channelCtx) }()
+	defer func() { stopChannels(); <-channelDone }()
 	if cfg.QQ.ReverseWS || cfg.QQ.WebSocketURL != "" {
 		background := qqruntime.NewBackgroundSignals()
 		options.WakeProfile = background.WakeProfile
@@ -374,7 +386,10 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		qqDone := make(chan struct{})
 		go func() {
 			defer close(qqDone)
-			qqruntime.Runtime{WeatherCity: cfg.QQ.WeatherCity, RSSURLs: cfg.Surf.RSSURLs,
+			qqruntime.Runtime{RunGatewayBrowse: func(c context.Context, source string) {
+				runner := &scheduler.GatewayBrowseRunner{Store: channelDB, Hub: hub, LifeFeedSourceID: source, WakeLifeFeed: background.WakeLifeFeed}
+				scheduler.RunGatewayBrowse(c, runner, log)
+			}, VideoInspector: hub, WeatherCity: cfg.QQ.WeatherCity, RSSURLs: cfg.Surf.RSSURLs,
 				Client: qqClient, Pool: pool, Policy: policy, Log: log, Chat: gateway, Lookup: lookup, Memory: mem,
 				AdminID: cfg.QQ.AdminID, RSI: rsiService, Blobs: blobs, Signals: background, ExternalPlugins: options.ExternalPlugins,
 			}.Run(qqCtx)
