@@ -337,7 +337,8 @@ func (g *Gateway) Chat(ctx context.Context, id string, messages []Message, still
 		return "", err
 	}
 	styleBody, version := "", persona.Version
-	if g.Styles != nil {
+	externalDM := len(messages) > 0 && messages[0].Context != nil && messages[0].Context.EventKind == "gateway_dm"
+	if g.Styles != nil && !externalDM {
 		if style, e := g.Styles.ActiveStyle(ctx); e == nil && style.Body != "" {
 			styleBody = style.Body
 			version += "+rsi:" + strconv.FormatInt(style.Revision, 10)
@@ -350,6 +351,9 @@ func (g *Gateway) Chat(ctx context.Context, id string, messages []Message, still
 		}
 		eventID = m.Context.EventID
 		switch {
+		case m.Context.EventKind == "gateway_dm":
+			// Gateway DMs have an event but no QQ turns row.
+			operation, id = "chat.gateway_dm", ""
 		case m.Context.EventKind == "qq_schedule_fire":
 			operation = "chat.schedule"
 		case m.Context.EventKind == "qq_group_open":

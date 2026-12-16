@@ -257,7 +257,7 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 		}
 		hasMedia := len(media) > 0
 		for _, seg := range m.Segments {
-			hasMedia = hasMedia || seg.Type == "image" || seg.Type == "mface" || seg.Type == "forward" && seg.Data["id"] != ""
+			hasMedia = hasMedia || seg.Type == "image" || seg.Type == "mface" || seg.Type == "bilibili_video" || seg.Type == "forward" && seg.Data["id"] != ""
 		}
 		if strings.TrimSpace(m.Text) == "" && !hasMedia {
 			return drop("empty_group_message")
@@ -315,7 +315,7 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 		if m.Observed && strings.TrimSpace(m.Text) == "" {
 			hasImage := false
 			for _, segment := range m.Segments {
-				hasImage = hasImage || segment.Type == "image" || segment.Type == "mface" || segment.Type == "forward" && segment.Data["id"] != ""
+				hasImage = hasImage || segment.Type == "image" || segment.Type == "mface" || segment.Type == "bilibili_video" || segment.Type == "forward" && segment.Data["id"] != ""
 			}
 			if !hasImage {
 				return true, tx.Commit(ctx)

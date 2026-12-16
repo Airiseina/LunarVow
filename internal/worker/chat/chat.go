@@ -23,15 +23,16 @@ import (
 )
 
 type Worker struct {
-	Gateway     *model.Gateway
-	Policy      qq.Policy
-	Friends     func(context.Context) ([]string, error)
-	Download    func(context.Context, qq.Segment) ([]byte, error)
-	ReadFile    readFile
-	ReadForward func(context.Context, string) ([]napcat.ForwardNode, error)
-	Log         *slog.Logger
-	RSI         *store.RSI
-	GroupNames  func(context.Context, string) map[string]string
+	VideoContext func(context.Context, qq.Message) string
+	Gateway      *model.Gateway
+	Policy       qq.Policy
+	Friends      func(context.Context) ([]string, error)
+	Download     func(context.Context, qq.Segment) ([]byte, error)
+	ReadFile     readFile
+	ReadForward  func(context.Context, string) ([]napcat.ForwardNode, error)
+	Log          *slog.Logger
+	RSI          *store.RSI
+	GroupNames   func(context.Context, string) map[string]string
 }
 
 type turnLedger interface {
@@ -140,6 +141,11 @@ func (w Worker) Run(ctx context.Context, ledger turnLedger, t *store.Turn) {
 	case len(input) == 0:
 		code = "empty_input"
 	default:
+		if w.VideoContext != nil && (!t.Proactive || t.EventKind == "qq_message") {
+			if video := w.VideoContext(run, t.Message); video != "" {
+				input = append(input, model.Message{Role: "user", Kind: "context", Text: video})
+			}
+		}
 		input = w.withImages(run, ledger, t, input, active)
 		text, err = w.Gateway.Chat(run, t.ID, input, active)
 		code = model.Code(err)

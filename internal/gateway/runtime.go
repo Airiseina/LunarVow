@@ -1,0 +1,296 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"lunarvow/internal/model"
+	"lunarvow/internal/prompt"
+	"lunarvow/internal/qq"
+	"lunarvow/internal/store"
+)
+
+type RuntimeStore interface {
+	GetGatewayPlatformBySourceID(context.Context, string) (store.GatewayPlatform, error)
+	GetChannelSendState(context.Context, string, string) (store.ChannelSendState, error)
+	ListChannelL0History(context.Context, string, string, int) ([]store.ChannelHistoryMessage, error)
+	ListBotPublicMemories(context.Context, int) ([]string, error)
+	EnqueueGatewayOutboundAction(context.Context, store.GatewayAction) (string, error)
+	ClaimGatewayOutbox(context.Context, string) (*store.GatewayAction, error)
+	ListUnresolvedGatewayActions(context.Context, string) ([]store.GatewayAction, error)
+	SettleGatewayOutboxConfirmed(context.Context, store.GatewayAction, string, string) error
+	SettleGatewayOutboxCancelled(context.Context, store.GatewayAction, string) error
+	SettleGatewayOutboxFailed(context.Context, store.GatewayAction, string) error
+	SettleGatewayOutboxUnknown(context.Context, store.GatewayAction, string) error
+}
+type Models interface {
+	VideoSummarizer
+	Chat(context.Context, string, []model.Message, func(context.Context) bool) (string, error)
+}
+
+type Runtime struct {
+	hub                *Hub
+	db                 RuntimeStore
+	models             Models
+	inbound            chan InboundMessage
+	wake, online, done chan struct{}
+}
+
+func NewRuntime(h *Hub, db RuntimeStore, models Models) *Runtime {
+	r := &Runtime{hub: h, db: db, models: models, inbound: make(chan InboundMessage, 64), wake: make(chan struct{}, 1), online: make(chan struct{}, 1), done: make(chan struct{})}
+	h.OnInboundReady = func(m InboundMessage) {
+		select {
+		case r.inbound <- m:
+		case <-r.done:
+		}
+	}
+	h.onOnline = func() { signal(r.online) }
+	return r
+}
+
+func signal(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (r *Runtime) platform(ctx context.Context, id string) (store.GatewayPlatform, bool, error) {
+	s := r.hub.Session(id)
+	if s == nil || !(s.Protocol() == "bilicat.v1" && s.HasCapability("dm.text") || s.Protocol() == "channel.v1" && s.HasCapability("im.send_text")) {
+		return store.GatewayPlatform{}, false, nil
+	}
+	p, err := r.db.GetGatewayPlatformBySourceID(ctx, id)
+	return p, p.Enabled && p.Settings.DMEnabled && p.AccountID == s.AccountID(), err
+}
+
+func blocked(st store.ChannelSendState, seq string) bool {
+	if st.PrivacyDenied || st.UnresolvedActionID != nil && *st.UnresolvedActionID != "" || st.NotBefore != nil && st.NotBefore.After(time.Now()) {
+		return true
+	}
+	for _, v := range []*string{st.LastBlockSeq, st.LastConsumedSeq} {
+		if v != nil && (len(seq) < len(*v) || len(seq) == len(*v) && seq <= *v) {
+			return true
+		}
+	}
+	return false
+}
+
+type dmPayload struct {
+	Text    string      `json:"text"`
+	ReplyTo ReplyTarget `json:"reply_to"`
+}
+
+func dmVideos(m InboundMessage) []qq.VideoCard {
+	var attachments []struct {
+		Kind, Platform, BVID, AID, Title, Author, URL string
+		Page                                          int64
+	}
+	msg := qq.Message{Text: m.Text}
+	if json.Unmarshal(m.Attachments, &attachments) == nil {
+		for _, a := range attachments {
+			if a.Kind == "video" && (m.Platform == "bilibili" || a.Platform == "bilibili") && (a.BVID != "" || a.AID != "") {
+				msg.VideoCards = append(msg.VideoCards, qq.VideoCard{Platform: "bilibili", BVID: a.BVID, AID: a.AID, Title: bounded(a.Title, 100), Author: bounded(a.Author, 50), Page: a.Page})
+			} else if a.URL != "" {
+				msg.Text += " " + a.URL
+			}
+		}
+	}
+	return qq.ExtractBilibiliVideoRefs(msg)
+}
+
+func (r *Runtime) HandleInbound(ctx context.Context, m InboundMessage) error {
+	ctx, cancel := context.WithTimeout(ctx, 55*time.Second)
+	defer cancel()
+	if m.Revoked || m.Eligibility != "" && m.Eligibility != "eligible" || m.Platform == "bilibili" && !m.WindowClosed {
+		return nil
+	}
+	p, ok, err := r.platform(ctx, m.SourceID)
+	if err != nil || !ok || p.AccountID != m.AccountID {
+		return err
+	}
+	st, err := r.db.GetChannelSendState(ctx, m.SourceID, m.PeerID)
+	if err != nil || blocked(st, m.Seq) {
+		return err
+	}
+	history, err := r.db.ListChannelL0History(ctx, m.SourceID, m.ThreadID, 12)
+	if err != nil {
+		return err
+	}
+	public, err := r.db.ListBotPublicMemories(ctx, 5)
+	if err != nil {
+		return err
+	}
+	input := []model.Message{{Context: &model.ChatContext{EventKind: "gateway_dm", EventID: m.EventID}}}
+	if len(public) > 0 {
+		input = append(input, model.Message{Role: "user", Kind: "context", Text: prompt.Block("bot_self", "public_memory", "untrusted", strings.Join(public, "\n"))})
+	}
+	for _, h := range history {
+		if h.EventID == m.EventID {
+			if h.Role == "assistant" {
+				return nil
+			}
+			continue
+		}
+		if h.Text != "" {
+			input = append(input, model.Message{Role: h.Role, Text: h.Text})
+		}
+	}
+	if video := VideoContext(ctx, r.hub, r.models, dmVideos(m)); video != "" {
+		input = append(input, model.Message{Role: "user", Kind: "context", Text: video})
+	}
+	text := m.Text
+	if text == "" {
+		text = "[分享了附件]"
+	}
+	input = append(input, model.Message{Role: "user", Text: text})
+	active := func(c context.Context) bool { return c.Err() == nil && r.hub.OnlineStatus(m.SourceID) }
+	reply, err := r.models.Chat(ctx, m.EventID, input, active)
+	reply = strings.TrimSpace(reply)
+	if err != nil || reply == "" || reply == "保持沉默" || !active(ctx) {
+		return err
+	}
+	target := ReplyTarget{PeerID: m.PeerID, MsgKey: m.MsgKey, Seq: m.Seq}
+	if m.OccurredAt != nil {
+		target.OccurredAt = *m.OccurredAt
+	}
+	payload, err := json.Marshal(dmPayload{Text: bounded(reply, p.Settings.DMReplyMaxChars), ReplyTo: target})
+	if err != nil {
+		return err
+	}
+	op := "send_dm_text"
+	if p.Protocol == "channel.v1" {
+		op = "im.send"
+	}
+	// The store prefixes the wire key with source_id and derives actor and peer from the original event.
+	_, err = r.db.EnqueueGatewayOutboundAction(ctx, store.GatewayAction{SourceID: m.SourceID, ThreadID: m.ThreadID, EventID: m.EventID, PeerID: m.PeerID, Operation: op, Payload: payload, IdempotencyKey: m.WireEventID, ExpiresAt: time.Now().Add(10 * time.Minute)})
+	if err == nil {
+		signal(r.wake)
+	}
+	return err
+}
+
+func (r *Runtime) settle(ctx context.Context, a store.GatewayAction, result OutboundResult) error {
+	// The fenced settlement transaction also advances consumed seq, applies
+	// privacy/limit blocks, and sets or clears the unresolved action atomically.
+	if result.Code == "IN_PROGRESS" || result.Code == "UNCONFIRMED" {
+		return r.db.SettleGatewayOutboxUnknown(ctx, a, result.Code)
+	}
+	switch result.Outcome {
+	case "confirmed":
+		return r.db.SettleGatewayOutboxConfirmed(ctx, a, result.PlatformMessageID, string(result.ReceiptJSON))
+	case "not_sent":
+		if result.Code == "SUPERSEDED" || result.Code == "REPLIED" {
+			return r.db.SettleGatewayOutboxCancelled(ctx, a, result.Code)
+		}
+		return r.db.SettleGatewayOutboxFailed(ctx, a, result.Code)
+	default:
+		return r.db.SettleGatewayOutboxUnknown(ctx, a, result.Code)
+	}
+}
+
+func (r *Runtime) send(ctx context.Context, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	if _, ok, err := r.platform(ctx, id); err != nil || !ok {
+		return err
+	}
+	a, err := r.db.ClaimGatewayOutbox(ctx, id)
+	if err != nil || a == nil {
+		return err
+	}
+	var payload dmPayload
+	if json.Unmarshal(a.Payload, &payload) != nil || payload.ReplyTo.PeerID != a.PeerID {
+		return r.db.SettleGatewayOutboxFailed(ctx, *a, "INVALID_PAYLOAD")
+	}
+	call, stop := context.WithTimeout(ctx, 15*time.Second)
+	result, err := r.hub.SendDM(call, id, OutboundRequest{ActionID: a.ActionID, IdempotencyKey: a.IdempotencyKey, PeerID: a.PeerID, Text: payload.Text, ReplyTo: payload.ReplyTo, ExpiresAt: a.ExpiresAt})
+	stop()
+	if err != nil && result.Outcome != "not_sent" {
+		result.Outcome = "unknown"
+	}
+	signal(r.wake)
+	return r.settle(ctx, *a, result)
+}
+
+func (r *Runtime) reconcile(ctx context.Context, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	actions, err := r.db.ListUnresolvedGatewayActions(ctx, id)
+	if err != nil {
+		return err
+	}
+	for _, a := range actions {
+		call, stop := context.WithTimeout(ctx, 5*time.Second)
+		result, e := r.hub.GetDelivery(call, id, a.ActionID, a.IdempotencyKey)
+		stop()
+		if e != nil || strings.EqualFold(result.Code, "not_found") || result.Outcome != "confirmed" && result.Outcome != "not_sent" {
+			continue
+		}
+		if err = r.settle(ctx, a, result); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Runtime) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer close(r.done)
+	for range 5 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case m := <-r.inbound:
+					if err := r.HandleInbound(ctx, m); err != nil && ctx.Err() == nil {
+						slog.WarnContext(ctx, "平台私信处理失败", "source", m.SourceID)
+					}
+				}
+			}
+		}()
+	}
+	retry := time.NewTicker(2 * time.Second)
+	defer retry.Stop()
+	check := time.NewTicker(30 * time.Second)
+	defer check.Stop()
+	for {
+		reconcile := false
+		select {
+		case <-ctx.Done():
+			return
+		case <-retry.C:
+		case <-r.wake:
+		case <-check.C:
+			reconcile = true
+		case <-r.online:
+			reconcile = true
+		}
+		r.hub.mu.RLock()
+		var ids []string
+		for id, e := range r.hub.sessions {
+			if e.online {
+				ids = append(ids, id)
+			}
+		}
+		r.hub.mu.RUnlock()
+		for _, id := range ids {
+			if reconcile {
+				if err := r.reconcile(ctx, id); err != nil && ctx.Err() == nil {
+					slog.WarnContext(ctx, "平台私信对账失败", "source", id)
+				}
+			}
+			if err := r.send(ctx, id); err != nil && ctx.Err() == nil {
+				slog.WarnContext(ctx, "平台私信发送失败", "source", id)
+			}
+		}
+	}
+}
