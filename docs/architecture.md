@@ -11,7 +11,7 @@ LunarVow 是一个面向个人日常使用的**高度拟人化 QQ 聊天机器�
 - **普通用户视角**：如同真人好友或群友。Bot 根据语境自然决定是否临时联网查资料、发送应景表情包、阅读当轮发送的 TXT/Markdown 文件、记下私聊或群聊中的口头提醒约定，并记住高好感度好友的偏好与共同经历。普通用户**零控制开关权限**，仅保留本人历史记忆的口头遗忘与隐私收紧权利。
 - **管理员视角（17 页 Vue 3 单二进制管理面板 + 管理员本人非匿名私聊 `/管理` / `/bot` 命令）**：
   - 掌握负分好友/群聊的唯一解封权限、多套热切换角色人设（内置默认星奈 `sena-v3`）、多 Provider 与 9 角色模型热绑定/探测、通用合并转发推送（`POST /api/admin/push/forward`）、全局知识库管理、表情池配置与低频巡视、高分群双态节奏与主动开场配置、主动私聊配置、L0–L3 记忆检查/只读召回沙盒与 RAPTOR/Graph 运行期热开关、RSI 启停与风格版本回滚、星奈见闻池与条数配额、定时与日程、纯 NapCat 形象与空间开关/熔断恢复、外部插件平台与实时 SSE 链路日志。
-  - 热点简报、本地刷 B 站、追番/听歌采集等外部业务统一作为独立插件容器/进程通过外部插件协议 v2.4 接入，主程序不硬编码具体业务采集器。
+  - 热点简报、外部采集等业务统一作为独立插件容器/进程通过外部插件协议 v2.4 接入；B 站（独立仓库 `Sera` / BiliCat）、抖音、百度贴吧等外部社媒平台则通过**多平台聚合网关**（详见 [多平台聚合网关架构与实施指南](multi-platform-gateway.md)）以反向 WebSocket 统一接入，QQ 始终保持原生底座直连 NapCat，主程序不硬编码具体第三方平台协议与业务采集器。
 
 ### 1.2 核心技术栈与资源约束
 
@@ -258,3 +258,9 @@ RSI 模块与实时聊天主链路解耦（默认关闭，详见 [rsi.md](rsi.md
 - **双模接入与细粒度权限**：支持 `pull` / `http` 接入与单插件独立 Scoped Bearer Token；数据库严格分离 Manifest 声明的 `capabilities` 与管理员实授 `granted_capabilities`（`/register` 不可覆盖防自提权），涵盖 `pull_read`、`push_forward`、`llm_digest`、`life_feed`、`profile_write` 与 `chat_tool`。所有声明动作的插件均可配置每日最多6个北京时间定时动作槽位，后台每30秒在短事务中原子占位，再在事务外调用通用动作（HTTP直调或pull入队）。`llm_digest`只处理插件自带提示词与公开素材，复用面板digest模型，不加载个人聊天记忆或画像；内容规则与排版由插件负责。`pull_read`继续供自主上网读取公开素材。托管/容器插件自动取得Scoped回连凭据，回连地址由 `LUNARVOW_PLUGIN_CALLBACK_URL` 指定。
 - **动态配置表单与轻量化观测**：支持 `string`/`text`/`int`/`float`/`bool`/`time`/`select`/`secret`/`list`/`object` 完整 Schema、排序、折叠分组与字段级嵌套校验标红；心跳可选上报最近 15 行脱敏日志并在管理台折叠查看。
 - **零第三方依赖 Go SDK（`github.com/Airiseina/LunarVow/sdk/external`）**：内置强类型 Schema Builder、双模 `Runner`、原子命令防重持久化、脱敏环形日志处理器 `RingLogHandler` 与云端能力客户端（`Digest` / `Push` / `ReportLifeFeed` / `RequestProfileAction` / `HasCapability`）。
+
+### 6.3 多平台聚合网关（QQ 原生底座 + 外部社媒无头客户端）
+
+详见 [多平台聚合网关架构与实施指南](multi-platform-gateway.md)：
+- **职责边界**：QQ 继续作为原生个人社交底座直连 NapCat，不经过聚合网关；B 站（已独立实现的无头客户端 `Sera` / `bilicat.v1`）、抖音、百度贴吧等外部平台通过 `internal/gateway/`（外层协议驱动 `bilicat.v1` + 通用 `channel.v1` / 内层统一聚合中枢 `Hub`）以反向 WebSocket 接入云端，免 FRP 且零 LLM/记忆下沉。
+- **动态发现与频率调度**：外部客户端握手自动上报平台元数据、声明能力与巡航配置 Schema，管理员在后台按平台实授能力（声明与实授严格分离），并独立配置各平台的私信开关及**刷视频/刷帖子频率、单次条数与作息窗**；后台纯 Go 调度器拉取的公开内容汇入 `bot_life_feeds(origin='gateway')` 经 `digest` 独立 5 并发队列晋升 `bot_self` 公开记忆，各平台私信仅读取同源 L0 与 `bot_self`，严禁跨源泄露 QQ `private_only` 隐私。
