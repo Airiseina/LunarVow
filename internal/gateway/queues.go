@@ -69,6 +69,9 @@ func (r *Runtime) Run(ctx context.Context) {
 	}
 	w := workers{r, flow, make(chan *work, 32), make(chan *work, 32), make(chan *work, 32)}
 	var wg sync.WaitGroup
+	if r.videos.comments != nil {
+		wg.Go(func() { r.videos.comments.Run(ctx) })
+	}
 	wg.Go(func() { r.senders(ctx) })
 	wg.Go(func() {
 		ticker := time.NewTicker(2 * time.Second)
@@ -247,6 +250,7 @@ type videoEntry struct {
 	err      error
 }
 type videoCache struct {
+	comments  *CommentImageCollector
 	inspector VideoInspector
 	mu        sync.Mutex
 	entries   map[VideoRef]*videoEntry
@@ -285,6 +289,9 @@ func (c *videoCache) InspectVideo(ctx context.Context, ref VideoRef) (InspectEvi
 	c.entries[key] = v
 	c.mu.Unlock()
 	v.evidence, v.err = c.inspector.InspectVideo(ctx, ref)
+	if v.err == nil && c.comments != nil && key.Platform == "bilibili" {
+		c.comments.Submit(v.evidence.Video.BVID, v.evidence.TopComments)
+	}
 	c.mu.Lock()
 	if v.err != nil {
 		delete(c.entries, key)

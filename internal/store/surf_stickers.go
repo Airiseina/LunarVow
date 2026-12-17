@@ -238,6 +238,10 @@ func (s *QQStore) HarvestSurfImages(ctx context.Context, source string, candidat
 }
 
 func (s *QQStore) saveSurfSticker(ctx context.Context, clean []byte, assetKey string, vision sticker.Vision, capacity int) (int64, error) {
+	return s.savePublicSticker(ctx, clean, assetKey, vision, capacity, false)
+}
+
+func (s *QQStore) savePublicSticker(ctx context.Context, clean []byte, assetKey string, vision sticker.Vision, capacity int, comment bool) (int64, error) {
 	blob, err := putSticker(ctx, (Library{Pool: s.Pool, Blobs: s.Blobs}).blobStore(), clean)
 	if err != nil {
 		return 0, err
@@ -255,6 +259,18 @@ func (s *QQStore) saveSurfSticker(ctx context.Context, clean []byte, assetKey st
 		return 0, err
 	}
 	defer tx.Rollback(ctx)
+	if comment {
+		if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,741))`, s.SourceID); err != nil {
+			return 0, err
+		}
+		if err = tx.QueryRow(ctx, `SELECT max_items,min_taste_score FROM sticker_global_config FOR UPDATE`).Scan(&capacity, &vision.TasteScore); err != nil {
+			return 0, err
+		}
+		var allowed bool
+		if err = tx.QueryRow(ctx, `SELECT `+commentStickerAllowed+` AND NOT `+knownCommentImage+` FROM sticker_global_config`, s.SourceID, blob.sha).Scan(&allowed); err != nil || !allowed {
+			return 0, err
+		}
+	}
 	tags := sticker.ParseTags(strings.Join(vision.Tags, " "))
 	tag := ""
 	if len(tags) > 0 {

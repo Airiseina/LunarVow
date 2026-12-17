@@ -77,6 +77,9 @@ func rejectAvatar(ctx context.Context, tx pgx.Tx, source, sha, reason string) er
 	return e
 }
 func (s *QQStore) saveSurfAvatar(ctx context.Context, data []byte, sha, url string, r profile.Review, cfg profile.Config) error {
+	return s.savePublicAvatar(ctx, data, sha, url, r, cfg, false)
+}
+func (s *QQStore) savePublicAvatar(ctx context.Context, data []byte, sha, url string, r profile.Review, cfg profile.Config, comment bool) error {
 	tx, e := s.Pool.Begin(ctx)
 	if e != nil {
 		return e
@@ -92,6 +95,12 @@ func (s *QQStore) saveSurfAvatar(ctx context.Context, data []byte, sha, url stri
 	}
 	if !enabled {
 		return tx.Commit(ctx)
+	}
+	if comment {
+		var allowed bool
+		if e = tx.QueryRow(ctx, `SELECT `+commentAvatarAllowed+` AND NOT `+knownCommentImage, s.SourceID, sha).Scan(&allowed); e != nil || !allowed {
+			return e
+		}
 	}
 	if r.Score < cfg.AvatarMinScore || r.Score > 10 {
 		if e = rejectAvatar(ctx, tx, s.SourceID, sha, "taste_low"); e != nil {

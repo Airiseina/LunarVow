@@ -361,6 +361,13 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	}
 	var once sync.Once
 	dm := channels.NewRuntime(hub, channelDB, gateway)
+	dm.SetCommentImageCollector(channels.NewCommentImageCollector(func(ctx context.Context, raw []byte, source string) error {
+		ledger, err := options.Console.Ledger(ctx)
+		if err != nil {
+			return err
+		}
+		return ledger.EvaluateCommentImage(ctx, raw, source, gateway.ClassifyCommentImage)
+	}))
 	var runner *scheduler.GatewayBrowseRunner
 	browseRunner := func(source string) *scheduler.GatewayBrowseRunner {
 		once.Do(func() {

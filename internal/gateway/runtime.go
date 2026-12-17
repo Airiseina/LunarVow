@@ -72,6 +72,9 @@ func NewRuntime(h *Hub, db RuntimeStore, models Models) *Runtime {
 	return r
 }
 
+// SetCommentImageCollector installs the shared inspection hook before Run.
+func (r *Runtime) SetCommentImageCollector(c *CommentImageCollector) { r.videos.comments = c }
+
 func signal(ch chan struct{}) {
 	select {
 	case ch <- struct{}{}:
