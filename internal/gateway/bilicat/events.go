@@ -204,11 +204,19 @@ func (s *Session) reliable(ctx context.Context, f v1.Frame) error {
 			nack.ExpectedOrdinal = new(r.ReceivedThrough + 1)
 			nack.ReceivedThrough = &r.ReceivedThrough
 		}
-		return s.write(ctx, "dm.nack", nack)
+		if writeErr := s.write(ctx, "dm.nack", nack); writeErr != nil {
+			return writeErr
+		}
+		slog.Warn("gateway sent nack", "source_id", s.source, "platform", s.Platform(), "peer_id", msg.PeerID,
+			"code", nack.Code, "err", logReason(err))
+		return nil
 	}
 	disposition := v1.AckDisposition(r.Disposition)
 	if window != nil {
 		disposition = v1.AckClosed
+	} else {
+		slog.Info("gateway inbound frame recorded", "source_id", s.source, "platform", s.Platform(), "peer_id", msg.PeerID,
+			"kind", e.Kind, "disposition", r.Disposition, "eligibility", msg.Eligibility, "msg_type", e.MsgType)
 	}
 	err = s.write(ctx, "dm.ack", v1.AckData{
 		EventID:         head.EventID,
@@ -218,7 +226,13 @@ func (s *Session) reliable(ctx context.Context, f v1.Frame) error {
 		ReceivedThrough: r.ReceivedThrough,
 		CommittedAt:     utc(time.Now()),
 	})
-	if err == nil && window != nil && window.Coverage == "complete" && r.Disposition != "duplicate" && r.EventID != "" && s.hub.OnInboundReady != nil {
+	if window == nil {
+		return err
+	}
+	triggered := err == nil && window.Coverage == "complete" && r.Disposition != "duplicate" && r.EventID != "" && s.hub.OnInboundReady != nil
+	slog.Info("gateway window closed", "source_id", s.source, "platform", s.Platform(), "peer_id", msg.PeerID,
+		"coverage", window.Coverage, "records", window.RecordCount, "triggered_reply", triggered)
+	if triggered {
 		c := r.Candidate
 		s.hub.OnInboundReady(gateway.InboundMessage{
 			SourceID:     s.source,

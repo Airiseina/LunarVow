@@ -106,16 +106,29 @@ func dmVideos(m InboundMessage) []qq.VideoCard {
 func (r *Runtime) HandleInbound(ctx context.Context, m InboundMessage) error {
 	ctx, cancel := context.WithTimeout(ctx, 55*time.Second)
 	defer cancel()
+	logger := slog.With("source_id", m.SourceID, "platform", m.Platform, "peer_id", m.PeerID)
+	skip := func(reason string) {
+		logger.Info("gateway DM reply skipped", "reason", reason)
+	}
 	if m.Revoked || m.Eligibility != "" && m.Eligibility != "eligible" || m.Platform == "bilibili" && !m.WindowClosed {
+		skip("revoked_or_ineligible")
 		return nil
 	}
 	p, ok, err := r.platform(ctx, m.SourceID)
-	if err != nil || !ok || p.AccountID != m.AccountID {
+	if err != nil {
 		return err
 	}
+	if !ok || p.AccountID != m.AccountID {
+		skip("dm_disabled_or_ungranted")
+		return nil
+	}
 	st, err := r.db.GetChannelSendState(ctx, m.SourceID, m.PeerID)
-	if err != nil || blocked(st, m.Seq) {
+	if err != nil {
 		return err
+	}
+	if blocked(st, m.Seq) {
+		skip("send_state_blocked")
+		return nil
 	}
 	history, err := r.db.ListChannelL0History(ctx, m.SourceID, m.ThreadID, 12)
 	if err != nil {
@@ -132,6 +145,7 @@ func (r *Runtime) HandleInbound(ctx context.Context, m InboundMessage) error {
 	for _, h := range history {
 		if h.EventID == m.EventID {
 			if h.Role == "assistant" {
+				skip("already_replied")
 				return nil
 			}
 			continue
@@ -149,10 +163,19 @@ func (r *Runtime) HandleInbound(ctx context.Context, m InboundMessage) error {
 	}
 	input = append(input, model.Message{Role: "user", Text: text})
 	active := func(c context.Context) bool { return c.Err() == nil && r.hub.OnlineStatus(m.SourceID) }
+	logger.Info("gateway DM reply generation started")
 	reply, err := r.models.Chat(ctx, m.EventID, input, active)
-	reply = strings.TrimSpace(reply)
-	if err != nil || reply == "" || reply == "保持沉默" || !active(ctx) {
+	if err != nil {
 		return err
+	}
+	reply = strings.TrimSpace(reply)
+	if reply == "" || reply == "保持沉默" {
+		skip("empty_or_silent_reply")
+		return nil
+	}
+	if !active(ctx) {
+		skip("context_done_or_offline")
+		return nil
 	}
 	target := ReplyTarget{PeerID: m.PeerID, MsgKey: m.MsgKey, Seq: m.Seq}
 	if m.OccurredAt != nil {
@@ -169,6 +192,7 @@ func (r *Runtime) HandleInbound(ctx context.Context, m InboundMessage) error {
 	// The store prefixes the wire key with source_id and derives actor and peer from the original event.
 	_, err = r.db.EnqueueGatewayOutboundAction(ctx, store.GatewayAction{SourceID: m.SourceID, ThreadID: m.ThreadID, EventID: m.EventID, PeerID: m.PeerID, Operation: op, Payload: payload, IdempotencyKey: m.WireEventID, ExpiresAt: time.Now().Add(10 * time.Minute)})
 	if err == nil {
+		logger.Info("gateway DM reply queued", "operation", op)
 		signal(r.wake)
 	}
 	return err
@@ -177,20 +201,28 @@ func (r *Runtime) HandleInbound(ctx context.Context, m InboundMessage) error {
 func (r *Runtime) settle(ctx context.Context, a store.GatewayAction, result OutboundResult) error {
 	// The fenced settlement transaction also advances consumed seq, applies
 	// privacy/limit blocks, and sets or clears the unresolved action atomically.
-	if result.Code == "IN_PROGRESS" || result.Code == "UNCONFIRMED" {
-		return r.db.SettleGatewayOutboxUnknown(ctx, a, result.Code)
-	}
-	switch result.Outcome {
-	case "confirmed":
-		return r.db.SettleGatewayOutboxConfirmed(ctx, a, result.PlatformMessageID, string(result.ReceiptJSON))
-	case "not_sent":
+	var err error
+	level := slog.LevelWarn
+	switch {
+	case result.Code == "IN_PROGRESS" || result.Code == "UNCONFIRMED":
+		err = r.db.SettleGatewayOutboxUnknown(ctx, a, result.Code)
+	case result.Outcome == "confirmed":
+		err = r.db.SettleGatewayOutboxConfirmed(ctx, a, result.PlatformMessageID, string(result.ReceiptJSON))
+		level = slog.LevelInfo
+	case result.Outcome == "not_sent":
 		if result.Code == "SUPERSEDED" || result.Code == "REPLIED" {
-			return r.db.SettleGatewayOutboxCancelled(ctx, a, result.Code)
+			err = r.db.SettleGatewayOutboxCancelled(ctx, a, result.Code)
+		} else {
+			err = r.db.SettleGatewayOutboxFailed(ctx, a, result.Code)
 		}
-		return r.db.SettleGatewayOutboxFailed(ctx, a, result.Code)
 	default:
-		return r.db.SettleGatewayOutboxUnknown(ctx, a, result.Code)
+		err = r.db.SettleGatewayOutboxUnknown(ctx, a, result.Code)
 	}
+	if err == nil {
+		slog.Log(ctx, level, "gateway DM outbound settled", "source_id", a.SourceID, "peer_id", a.PeerID,
+			"operation", a.Operation, "outcome", result.Outcome, "code", result.Code)
+	}
+	return err
 }
 
 func (r *Runtime) send(ctx context.Context, id string) error {
@@ -205,7 +237,7 @@ func (r *Runtime) send(ctx context.Context, id string) error {
 	}
 	var payload dmPayload
 	if json.Unmarshal(a.Payload, &payload) != nil || payload.ReplyTo.PeerID != a.PeerID {
-		return r.db.SettleGatewayOutboxFailed(ctx, *a, "INVALID_PAYLOAD")
+		return r.settle(ctx, *a, OutboundResult{Outcome: "not_sent", Code: "INVALID_PAYLOAD"})
 	}
 	call, stop := context.WithTimeout(ctx, 15*time.Second)
 	result, err := r.hub.SendDM(call, id, OutboundRequest{ActionID: a.ActionID, IdempotencyKey: a.IdempotencyKey, PeerID: a.PeerID, Text: payload.Text, ReplyTo: payload.ReplyTo, ExpiresAt: a.ExpiresAt})
