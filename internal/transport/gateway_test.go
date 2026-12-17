@@ -40,9 +40,12 @@ func (f *gatewayFixture) UpdateGatewayPlatformGrants(_ context.Context, id strin
 	f.p.Enabled = on
 	return nil
 }
-func (f *gatewayFixture) UpdateGatewayPlatformSettings(_ context.Context, id string, s store.GatewayPlatformSettings) error {
+func (f *gatewayFixture) UpdateGatewayPlatformSettings(_ context.Context, id string, s store.GatewayPlatformSettings, name *string) error {
 	if id == "source" {
 		f.p.Settings = s
+		if name != nil {
+			f.p.DisplayName = *name
+		}
 	}
 	return nil
 }
@@ -124,8 +127,13 @@ func TestGatewayAdmin(t *testing.T) {
 	for _, bad := range []string{"50", "24", "1440", "10", "23", "{}"} {
 		request("PUT", item+"/settings", strings.Replace(settings, bad, "5000", 1), 400)
 	}
+	rename := strings.Replace(settings, `"browse_options":{}`, `"display_name":"  贴吧小号  "`, 1)
+	saved := request("PUT", item+"/settings", rename, 200)
+	if !strings.Contains(saved, `"display_name":"贴吧小号"`) || string(f.p.Settings.BrowseOptions) != "{}" || f.p.Settings.DMReplyMaxChars != 50 {
+		t.Fatal("rename or default browse options not persisted")
+	}
 	request("PUT", item+"/settings", settings, 200)
-	if f.p.Settings.WindowEndHour != 24 {
+	if f.p.Settings.WindowEndHour != 24 || f.p.DisplayName != "贴吧小号" {
 		t.Fatal("settings not persisted")
 	}
 	request("POST", item+"/browse-now", "", 409)

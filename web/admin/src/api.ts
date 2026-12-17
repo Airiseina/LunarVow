@@ -55,7 +55,7 @@ export interface GatewaySettings {
   last_browse_at?: string | null
   last_browse_status?: string
 }
-export interface GatewayCircuit { bucket: string; state: string; revision: number; until?: string }
+export interface GatewayCircuit { bucket: string; state: string; revision: number; until?: string; reason?: string }
 export interface GatewayPlatform extends GatewayRegistration {
   id: string
   source_id: string
@@ -80,7 +80,7 @@ export const gatewayAPI = {
   rotate: (id: string) => post<{ id: string; token: string }>(platformPath(id) + '/token', {}),
   grants: (id: string, granted_capabilities: string[], enabled: boolean) =>
     api<{ id: string }>(platformPath(id) + '/grants', { method: 'PUT', body: JSON.stringify({ granted_capabilities, enabled }) }),
-  settings: (id: string, settings: GatewaySettings) =>
+  settings: (id: string, settings: GatewaySettings & { display_name?: string }) =>
     api<GatewayPlatform>(platformPath(id) + '/settings', { method: 'PUT', body: JSON.stringify(settings) }),
   browse: (id: string) => post<{ status: string; fetched: number; added: number }>(platformPath(id) + '/browse-now', {}),
   reset: (id: string, circuit: GatewayCircuit) =>

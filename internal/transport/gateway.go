@@ -23,7 +23,7 @@ type gatewayAdminStore interface {
 	CreateGatewayPlatform(context.Context, store.GatewayPlatform, string) (store.GatewayPlatform, error)
 	RotateGatewayPlatformToken(context.Context, string, string) error
 	UpdateGatewayPlatformGrants(context.Context, string, []string, bool) error
-	UpdateGatewayPlatformSettings(context.Context, string, store.GatewayPlatformSettings) error
+	UpdateGatewayPlatformSettings(context.Context, string, store.GatewayPlatformSettings, *string) error
 	DisableGatewayPlatform(context.Context, string) error
 }
 
@@ -135,10 +135,14 @@ func registerGatewayAdmin(admin *gin.RouterGroup, a *GatewayAdmin) {
 		apiResult(c, gin.H{"id": p.ID}, err)
 	}))
 	g.PUT("/:id/settings", withPlatform(func(c *gin.Context, ctx context.Context, p store.GatewayPlatform) {
-		var s store.GatewayPlatformSettings
-		if !apiInput(c, &s) {
+		var in struct {
+			store.GatewayPlatformSettings
+			DisplayName *string `json:"display_name"`
+		}
+		if !apiInput(c, &in) {
 			return
 		}
+		s := in.GatewayPlatformSettings
 		if s.DMReplyMaxChars < 50 || s.DMReplyMaxChars > 4000 ||
 			s.BrowseRunsPerDay < 1 || s.BrowseRunsPerDay > 24 ||
 			s.BrowseIntervalMinutes < 0 || s.BrowseIntervalMinutes > 1440 ||
@@ -148,12 +152,18 @@ func registerGatewayAdmin(admin *gin.RouterGroup, a *GatewayAdmin) {
 			c.JSON(400, gin.H{"error": "回复字数、巡航频率、条数或作息时间超出范围"})
 			return
 		}
-		if len(s.BrowseOptions) == 0 || s.BrowseOptions[0] != '{' {
+		if in.DisplayName != nil {
+			*in.DisplayName = strings.TrimSpace(*in.DisplayName)
+		}
+		if len(s.BrowseOptions) == 0 {
+			s.BrowseOptions = []byte("{}")
+		}
+		if s.BrowseOptions[0] != '{' {
 			c.JSON(400, gin.H{"error": "巡航选项须为 JSON 对象"})
 			return
 		}
 		s.NextBrowseAt = nil
-		if err := a.Store.UpdateGatewayPlatformSettings(ctx, p.SourceID, s); err != nil {
+		if err := a.Store.UpdateGatewayPlatformSettings(ctx, p.SourceID, s, in.DisplayName); err != nil {
 			apiResult(c, nil, err)
 			return
 		}

@@ -156,7 +156,7 @@ UPDATE sources SET enabled=false FROM changed WHERE id=changed.source_id`, id)
 
 // RecordGatewayHandshake accepts the checkpoint selected after protocol negotiation.
 func (s *Store) RecordGatewayHandshake(ctx context.Context, p GatewayPlatform) error {
-	return s.gatewayUpdate(ctx, `UPDATE gateway_platforms SET display_name=coalesce(nullif($2,''),display_name),
+	return s.gatewayUpdate(ctx, `UPDATE gateway_platforms SET display_name=coalesce(nullif(display_name,''),$2),
 advertised_capabilities=coalesce($3,'{}'::text[]),browse_schema=coalesce($4,'[]'::jsonb),
 online=true,last_seen_at=now(),health_json=coalesce($5,'{}'::jsonb),store_id=nullif($6,'')::uuid,
 checkpoint_revision=$7,baseline_at=$8,updated_at=now() WHERE source_id=$1 AND enabled`,
@@ -171,14 +171,16 @@ func (s *Store) MarkAllGatewayPlatformsOffline(ctx context.Context) error {
 	return err
 }
 
-func (s *Store) UpdateGatewayPlatformSettings(ctx context.Context, source string, c GatewayPlatformSettings) error {
-	return s.gatewayUpdate(ctx, `UPDATE gateway_platform_settings SET dm_enabled=$2,dm_reply_max_chars=$3,
+func (s *Store) UpdateGatewayPlatformSettings(ctx context.Context, source string, c GatewayPlatformSettings, name *string) error {
+	return s.gatewayUpdate(ctx, `WITH changed AS (UPDATE gateway_platform_settings SET dm_enabled=$2,dm_reply_max_chars=$3,
 browse_enabled=$4,browse_runs_per_day=$5,browse_interval_minutes=$6,browse_items_per_run=$7,
 window_start_hour=$8,window_end_hour=$9,browse_options=coalesce($10,'{}'::jsonb),
 next_browse_at=CASE WHEN NOT $4 THEN NULL WHEN NOT browse_enabled OR
 (browse_runs_per_day,browse_interval_minutes,window_start_hour,window_end_hour)<>($5,$6,$8,$9)
-THEN coalesce($11,now()) ELSE next_browse_at END,updated_at=now() WHERE source_id=$1`,
-		source, c.DMEnabled, c.DMReplyMaxChars, c.BrowseEnabled, c.BrowseRunsPerDay, c.BrowseIntervalMinutes, c.BrowseItemsPerRun, c.WindowStartHour, c.WindowEndHour, c.BrowseOptions, c.NextBrowseAt)
+THEN coalesce($11,now()) ELSE next_browse_at END,updated_at=now() WHERE source_id=$1 RETURNING source_id)
+UPDATE gateway_platforms SET display_name=coalesce($12,display_name),updated_at=now()
+FROM changed WHERE gateway_platforms.source_id=changed.source_id`,
+		source, c.DMEnabled, c.DMReplyMaxChars, c.BrowseEnabled, c.BrowseRunsPerDay, c.BrowseIntervalMinutes, c.BrowseItemsPerRun, c.WindowStartHour, c.WindowEndHour, c.BrowseOptions, c.NextBrowseAt, name)
 }
 func (s *Store) RecordGatewayBrowseRun(ctx context.Context, source, status string, next time.Time) error {
 	return s.gatewayUpdate(ctx, `UPDATE gateway_platform_settings SET last_browse_at=now(),last_browse_status=$2,next_browse_at=$3,updated_at=now() WHERE source_id=$1`, source, status, next)

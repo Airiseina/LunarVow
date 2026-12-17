@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { gatewayAPI, setCSRF } from './api'
+import { createSSRApp, h } from 'vue'
+import { renderToString } from 'vue/server-renderer'
+import { setCSRF } from './api'
 import GatewayView from './views/GatewayView.vue'
 import LifeFeedView from './views/LifeFeedView.vue'
 import { pages } from './router'
 
-vi.mock('tdesign-vue-next', () => ({ MessagePlugin: { success: vi.fn(), error: vi.fn() } }))
+vi.mock('tdesign-vue-next', () => ({ Alert: {}, Popconfirm: {}, MessagePlugin: { success: vi.fn(), error: vi.fn() } }))
 vi.mock('vue', async importOriginal => ({ ...await importOriginal<typeof import('vue')>(), onMounted: vi.fn(), onBeforeUnmount: vi.fn(), useSSRContext: () => ({ modules: new Set() }) }))
 vi.mock('vue-router', () => ({ createWebHashHistory: vi.fn(), createRouter: (options: any) => options }))
 afterEach(() => { vi.unstubAllGlobals(); setCSRF('') })
@@ -29,6 +31,61 @@ describe('多平台网关', () => {
     raw.json = '[]'
     expect(() => v.options(raw)).toThrow('JSON 对象')
   })
+  it('渲染 Sera 和独立数字输入框，空表单可直接保存', async () => {
+    const component = GatewayView as any
+    const app = createSSRApp({ ...component, setup(props: any, ctx: any) {
+      const v = component.setup(props, ctx)
+      const row = v.draft({ ...platform, protocol: 'bilicat.v1', enabled: true, effective_capabilities: ['browse_feed'], browse_schema: [] })
+      v.rows.value = [row]
+      v.manage(row)
+      return v
+    } })
+    const slot = { setup(_: any, { slots }: any) { return () => h('div', slots.default?.()) } }
+    for (const name of ['t-drawer', 't-button', 't-switch', 't-tag', 't-dialog']) app.component(name, slot)
+    const html = await renderToString(app)
+    expect(html).toContain('Sera · bilicat.v1')
+    expect(html).toContain('/bilicat/v1/ws')
+    expect(html).toContain('高级巡航参数')
+    expect(html.match(/type="number"/g)).toHaveLength(6)
+    expect(html).not.toMatch(/<label\b[^>]*>[^]*?type="number"/)
+  })
+  it('提交改名和数值，按服务端结果回填配置且保留待授权项', async () => {
+    const v = view(), d = v.draft({ ...platform, browse_schema: [] })
+    const saved = { ...platform, display_name: '新账号', browse_schema: [],
+      settings: { dm_reply_max_chars: 600, browse_options: { limit: 3 } } }
+    const fetch = vi.fn(async (_url: string, _init: RequestInit) => Response.json(saved))
+    vi.stubGlobal('fetch', fetch)
+    d.name = ' 新账号 '
+    d.settings.dm_reply_max_chars = 600
+    d.settings.browse_runs_per_day = 8
+    d.json = ''
+    d.grants.push('im.receive')
+    await v.save(d)
+    const [url, init] = fetch.mock.calls[0]
+    expect(url).toBe('/api/admin/gateway/platforms/registry/settings')
+    expect(init.method).toBe('PUT')
+    expect(JSON.parse(String(init.body))).toMatchObject({ display_name: ' 新账号 ', dm_reply_max_chars: 600, browse_runs_per_day: 8, browse_options: {} })
+    expect(d.name).toBe('新账号')
+    expect(d.settings).toEqual(saved.settings)
+    expect(d.values).toEqual({ limit: 3 })
+    expect(JSON.parse(d.json)).toEqual(d.values)
+    expect(d.grants).toContain('im.receive')
+  })
+  it('授权后刷新生效能力并轮换凭据', async () => {
+    const v = view(), d = v.draft(platform)
+    const fresh = { ...platform, enabled: true, granted_capabilities: ['custom.read'], effective_capabilities: ['custom.read'] }
+    const fetch = vi.fn(async (path: string, _init: RequestInit) => Response.json(
+      path.endsWith('/token') ? { token: 'new-token' } : { platforms: [fresh] }))
+    vi.stubGlobal('fetch', fetch)
+    d.grants = ['custom.read']
+    d.enabled = true
+    await v.saveGrants(d)
+    expect(JSON.parse(String(fetch.mock.calls[0][1].body))).toEqual({ granted_capabilities: ['custom.read'], enabled: true })
+    expect(d.p.effective_capabilities).toEqual(['custom.read'])
+    await v.rotate(d)
+    expect(v.token.value).toBe('new-token')
+    expect(d.p.token).toBeUndefined()
+  })
   it('设置接入协议与一次性凭据的路径', async () => {
     const v = view()
     v.selectPlatform('custom')
@@ -42,9 +99,10 @@ describe('多平台网关', () => {
   })
   it('复位使用注册 ID、熔断版本和 CSRF 凭据', async () => {
     setCSRF('csrf')
-    const fetch = vi.fn(async (_path: string, _init: RequestInit) => Response.json({}))
+    const fetch = vi.fn(async (_path: string, _init: RequestInit) => Response.json({ platforms: [platform] }))
     vi.stubGlobal('fetch', fetch)
-    await gatewayAPI.reset('registry', { bucket: 'auth', state: 'open', revision: 0 })
+    const v = view()
+    await v.reset(v.draft(platform), { bucket: 'auth', state: 'open', revision: 0 })
     const [path, init] = fetch.mock.calls[0]
     expect(path).toBe('/api/admin/gateway/platforms/registry/circuit/reset')
     expect(new Headers(init.headers).get('X-CSRF-Token')).toBe('csrf')
