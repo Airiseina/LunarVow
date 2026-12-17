@@ -9,6 +9,7 @@ import (
 	"lunarvow/internal/memory"
 	"lunarvow/internal/model"
 	"lunarvow/internal/prompt"
+	"lunarvow/internal/qq"
 )
 
 func (s *QQStore) MemoryCurrent(ctx context.Context, thread, subject string, epoch int64) bool {
@@ -173,6 +174,9 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		body.WriteString(factText)
 		// Dependencies and hits cover exactly the facts admitted to the prompt.
 		for _, f := range included {
+			if f.Subject == "bot_self" && f.SourceURL != "" {
+				t.VideoCandidates = append(t.VideoCandidates, qq.ExtractBilibiliVideoRefs(qq.Message{Text: f.SourceURL})...)
+			}
 			if _, err = s.Pool.Exec(ctx, `WITH used AS (INSERT INTO memory_dependencies(kind,derived_id,resource_kind,resource_id,resource_revision)
     VALUES('turn',$1,'memory',$2,$3) ON CONFLICT DO NOTHING RETURNING resource_id)
     UPDATE user_memories m SET hits=hits+1,last_access=now() FROM used WHERE m.id=used.resource_id AND m.active AND m.revision=$3`, t.ID, f.ID, f.Revision); err != nil {

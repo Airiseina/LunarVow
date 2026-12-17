@@ -110,3 +110,54 @@ func (s *Session) inspectRound(ctx context.Context, p v1.InspectVideoParams) (ga
 	}
 	return out, nil
 }
+
+func (s *Session) ListPopularVideos(ctx context.Context, page, limit int64) (gateway.BrowseResult, error) {
+	return s.listVideos(ctx, v1.ListPopularVideos, v1.ListPopularVideosParams{Page: page, Limit: limit})
+}
+func (s *Session) ListRecommendedVideos(ctx context.Context, limit int64) (gateway.BrowseResult, error) {
+	return s.listVideos(ctx, v1.ListRecommendedVideos, v1.ListRecommendedVideosParams{Limit: limit})
+}
+func (s *Session) BrowseFeed(ctx context.Context, q gateway.BrowseRequest) (gateway.BrowseResult, error) {
+	switch q.Feed {
+	case "recommend":
+		return s.ListRecommendedVideos(ctx, 12)
+	case "popular":
+		return s.ListPopularVideos(ctx, 1, 20)
+	case "":
+		if s.HasCapability("video.recommend") {
+			return s.ListRecommendedVideos(ctx, 12)
+		}
+		return s.ListPopularVideos(ctx, 1, 20)
+	}
+	return gateway.BrowseResult{}, gateway.ErrUnsupported
+}
+func (s *Session) listVideos(ctx context.Context, a v1.Action, p any) (gateway.BrowseResult, error) {
+	var out gateway.BrowseResult
+	raw, err := s.readAction(ctx, a, p)
+	if err != nil {
+		return out, err
+	}
+	var data struct {
+		HasMore bool `json:"has_more"`
+		Items   []struct {
+			BVID, AID, Title, Author string
+			AuthorID                 string    `json:"author_id"`
+			Category                 string    `json:"tname"`
+			Reason                   string    `json:"rcmd_reason"`
+			PublishedAt              time.Time `json:"published_at"`
+			Duration                 int64     `json:"duration_ms"`
+			Views, Likes             int64
+		}
+	}
+	if err = json.Unmarshal(raw, &data); err != nil {
+		return out, err
+	}
+	out.HasMore = data.HasMore
+	for _, x := range data.Items {
+		if x.BVID == "" {
+			continue
+		}
+		out.Items = append(out.Items, gateway.BrowseItem{Kind: "video", ExternalID: x.BVID, AID: x.AID, Title: x.Title, Author: x.Author, AuthorID: x.AuthorID, Category: x.Category, Reason: x.Reason, PublishedAt: x.PublishedAt, URL: gateway.VideoURL(gateway.VideoRef{BVID: x.BVID}), Metrics: map[string]int64{"views": x.Views, "likes": x.Likes, "duration_ms": x.Duration}})
+	}
+	return out, nil
+}

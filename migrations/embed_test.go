@@ -8,7 +8,7 @@ import (
 )
 
 func TestMigrationsPreserveObservabilityAndUniqueVersions(t *testing.T) {
-	if Version != 13 {
+	if Version != 14 {
 		t.Fatal(Version)
 	}
 	seen := map[int]string{}
@@ -28,6 +28,10 @@ func TestMigrationsPreserveObservabilityAndUniqueVersions(t *testing.T) {
 	}
 	if seen[9] != "00009_model_call_observability.sql" || seen[10] != "00010_poke_and_chat_avatars.sql" || seen[11] != "00011_plugin_chat_tools.sql" {
 		t.Fatal(seen)
+	}
+	v14, err := FS.ReadFile(seen[14])
+	if err != nil || seen[14] != "00014_video_feed_refs.sql" || !strings.Contains(string(v14), "video_bvid") {
+		t.Fatal("missing video references")
 	}
 	v13, err := FS.ReadFile(seen[13])
 	if err != nil || seen[13] != "00013_gateway_bindings_and_queues.sql" {

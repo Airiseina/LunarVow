@@ -93,8 +93,8 @@ func TestRPC(t *testing.T) {
 	if q.Action != v1.InspectVideo || !reflect.DeepEqual(q.Params.(map[string]any)["include"], []any{"official", "comments"}) {
 		t.Fatal(q)
 	}
-	c.send("action.response", v1.ReadOrAdminResponse[any]{Echo: q.Echo, Action: q.Action, Status: "ok", Result: json.RawMessage(`{"video":{"title":"clip"},"official":{"summary":"story"},"stages":[{"stage":"subtitle","status":"timeout"}]}`)})
-	if v := <-video; v.Video.Title != "clip" || v.OfficialSummary != "story" || !v.Partial {
+	c.send("action.response", v1.ReadOrAdminResponse[any]{Echo: q.Echo, Action: q.Action, Status: "ok", Result: json.RawMessage(`{"video":{"title":"clip"},"official":{"summary":"story"},"comments":{"items":[{"text":"test","pictures":["pic"]}]},"stages":[{"stage":"subtitle","status":"timeout"}]}`)})
+	if v := <-video; len(v.TopComments) != 1 || v.TopComments[0].Pictures[0] != "pic" || v.Video.Title != "clip" || v.OfficialSummary != "story" || !v.Partial {
 		t.Fatal(v)
 	}
 	done := make(chan error, 1)
@@ -142,5 +142,32 @@ func TestVideoFallbackStages(t *testing.T) {
 				t.Fatal(v)
 			}
 		})
+	}
+}
+
+func TestNativeVideoFeeds(t *testing.T) {
+	c := setup(t, "resume")
+	c.db.p.GrantedCapabilities = append(c.db.p.GrantedCapabilities, "video.popular", "video.recommend")
+	c.connect("resume")
+	for _, tc := range []struct {
+		kind   string
+		action v1.Action
+		params string
+	}{{"popular", v1.ListPopularVideos, `{"limit":20,"page":1}`}, {"recommend", v1.ListRecommendedVideos, `{"limit":12}`}} {
+		results := make(chan gateway.BrowseResult, 12)
+		for range 12 {
+			go func() { v, _ := c.hub.VideoFeed(c.ctx, "source", tc.kind); results <- v }()
+		}
+		q := c.request()
+		raw, _ := json.Marshal(q.Params)
+		if q.Action != tc.action || string(raw) != tc.params {
+			t.Fatal(q)
+		}
+		c.send("action.response", v1.ReadOrAdminResponse[any]{Echo: q.Echo, Action: q.Action, Status: "ok", Result: json.RawMessage(`{"items":[{"aid":"123","bvid":"BV1xx411c7mD","title":"demo","views":100,"cover":"ignored"}],"has_more":true}`)})
+		for range 12 {
+			if v := <-results; len(v.Items) != 1 || v.Items[0].Metrics["views"] != 100 || !v.HasMore {
+				t.Fatal(v)
+			}
+		}
 	}
 }

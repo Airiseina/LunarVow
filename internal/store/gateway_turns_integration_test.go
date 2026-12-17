@@ -142,3 +142,52 @@ func TestGatewayWindowAndConcurrentClaim(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestGatewayVideoFeedPromotion(t *testing.T) {
+	q := profileAssetDB(t)
+	ctx := t.Context()
+	s := Store{Pool: q.Pool}
+	life := ExternalPlugins{Pool: q.Pool, SourceID: q.SourceID}
+	batch2Exec(t, q, `UPDATE life_feed_config SET enabled=true,external_event_daily_limit=5,raw_retention_days=1`)
+	batch2Exec(t, q, `INSERT INTO qq_relations(source_id,actor_id,score) VALUES($1,'77777',60),($1,'88888',59)`, q.SourceID)
+	if !s.CanShareQQVideo(ctx, q.SourceID, "77777") || s.CanShareQQVideo(ctx, q.SourceID, "88888") {
+		t.Fatal("QQ affinity gate")
+	}
+	batch2Exec(t, q, `INSERT INTO threads(logical_key,kind,group_id) VALUES('qq:asset-test:group:123','group','123')`)
+	batch2Exec(t, q, `INSERT INTO qq_group_activity(thread_id,score) SELECT id,85 FROM threads`)
+	batch2Exec(t, q, `WITH e AS (INSERT INTO events(source_id,dedup_key,thread_id,seq,kind,actor_id,occurred_at) SELECT $1,'video',id,1,'qq_message','77777',now() FROM threads RETURNING id)
+ INSERT INTO qq_messages(event_id,platform_message_id,text_body,segments) SELECT id,'1','camping','[]' FROM e`, q.SourceID)
+	batch2Exec(t, q, `INSERT INTO user_memories(source_id,subject,fact_key,body,visibility,visibility_level,thread_id,admin_curated,external_allowed,revision)
+ SELECT $1,'77777','camping','camping','GROUP_ONLY','chat_shareable',id,true,true,nextval('memory_version_seq') FROM threads`, q.SourceID)
+	v := LifeFeed{Kind: "video", Title: "camping", VideoBVID: "BV1234567890", VideoAID: "42", URL: "https://www.bilibili.com/video/BV1234567890", TriggerEvent: true, Meta: []byte(`{"platform":"bilibili"}`)}
+	id, dup, err := s.EnqueueGatewayLifeFeed(ctx, q.SourceID, v)
+	if err != nil || dup {
+		t.Fatal(err)
+	}
+	seen, err := s.SeenVideos(ctx, q.SourceID, []string{v.VideoBVID}, []string{v.URL})
+	if err != nil || !seen[v.VideoBVID] || !seen[v.URL] {
+		t.Fatal(seen, err)
+	}
+	f, ok, err := life.ClaimLifeFeed(ctx)
+	if err != nil || !ok || !f.TriggerEvent {
+		t.Fatal(f, err)
+	}
+	if err = life.FinishLifeFeed(ctx, f, LifeFeedResult{InterestScore: 9, Summary: "camping", Tags: []string{"camping"}, MemoryWorthy: true, MemoryKey: "camping", MemoryBody: "camping"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := batch2Count(t, q, `SELECT count(*) FROM bot_schedules WHERE feed_id=$1 AND kind='external_event'`, id); n != 2 {
+		t.Fatal("expected DM and group", n)
+	}
+	batch2Exec(t, q, `UPDATE bot_life_feeds SET created_at=now()-interval '2 days'`)
+	if err = life.CleanupLifeFeeds(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f, err = life.LifeFeed(ctx, id)
+	if err != nil || string(f.Meta) != "{}" || f.VideoBVID != v.VideoBVID || f.VideoAID != "42" || f.PromotedMemoryID == nil {
+		t.Fatal(f, err)
+	}
+	title, url, err := s.RecentPublicVideo(ctx)
+	if err != nil || title != v.Title || url != v.URL {
+		t.Fatal(title, url, err)
+	}
+}

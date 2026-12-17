@@ -552,6 +552,9 @@ func (g *Gateway) route(ctx context.Context, event, text string, permitted func(
 		return task.Decision{Kind: "chat"}, nil
 	}
 	instruction := prompts.Route
+	if task.MayNeedVideoFeed(text) {
+		instruction += ` 用户想看B站热门榜或首页推荐时，优先输出 {"kind":"video_feed","feed":"popular"} 或 {"kind":"video_feed","feed":"recommend"}。`
+	}
 	if external {
 		instruction += "\n若明确要求发送或分享视频（含发我QQ、就在B站发等省略说法），额外允许输出 " + `{"kind":"video_forward"}`
 	}
@@ -559,6 +562,12 @@ func (g *Gateway) route(ctx context.Context, event, text string, permitted func(
 	got, err := g.generate(ctx, Call{Operation: "route.lookup_decision", Revision: r.ID, EventID: event, Role: "router", Purpose: "route", Target: target}, in, g.Budgets.defaults().RouteMaxTokens, 1, 12*time.Second, permitted)
 	if err != nil {
 		return task.Decision{}, err
+	}
+	if task.MayNeedVideoFeed(text) {
+		var decision task.Decision
+		if json.Unmarshal([]byte(got.Text), &decision) == nil && decision.Kind == "video_feed" && (decision.Feed == "popular" || decision.Feed == "recommend") {
+			return decision, nil
+		}
 	}
 	if external {
 		var decision task.Decision

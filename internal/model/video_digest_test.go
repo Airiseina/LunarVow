@@ -79,3 +79,28 @@ func TestVideoBudgetIncludesQueue(t *testing.T) {
 		t.Fatal("unclean fallback")
 	}
 }
+
+func TestVideoSelectionAndLifeFeedTextOnly(t *testing.T) {
+	l := &videoLedger{}
+	calls := 0
+	g := New(l, rsiAdapter(func(ctx context.Context, target Target, in []Message, budget int) (Result, error) {
+		calls++
+		if l.call.Role != "digest" {
+			t.Errorf("unexpected role %s", l.call.Role)
+		}
+		for _, m := range in {
+			if len(m.Images) != 0 || m.ImageData != "" {
+				t.Error("unexpected image")
+			}
+		}
+		return Result{Text: `{"selected":["BV1xx411c7mD"]}`}, nil
+	}), Uniform(Target{Provider: "fixture", Model: "test"}), map[string]bool{"fixture": true})
+	ids, err := g.SelectBilibiliVideos(t.Context(), `[{"bvid":"BV1xx411c7mD"}]`)
+	if err != nil || len(ids) != 1 || ids[0] != "BV1xx411c7mD" {
+		t.Fatal(ids, err)
+	}
+	_, err = g.SummarizeLifeFeed(t.Context(), `{"kind":"video","title":"demo"}`, []string{"cover"})
+	if err != nil || calls != 2 {
+		t.Fatal(calls, err)
+	}
+}

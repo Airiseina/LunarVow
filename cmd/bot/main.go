@@ -364,7 +364,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	var runner *scheduler.GatewayBrowseRunner
 	browseRunner := func(source string) *scheduler.GatewayBrowseRunner {
 		once.Do(func() {
-			runner = &scheduler.GatewayBrowseRunner{Inspector: dm, Summarizer: gateway, Store: channelDB, Hub: hub, LifeFeedSourceID: source, WakeLifeFeed: options.WakeLifeFeed}
+			runner = &scheduler.GatewayBrowseRunner{Selector: gateway, Inspector: dm, Summarizer: gateway, Store: channelDB, Hub: hub, LifeFeedSourceID: source, WakeLifeFeed: options.WakeLifeFeed}
 		})
 		return runner
 	}

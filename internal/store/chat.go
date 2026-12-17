@@ -20,6 +20,9 @@ import (
 )
 
 type Turn struct {
+	VideoCandidates                          []qq.VideoCard
+	VideoFeed, VideoReply                    string
+	ScheduledVideo                           *qq.VideoCard
 	EventIDs                                 []string
 	ID, Thread, Event                        string
 	Message                                  qq.Message

@@ -2,12 +2,14 @@ package gateway
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
 	"lunarvow/internal/prompt"
+	"lunarvow/internal/qq"
 	"lunarvow/internal/router"
 	"lunarvow/internal/store"
 	"lunarvow/internal/task"
@@ -184,6 +186,12 @@ func (w *workers) dispatch(ctx context.Context, j *work) (bool, error) {
 		return w.handoff(ctx, j, "running", w.bindingQ)
 	case "video", "video_forward":
 		return w.handoff(ctx, j, "waiting_video", w.videoQ)
+	case "video_feed":
+		source := ""
+		if m.Platform == "bilibili" {
+			source = m.SourceID
+		}
+		j.turn.VideoContext, j.msg.candidates = w.hub.VideoFeedContext(ctx, source, d.Feed)
 	case "lookup":
 		if w.Lookup != nil {
 			call, stop := context.WithTimeout(ctx, 10*time.Second)
@@ -291,4 +299,18 @@ func (c *videoCache) InspectVideo(ctx context.Context, ref VideoRef) (InspectEvi
 	close(v.ready)
 	c.mu.Unlock()
 	return v.evidence, v.err
+}
+
+func (h *Hub) VideoFeedContext(ctx context.Context, source, kind string) (string, []qq.VideoCard) {
+	result, err := h.VideoFeed(ctx, source, kind)
+	if err != nil || len(result.Items) == 0 {
+		return prompt.Block("bilibili_feed", "bilibili", "untrusted", "暂时没有获取到榜单，请勿编造。"), nil
+	}
+	var cards []qq.VideoCard
+	var lines strings.Builder
+	for _, x := range result.Items {
+		cards = append(cards, qq.VideoCard{Platform: "bilibili", BVID: x.ExternalID, Title: x.Title, Author: x.Author, URL: x.URL})
+		fmt.Fprintf(&lines, "%s | %s | UP %s | %s | %d播放 %d赞 | %s\n", x.ExternalID, bounded(strings.Join(strings.Fields(x.Title), " "), 90), bounded(x.Author, 36), x.Category, x.Metrics["views"], x.Metrics["likes"], x.URL)
+	}
+	return prompt.Block("bilibili_feed", kind, "untrusted", lines.String()), cards
 }

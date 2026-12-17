@@ -19,13 +19,14 @@ type GatewayMessage struct {
 	Source, Peer, Event, Text string
 	Video                     bool
 }
-type GatewayDecision struct{ Kind, QQ, Query string }
+type GatewayDecision struct{ Kind, QQ, Query, Feed string }
 type GatewayFlow func(context.Context, GatewayMessage) (GatewayDecision, error)
 type Classify func(context.Context, string, string, func(context.Context) bool) (task.Decision, error)
 
 var bindQQ = regexp.MustCompile(`(?i)^\s*(?:请|麻烦|帮我|我要|我想|申请|/)*(?:绑定|bind)\s*(?:我的)?\s*qq(?:号|号码)?[\s:：为]*([1-9][0-9]{4,11})[。！!\s]*$`)
 
-func MayForwardVideo(text string) bool { return forwardCue.MatchString(text) }
+func MayNeedVideoFeed(text string) bool { return task.MayNeedVideoFeed(text) }
+func MayForwardVideo(text string) bool  { return forwardCue.MatchString(text) }
 
 var forwardCue = regexp.MustCompile(`(?i)(?:把|将)?(?:那个|这个|刚才的)?视频(?:分享|发|转|推荐)|(?:就在|直接在)(?:b站|qq)发|(转发|发给|分享给|发到|发我|传到|转到|forward|send).*(视频|b站|qq|video)|(视频|b站|qq|video).*(转发|发给|分享给|发到|发我|传到|转到|forward|send)`)
 
@@ -53,13 +54,13 @@ func NewGatewayIngress(ctx context.Context, db GatewayLedger, classify Classify)
 			d.Kind, d.QQ = "binding", match[1]
 		} else if m.Video && !MayForwardVideo(m.Text) {
 			d.Kind = "video"
-		} else if task.MayNeedLookup(m.Text) || forwardCue.MatchString(m.Text) {
+		} else if MayNeedVideoFeed(m.Text) || task.MayNeedLookup(m.Text) || forwardCue.MatchString(m.Text) {
 			if m.Video {
 				d.Kind = "video"
 			}
 			result, err := classify(ctx, m.Event, m.Text, func(c context.Context) bool { return c.Err() == nil })
-			if err == nil && (result.Kind == "lookup" || result.Kind == "video_forward") {
-				d.Kind, d.Query = result.Kind, result.Query
+			if err == nil && (result.Kind == "video_feed" || result.Kind == "lookup" || result.Kind == "video_forward") {
+				d.Kind, d.Query, d.Feed = result.Kind, result.Query, result.Feed
 			}
 		}
 		return c.Finish(d, nil)

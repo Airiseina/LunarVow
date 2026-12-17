@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 
@@ -134,6 +135,9 @@ func (r *Runtime) forwardVideo(ctx context.Context, m InboundMessage) (bool, err
 		return feedback(bindingNotice)
 	}
 	refs := dmVideos(m)
+	if m.selected != nil {
+		refs = []qq.VideoCard{*m.selected}
+	}
 	if len(refs) == 0 {
 		history, err := r.db.ListChannelL0History(ctx, m.SourceID, m.ThreadID, 12)
 		if err != nil {
@@ -149,7 +153,7 @@ func (r *Runtime) forwardVideo(ctx context.Context, m InboundMessage) (bool, err
 		return feedback("没找到那条视频，再发我一下链接吧。")
 	}
 	if target == "qq" {
-		if err := r.sendBound(ctx, *b, v, title, "", m.EventID); err != nil {
+		if err := r.sendBound(ctx, *b, v, title, m.note, m.EventID); err != nil {
 			if errors.Is(err, ErrVideoBinding) {
 				return feedback(bindingNotice)
 			}
@@ -205,10 +209,14 @@ func (r *Runtime) TestQQVideo(ctx context.Context, source, actor string, v Video
 // QQ replies return through FinishTurn, retaining native policy and delivery accounting.
 func (r *Runtime) ForwardFromQQ(ctx context.Context, t *store.Turn, input []model.Message, decided bool) string {
 	if !decided {
-		if !router.MayForwardVideo(t.Message.Text) {
+		if !router.MayNeedVideoFeed(t.Message.Text) && !router.MayForwardVideo(t.Message.Text) {
 			return ""
 		}
 		d, err := r.models.RouteGateway(ctx, t.Event, t.Message.Text, func(c context.Context) bool { return c.Err() == nil })
+		if err == nil && d.Kind == "video_feed" {
+			t.VideoFeed, t.VideoCandidates = r.hub.VideoFeedContext(ctx, "", d.Feed)
+			return ""
+		}
 		if err != nil || d.Kind != "video_forward" {
 			return ""
 		}
@@ -219,14 +227,30 @@ func (r *Runtime) ForwardFromQQ(ctx context.Context, t *store.Turn, input []mode
 		return "QQ 暂时不可用。"
 	}
 	b, err := r.db.VideoBinding(ctx, "", source, m.Actor)
-	if err != nil || b == nil {
+	if err != nil {
 		return bindingNotice
 	}
-	p, err := r.db.GetGatewayPlatformBySourceID(ctx, b.GatewaySourceID)
-	if err != nil {
-		return "没找到绑定的 B 站客户端。"
+	var p store.GatewayPlatform
+	pref := ""
+	if b != nil {
+		pref = b.VideoForwardTarget
+		p, err = r.db.GetGatewayPlatformBySourceID(ctx, b.GatewaySourceID)
+		if err != nil {
+			return "没找到绑定的 B 站客户端。"
+		}
+	}
+	target := videoTarget(m.Text, pref, p.Settings.VideoForwardTarget, "qq")
+	if target == "client" && (b == nil || b.Score < 60) {
+		return bindingNotice
 	}
 	refs := qq.ExtractBilibiliVideoRefs(m)
+	selected, note := selectedVideo(t.VideoReply, input, t.VideoCandidates)
+	if selected != nil {
+		if selected.BVID == "" {
+			return "没找到那条视频，再告诉我一下吧。"
+		}
+		refs = []qq.VideoCard{*selected}
+	}
 	if len(refs) == 0 {
 		refs, err = r.db.RecentQQVideo(ctx, source, t)
 		if err != nil {
@@ -242,7 +266,7 @@ func (r *Runtime) ForwardFromQQ(ctx context.Context, t *store.Turn, input []mode
 	if VideoURL(v) == "" {
 		return "没找到那条视频，再发我一下链接吧。"
 	}
-	if videoTarget(m.Text, b.VideoForwardTarget, p.Settings.VideoForwardTarget, "qq") == "qq" {
+	if target == "qq" {
 		if title == "" || v.BVID == "" {
 			if ev, e := r.InspectVideo(ctx, v); e == nil {
 				if ev.Video.Title != "" {
@@ -253,11 +277,10 @@ func (r *Runtime) ForwardFromQQ(ctx context.Context, t *store.Turn, input []mode
 				}
 			}
 		}
-		fresh, e := r.db.ApprovedGatewayBinding(ctx, b.GatewaySourceID, b.ExternalUserID)
-		if e != nil || fresh == nil || fresh.ID != b.ID || r.QQFriend == nil || !r.QQFriend(ctx, m.Actor) {
-			return bindingNotice
+		if r.QQFriend == nil || !r.QQFriend(ctx, m.Actor) || !r.db.CanShareQQVideo(ctx, source, m.Actor) {
+			return "只能分享给好感度至少 60 的 QQ 好友。"
 		}
-		return VideoMessage(v, title, "")
+		return VideoMessage(v, title, note)
 	}
 	if _, ok, e := r.platform(ctx, b.GatewaySourceID); e != nil || !ok {
 		return "B 站客户端离线或没有私信权限。"
@@ -271,4 +294,36 @@ func (r *Runtime) ForwardFromQQ(ctx context.Context, t *store.Turn, input []mode
 		return "B 站这条私信暂时不能回复，重新私信我一下吧。"
 	}
 	return "已经安排发到 B 站啦。"
+}
+
+// Resolve only links present in this turn. An unknown explicit ID must never
+// silently substitute a different, newer video.
+func selectedVideo(reply string, input []model.Message, candidates []qq.VideoCard) (*qq.VideoCard, string) {
+	var intent struct{ BVID, Note string }
+	if json.Unmarshal([]byte(reply), &intent) != nil {
+		return nil, ""
+	}
+	note := bounded(intent.Note, 160)
+	for _, v := range candidates {
+		if intent.BVID == "" || v.BVID == intent.BVID {
+			return &v, note
+		}
+	}
+	if intent.BVID == "" {
+		return nil, note
+	}
+	for i := len(input) - 1; i >= 0; i-- {
+		msg := input[i]
+		for _, line := range strings.Split(msg.Text, "\n") {
+			if !strings.Contains(line, "/video/"+intent.BVID) {
+				continue
+			}
+			for _, v := range qq.ExtractBilibiliVideoRefs(qq.Message{Text: line}) {
+				if intent.BVID == v.BVID {
+					return &v, note
+				}
+			}
+		}
+	}
+	return &qq.VideoCard{}, note
 }

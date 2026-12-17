@@ -36,7 +36,7 @@ func (s *Store) VideoAnchor(ctx context.Context, b PlatformBinding) (ChannelInbo
 func (s *Store) RecentPublicVideo(ctx context.Context) (string, string, error) {
 	var title, url string
 	err := s.Pool.QueryRow(ctx, `SELECT f.title,f.url FROM bot_life_feeds f JOIN user_memories m ON m.id=f.promoted_memory_id
- WHERE f.kind='video' AND f.raw_meta->>'platform'='bilibili' AND m.active AND m.external_allowed AND m.subject='bot_self' AND m.visibility='BOT_PUBLIC' AND m.visibility_level='chat_shareable'
+ WHERE f.kind='video' AND f.video_bvid<>'' AND m.active AND m.external_allowed AND m.subject='bot_self' AND m.visibility='BOT_PUBLIC' AND m.visibility_level='chat_shareable'
  ORDER BY f.id DESC LIMIT 1`).Scan(&title, &url)
 	return title, url, err
 }
@@ -95,4 +95,27 @@ func (s *QQStore) EnqueueBoundVideo(ctx context.Context, b PlatformBinding, text
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func (s *Store) SeenVideos(ctx context.Context, source string, ids, urls []string) (map[string]bool, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT video_bvid,canonical_url FROM bot_life_feeds WHERE source_id=$1 AND (video_bvid=ANY($2) OR canonical_url=ANY($3))`, source, ids, urls)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seen := map[string]bool{}
+	for rows.Next() {
+		var id, url string
+		if err := rows.Scan(&id, &url); err != nil {
+			return nil, err
+		}
+		seen[id], seen[url] = true, true
+	}
+	return seen, rows.Err()
+}
+
+func (s *Store) CanShareQQVideo(ctx context.Context, source, actor string) bool {
+	var ok bool
+	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM qq_relations WHERE source_id=$1 AND actor_id=$2 AND score>=60)`, source, actor).Scan(&ok)
+	return err == nil && ok
 }

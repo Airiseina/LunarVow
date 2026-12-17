@@ -28,6 +28,10 @@ func ActionCapability(a Action) (Cap, bool) {
 		return CapDMVerify, true
 	case GetDelivery:
 		return CapDMDelivery, true
+	case ListPopularVideos:
+		return CapVideoPopular, true
+	case ListRecommendedVideos:
+		return CapVideoRecommend, true
 	case InspectVideo:
 		return CapVideoInspect, true
 	case GetVideoComments:

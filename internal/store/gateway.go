@@ -206,9 +206,9 @@ func (s *Store) EnqueueGatewayLifeFeed(ctx context.Context, source string, f Lif
 		f.SourceID = source
 	}
 	var id int64
-	err := s.Pool.QueryRow(ctx, `INSERT INTO bot_life_feeds(source_id,origin,idempotency_key,kind,title,url,raw_text,raw_meta,images,occurred_at,canonical_url)
-VALUES($1,'gateway',$2,$3,$4,$5,$6,coalesce($7,'{}'::jsonb),'[]',$8,$9) ON CONFLICT DO NOTHING RETURNING id`,
-		f.SourceID, key, f.Kind, f.Title, f.URL, f.Text, f.Meta, f.OccurredAt, canonical).Scan(&id)
+	err := s.Pool.QueryRow(ctx, `INSERT INTO bot_life_feeds(source_id,origin,idempotency_key,kind,title,url,raw_text,raw_meta,images,occurred_at,canonical_url,video_bvid,video_aid,trigger_event)
+VALUES($1,'gateway',$2,$3,$4,$5,$6,coalesce($7,'{}'::jsonb),'[]',$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING RETURNING id`,
+		f.SourceID, key, f.Kind, f.Title, f.URL, f.Text, f.Meta, f.OccurredAt, canonical, f.VideoBVID, f.VideoAID, f.TriggerEvent).Scan(&id)
 	duplicate := errors.Is(err, pgx.ErrNoRows)
 	if duplicate {
 		err = s.Pool.QueryRow(ctx, `SELECT id FROM bot_life_feeds WHERE source_id=$1 AND
@@ -593,7 +593,7 @@ func (s *Store) ListUnresolvedGatewayActions(ctx context.Context, source string)
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[GatewayAction])
 }
 
-const botPublicMemorySQL = `SELECT left(body,500) FROM user_memories
+const botPublicMemorySQL = `SELECT left(body,500) || coalesce((SELECT ' '||f.title||' '||f.url FROM bot_life_feeds f WHERE f.promoted_memory_id=m.id AND f.source_id=m.source_id AND f.video_bvid<>'' LIMIT 1),'') FROM user_memories m
  WHERE subject='bot_self' AND visibility='BOT_PUBLIC' AND visibility_level='chat_shareable'
  AND active AND external_allowed AND thread_id IS NULL ORDER BY id DESC LIMIT $1`
 

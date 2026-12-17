@@ -36,6 +36,7 @@ type SearchEvidence struct {
 }
 
 type Decision struct {
+	Feed  string
 	Kind  string
 	Query string
 }
@@ -189,4 +190,17 @@ func Evidence(hits []Hit) (string, []string) {
 		links = append(links, u.String())
 	}
 	return strings.Join(parts, "\n\n"), links
+}
+
+func MayNeedVideoFeed(text string) bool {
+	text = strings.ToLower(strings.Join(strings.Fields(text), ""))
+	if !strings.Contains(text, "b站") && !strings.Contains(text, "哔哩哔哩") && !strings.Contains(text, "bilibili") {
+		return false
+	}
+	for _, cue := range []string{"热门", "推荐", "首页", "有什么好看", "有什么视频", "看点什么", "有啥好看", "热榜", "排行榜", "刷到什么"} {
+		if strings.Contains(text, cue) {
+			return true
+		}
+	}
+	return false
 }

@@ -66,7 +66,7 @@ func (s *QQStore) dispatch(ctx context.Context, tx pgx.Tx, m qq.Message, event, 
 		return err
 	}
 	slog.InfoContext(ctx, "对话分流与话题已确定", "event", event, "thread", thread, "lookup_enabled", in.LookupEnabled)
-	if !in.LookupEnabled || m.Anonymous || !task.MayNeedLookup(text) {
+	if m.Kind == "dm" && task.MayNeedVideoFeed(text) || !in.LookupEnabled || m.Anonymous || !task.MayNeedLookup(text) {
 		if err := assign(ctx, tx, event, m.Actor, "chat", 0); err != nil {
 			return err
 		}

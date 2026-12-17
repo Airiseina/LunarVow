@@ -31,6 +31,7 @@ type entry struct {
 
 type Hub struct {
 	Store Store
+	feeds map[[2]string]*feedEntry
 	// Set hooks before serving. Hooks should enqueue work and return promptly.
 	OnInboundReady func(InboundMessage)
 	onOnline       func()
@@ -46,7 +47,7 @@ type alertRecord struct {
 }
 
 func NewHub(db Store) *Hub {
-	return &Hub{Store: db, sessions: make(map[string]entry), alerts: make(map[[3]string]alertRecord)}
+	return &Hub{Store: db, feeds: make(map[[2]string]*feedEntry), sessions: make(map[string]entry), alerts: make(map[[3]string]alertRecord)}
 }
 
 // Reserve before upgrade to catch conflicting stores even during restore.
@@ -189,6 +190,15 @@ func (h *Hub) BrowseFeed(ctx context.Context, id string, r BrowseRequest) (Brows
 	if s == nil {
 		return BrowseResult{}, ErrOffline
 	}
+	if s.Protocol() == "bilicat.v1" {
+		if r.Feed == "" {
+			r.Feed = "recommend"
+			if !s.HasCapability("video.recommend") {
+				r.Feed = "popular"
+			}
+		}
+		return h.VideoFeed(ctx, id, r.Feed)
+	}
 	if !s.HasCapability("content.browse") && !s.HasCapability("browse_feed") {
 		return BrowseResult{}, ErrUnsupported
 	}
@@ -240,4 +250,54 @@ func (h *Hub) ResetCircuit(ctx context.Context, id, bucket string, rev int64) er
 		return ErrUnsupported
 	}
 	return s.ResetCircuit(ctx, bucket, rev)
+}
+
+type feedEntry struct {
+	done    chan struct{}
+	expires time.Time
+	result  BrowseResult
+	err     error
+}
+
+// VideoFeed shares the first page between chat and scheduled browsing.
+// An empty source selects an online Bilibili account for QQ.
+func (h *Hub) VideoFeed(ctx context.Context, id, kind string) (BrowseResult, error) {
+	if kind != "popular" && kind != "recommend" {
+		return BrowseResult{}, ErrUnsupported
+	}
+	cap := "video." + kind
+	s := h.Session(id)
+	if id == "" {
+		s = h.FindOnlineByPlatformAndCapability("bilibili", cap)
+	}
+	if s == nil {
+		return BrowseResult{}, ErrOffline
+	}
+	if s.Protocol() != "bilicat.v1" || !s.HasCapability(cap) {
+		return BrowseResult{}, ErrUnsupported
+	}
+	key := [2]string{s.SourceID(), kind}
+	h.mu.Lock()
+	if e := h.feeds[key]; e != nil && (e.expires.IsZero() || time.Now().Before(e.expires)) {
+		h.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return BrowseResult{}, ctx.Err()
+		case <-e.done:
+			return e.result, e.err
+		}
+	}
+	e := &feedEntry{done: make(chan struct{})}
+	h.feeds[key] = e
+	h.mu.Unlock()
+	e.result, e.err = s.BrowseFeed(ctx, BrowseRequest{Feed: kind})
+	h.mu.Lock()
+	if e.err != nil {
+		delete(h.feeds, key)
+	} else {
+		e.expires = time.Now().Add(5 * time.Minute)
+	}
+	close(e.done)
+	h.mu.Unlock()
+	return e.result, e.err
 }

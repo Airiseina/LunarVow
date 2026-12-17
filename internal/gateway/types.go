@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"time"
 
+	"lunarvow/internal/qq"
+
 	"lunarvow/internal/store"
 )
 
@@ -38,6 +40,9 @@ type PlatformSession interface {
 }
 
 type InboundMessage struct {
+	candidates                                                                                           []qq.VideoCard
+	selected                                                                                             *qq.VideoCard
+	note                                                                                                 string
 	SourceID, Platform, AccountID, ThreadKey, ThreadID, EventID, PeerID, PeerName, WireEventID, WindowID string
 	Ordinal                                                                                              int64
 	Seq, MsgKey, Kind, Text, Eligibility                                                                 string
@@ -107,11 +112,12 @@ type SubtitleLine struct {
 }
 
 type Comment struct {
-	ID               string `json:"id"`
-	Text             string `json:"text"`
-	Scope            string `json:"scope"`
-	Likes            int64  `json:"likes"`
-	SummaryCandidate bool   `json:"summary_candidate"`
+	Pictures         []string `json:"pictures,omitempty"`
+	ID               string   `json:"id"`
+	Text             string   `json:"text"`
+	Scope            string   `json:"scope"`
+	Likes            int64    `json:"likes"`
+	SummaryCandidate bool     `json:"summary_candidate"`
 }
 
 type DanmakuCluster struct {
@@ -141,6 +147,10 @@ type InspectEvidence struct {
 }
 
 type BrowseItem struct {
+	AID         string           `json:"aid,omitempty"`
+	AuthorID    string           `json:"author_id,omitempty"`
+	Category    string           `json:"tname,omitempty"`
+	Reason      string           `json:"rcmd_reason,omitempty"`
 	ExternalID  string           `json:"external_id"`
 	Kind        string           `json:"kind"`
 	Title       string           `json:"title"`
@@ -153,12 +163,14 @@ type BrowseItem struct {
 }
 
 type BrowseRequest struct {
+	Feed    string
 	Limit   int
 	Cursor  string
 	Options json.RawMessage
 }
 
 type BrowseResult struct {
+	HasMore    bool         `json:"has_more,omitempty"`
 	Items      []BrowseItem `json:"items"`
 	NextCursor string       `json:"next_cursor"`
 }

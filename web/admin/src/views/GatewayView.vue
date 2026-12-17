@@ -10,7 +10,7 @@ const preset = ref('bilibili')
 const presets = ['bilibili', 'douyin', 'tieba'].map(value => ({ value, label: value }))
 presets.push({ value: 'custom', label: '自定义平台' })
 const known = {
-  'bilicat.v1': ['im.receive', 'dm.text', 'dm.video', 'dm.video.native', 'dm.delivery', 'dm.verify', 'video.inspect', 'video.comments', 'video.danmaku', 'relation', 'browse_feed', 'admin.reset'],
+  'bilicat.v1': ['im.receive', 'dm.text', 'dm.video', 'dm.video.native', 'dm.delivery', 'dm.verify', 'video.inspect', 'video.comments', 'video.danmaku', 'relation', 'video.popular', 'video.recommend', 'admin.reset'],
   'channel.v1': ['im.receive', 'im.send_text', 'im.get_delivery', 'content.inspect', 'content.browse', 'admin.reset_circuit'],
 }
 const numeric = [
@@ -142,7 +142,7 @@ const stats = computed(() => ({
 function path(protocol: string) { return protocol === 'bilicat.v1' ? '/bilicat/v1/ws' : '/gateway/v1/ws' }
 function protocolLabel(protocol: string) { return (protocol === 'bilicat.v1' ? 'Sera · ' : '通用协议 · ') + protocol }
 function canBrowse(p: GatewayPlatform) {
-  return p.enabled && p.effective_capabilities.some(c => c === 'browse_feed' || c === 'content.browse')
+  return p.enabled && p.effective_capabilities.some(c => p.protocol === 'bilicat.v1' ? c === 'video.popular' || c === 'video.recommend' : c === 'browse_feed' || c === 'content.browse')
 }
 function tripped(state: string) { return state === 'open' || state === 'half_open' }
 function warning(p: GatewayPlatform) { return p.health_json?.circuits?.some(c => tripped(c.state)) }
@@ -153,6 +153,8 @@ const capabilities: Record<string, [string, string]> = {
   'dm.video.native': ['分享视频（旧版）', '兼容旧版客户端'],
   'dm.delivery': ['发送对账', '查询私信送达结果'],
   'dm.verify': ['回复复核', '核对会话中实际发送的回复'],
+  'video.popular': ['热门视频', '读取 B 站热门榜单'],
+  'video.recommend': ['推荐视频', '读取 B 站首页推荐'],
   'video.inspect': ['视频内容取证', '读取视频详情和内容摘要'],
   'video.comments': ['读取热评', '查看视频热门评论'],
   'video.danmaku': ['弹幕抽样', '抽取部分弹幕了解观众反馈'],

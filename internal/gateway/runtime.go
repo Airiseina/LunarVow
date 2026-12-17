@@ -18,6 +18,7 @@ import (
 
 type RuntimeStore interface {
 	router.GatewayLedger
+	CanShareQQVideo(context.Context, string, string) bool
 	VideoBinding(context.Context, string, string, string) (*store.PlatformBinding, error)
 	VideoAnchor(context.Context, store.PlatformBinding) (store.ChannelInboxEvent, string, string, error)
 	RecentQQVideo(context.Context, string, *store.Turn) ([]qq.VideoCard, error)
@@ -238,6 +239,10 @@ func (r *Runtime) chat(ctx context.Context, m InboundMessage, video, search stri
 		return nil
 	}
 	if m.Platform == "bilibili" && model.VideoShareIntent(reply) {
+		m.selected, m.note = selectedVideo(reply, input, m.candidates)
+		if m.selected != nil && m.selected.BVID == "" {
+			return r.enqueueReply(ctx, m, p, "没找到那条视频，再告诉我一下吧。", nil)
+		}
 		_, err = r.ForwardVideo(ctx, m)
 		return err
 	}

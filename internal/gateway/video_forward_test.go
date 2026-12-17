@@ -2,8 +2,11 @@ package gateway
 
 import (
 	"context"
+	"lunarvow/internal/model"
 	"lunarvow/internal/qq"
+	"lunarvow/internal/router"
 	"lunarvow/internal/store"
+	"lunarvow/internal/task"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -83,6 +86,7 @@ func TestForwardVideoPaths(t *testing.T) {
 func (f *videoFixture) VideoBinding(context.Context, string, string, string) (*store.PlatformBinding, error) {
 	return f.b, nil
 }
+func (f *videoFixture) CanShareQQVideo(context.Context, string, string) bool { return true }
 func TestQQVideoTurn(t *testing.T) {
 	r, f, _ := dmTest(t)
 	db := &videoFixture{dmFixture: f}
@@ -90,7 +94,7 @@ func TestQQVideoTurn(t *testing.T) {
 	r.QQSource = func(context.Context) (string, error) { return "qq", nil }
 	r.QQFriend = func(context.Context, string) bool { return true }
 	turn := &store.Turn{Message: qq.Message{Kind: "dm", Actor: "12345", Text: "https://www.bilibili.com/video/BV1234567890"}}
-	if r.ForwardFromQQ(t.Context(), turn, nil, true) != bindingNotice {
+	if !strings.Contains(r.ForwardFromQQ(t.Context(), turn, nil, true), "BV1234567890") {
 		t.Fatal("unbound")
 	}
 	db.b = &store.PlatformBinding{Score: 60, QQActorID: "12345", GatewaySourceID: "source", VideoForwardTarget: "qq"}
@@ -98,7 +102,98 @@ func TestQQVideoTurn(t *testing.T) {
 		t.Fatal("bound")
 	}
 	r.QQFriend = func(context.Context, string) bool { return false }
-	if r.ForwardFromQQ(t.Context(), turn, nil, true) != bindingNotice {
+	if strings.Contains(r.ForwardFromQQ(t.Context(), turn, nil, true), "BV1234567890") {
 		t.Fatal("removed friend")
+	}
+}
+
+type feedFixture struct {
+	*videoFixture
+	routes, fetches int
+}
+
+func (f *feedFixture) HasCapability(c string) bool {
+	return c == "video.popular" || f.dmFixture.HasCapability(c)
+}
+func (f *feedFixture) BrowseFeed(context.Context, BrowseRequest) (BrowseResult, error) {
+	f.fetches++
+	return BrowseResult{Items: []BrowseItem{
+		{ExternalID: "BV1234567890", Title: "旧视频", URL: "https://www.bilibili.com/video/BV1234567890"},
+		{ExternalID: "BV1234567891", Title: "新视频", URL: "https://www.bilibili.com/video/BV1234567891"},
+	}}, nil
+}
+func (f *feedFixture) RouteGateway(context.Context, string, string, func(context.Context) bool) (task.Decision, error) {
+	f.routes++
+	return task.Decision{Kind: "video_feed", Feed: "popular"}, nil
+}
+func (f *feedFixture) TransitionGatewayTurn(context.Context, store.GatewayTurn, string, string) error {
+	return nil
+}
+func (f *feedFixture) Chat(_ context.Context, _ string, msgs []model.Message, _ func(context.Context) bool) (string, error) {
+	for _, m := range msgs {
+		f.chatText += m.Text
+	}
+	return `{"kind":"video_forward","bvid":"BV1234567891","note":"一起看看这个！"}`, nil
+}
+func TestVideoFeedDiscoveryBothDMs(t *testing.T) {
+	_, base, m := dmTest(t)
+	f := &feedFixture{videoFixture: &videoFixture{dmFixture: base}}
+	h := NewHub(nil)
+	r := NewRuntime(h, f, f)
+	if h.Reserve(f) != nil || !h.Activate(f) {
+		t.Fatal("activation")
+	}
+	r.QQSource = func(context.Context) (string, error) { return "qq", nil }
+	r.QQFriend = func(context.Context, string) bool { return true }
+	ctx := t.Context()
+	flow, err := router.NewGatewayIngress(ctx, f, f.RouteGateway)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn := &store.Turn{Message: qq.Message{Kind: "dm", Text: "晚上好"}}
+	r.ForwardFromQQ(ctx, turn, nil, false)
+	if _, err = flow(ctx, router.GatewayMessage{Text: "晚上好"}); err != nil || f.routes != 0 {
+		t.Fatal(f.routes, err)
+	}
+	m.Text = "今天B站有什么热门视频"
+	m.Attachments = nil
+	turn.Message.Text = m.Text
+	r.ForwardFromQQ(ctx, turn, nil, false)
+	if !strings.Contains(turn.VideoFeed, "<bilibili_feed") {
+		t.Fatal(turn.VideoFeed)
+	}
+	turn.VideoReply = `{"kind":"video_forward","bvid":"BV1234567891","note":"一起看看这个！"}`
+	reply := r.ForwardFromQQ(ctx, turn, []model.Message{{Text: turn.VideoFeed}}, true)
+	if !strings.Contains(reply, "新视频") || !strings.Contains(reply, "一起看看这个！") || !strings.Contains(reply, "BV1234567891") {
+		t.Fatal(reply)
+	}
+	w := workers{Runtime: r, flow: flow, chatQ: make(chan *work, 1)}
+	j := &work{msg: m}
+	if handed, err := w.dispatch(ctx, j); err != nil || !handed {
+		t.Fatal(err)
+	}
+	if _, err = w.reply(ctx, <-w.chatQ); err != nil || !strings.Contains(f.chatText, "<bilibili_feed") || f.routes != 2 || f.fetches != 1 || f.action.Operation != "send_dm_video" || !strings.Contains(string(f.action.Payload), "BV1234567891") {
+		t.Fatal(err, f.chatText, f.routes, f.fetches, f.action)
+	}
+	e := h.feeds[[2]string{"source", "popular"}]
+	if time.Until(e.expires) < 4*time.Minute || time.Until(e.expires) > 5*time.Minute {
+		t.Fatal(e.expires)
+	}
+	e.expires = time.Now().Add(-time.Second)
+	h.VideoFeedContext(ctx, "source", "popular")
+	if f.fetches != 2 {
+		t.Fatal(f.fetches)
+	}
+}
+
+func TestSpecificMemoryVideo(t *testing.T) {
+	refs := []qq.VideoCard{{BVID: "BV1234567890"}, {BVID: "BV1234567891"}}
+	v, _ := selectedVideo(`{"kind":"video_forward","bvid":"BV1234567891"}`, nil, refs)
+	if v == nil || v.BVID != "BV1234567891" {
+		t.Fatal(v)
+	}
+	v, _ = selectedVideo(`{"kind":"video_forward","bvid":"BV1234567892"}`, nil, refs)
+	if v == nil || v.BVID != "" {
+		t.Fatal("unknown id substituted", v)
 	}
 }

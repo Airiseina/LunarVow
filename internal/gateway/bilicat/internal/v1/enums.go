@@ -3,17 +3,19 @@ package v1
 type Cap string
 
 const (
-	CapIMReceive     Cap = "im.receive"
-	CapDMText        Cap = "dm.text"
-	CapDMVideo       Cap = "dm.video"
-	CapDMVideoNative Cap = "dm.video.native"
-	CapVideoInspect  Cap = "video.inspect"
-	CapVideoComments Cap = "video.comments"
-	CapVideoDanmaku  Cap = "video.danmaku"
-	CapRelation      Cap = "relation"
-	CapDMVerify      Cap = "dm.verify"
-	CapDMDelivery    Cap = "dm.delivery"
-	CapAdminReset    Cap = "admin.reset"
+	CapIMReceive      Cap = "im.receive"
+	CapDMText         Cap = "dm.text"
+	CapDMVideo        Cap = "dm.video"
+	CapDMVideoNative  Cap = "dm.video.native"
+	CapVideoPopular   Cap = "video.popular"
+	CapVideoRecommend Cap = "video.recommend"
+	CapVideoInspect   Cap = "video.inspect"
+	CapVideoComments  Cap = "video.comments"
+	CapVideoDanmaku   Cap = "video.danmaku"
+	CapRelation       Cap = "relation"
+	CapDMVerify       Cap = "dm.verify"
+	CapDMDelivery     Cap = "dm.delivery"
+	CapAdminReset     Cap = "admin.reset"
 )
 
 type Bucket string
@@ -148,15 +150,17 @@ const (
 type Action string
 
 const (
-	GetSelfInfo      Action = "get_self_info"
-	GetHealth        Action = "get_health"
-	GetRelation      Action = "get_relation"
-	VerifyDMReplied  Action = "verify_dm_replied"
-	GetDelivery      Action = "get_delivery"
-	InspectVideo     Action = "inspect_video"
-	GetVideoComments Action = "get_video_comments"
-	GetVideoDanmaku  Action = "get_video_danmaku"
-	SendDMText       Action = "send_dm_text"
-	SendDMVideo      Action = "send_dm_video"
-	ResetCircuit     Action = "reset_circuit"
+	GetSelfInfo           Action = "get_self_info"
+	GetHealth             Action = "get_health"
+	GetRelation           Action = "get_relation"
+	VerifyDMReplied       Action = "verify_dm_replied"
+	GetDelivery           Action = "get_delivery"
+	ListPopularVideos     Action = "list_popular_videos"
+	ListRecommendedVideos Action = "list_recommended_videos"
+	InspectVideo          Action = "inspect_video"
+	GetVideoComments      Action = "get_video_comments"
+	GetVideoDanmaku       Action = "get_video_danmaku"
+	SendDMText            Action = "send_dm_text"
+	SendDMVideo           Action = "send_dm_video"
+	ResetCircuit          Action = "reset_circuit"
 )

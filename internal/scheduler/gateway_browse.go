@@ -17,6 +17,7 @@ import (
 )
 
 type GatewayBrowseStore interface {
+	SeenVideos(context.Context, string, []string, []string) (map[string]bool, error)
 	ListDueGatewayBrowses(context.Context) ([]store.GatewayPlatform, error)
 	GetGatewayPlatformByID(context.Context, string) (store.GatewayPlatform, error)
 	RecordGatewayBrowseRun(context.Context, string, string, time.Time) error
@@ -27,6 +28,9 @@ type GatewayBrowseHub interface {
 	BrowseFeed(context.Context, string, gateway.BrowseRequest) (gateway.BrowseResult, error)
 }
 type GatewayBrowseRunner struct {
+	Selector interface {
+		SelectBilibiliVideos(context.Context, string) ([]string, error)
+	}
 	Inspector        gateway.VideoInspector
 	Summarizer       gateway.VideoSummarizer
 	Store            GatewayBrowseStore
@@ -147,12 +151,13 @@ func (r *GatewayBrowseRunner) run(ctx context.Context, p store.GatewayPlatform, 
 		out.Status = "outside_window"
 	case session == nil:
 		out.Status = "skipped_offline"
-	case !session.HasCapability("content.browse") && !session.HasCapability("browse_feed"):
+	case p.Protocol == "bilicat.v1" && !session.HasCapability("video.recommend") && !session.HasCapability("video.popular"),
+		p.Protocol != "bilicat.v1" && !session.HasCapability("content.browse") && !session.HasCapability("browse_feed"):
 		out.Status = "skipped_ungranted"
 	case browseBlocked(p.HealthJSON, now):
 		out.Status = "skipped_circuit"
 	default:
-		work, stop := context.WithTimeout(ctx, 20*time.Second)
+		work, stop := context.WithTimeout(ctx, 35*time.Second)
 		defer stop()
 		result, e := r.Hub.BrowseFeed(work, p.SourceID, gateway.BrowseRequest{Limit: c.BrowseItemsPerRun, Options: c.BrowseOptions})
 		if errors.Is(e, gateway.ErrOffline) {
@@ -167,6 +172,12 @@ func (r *GatewayBrowseRunner) run(ctx context.Context, p store.GatewayPlatform, 
 			return out, e
 		}
 		out.Fetched = len(result.Items)
+		if p.Protocol == "bilicat.v1" {
+			result.Items, e = r.selectVideos(work, result.Items)
+			if e != nil {
+				return out, e
+			}
+		}
 		for i, item := range result.Items {
 			if c.BrowseItemsPerRun > 0 && i >= c.BrowseItemsPerRun {
 				break
@@ -214,8 +225,59 @@ func gatewayLifeFeed(source string, p store.GatewayPlatform, item gateway.Browse
 		text = strings.ToValidUTF8(text[:16384], "")
 	}
 	f := store.LifeFeed{SourceID: source, Origin: "gateway", Kind: kind, Title: item.Title, URL: item.URL, Text: text, Meta: meta, IdempotencyKey: fmt.Sprintf("gateway:%s:%s", p.Platform, item.ExternalID)}
+	if p.Protocol == "bilicat.v1" && kind == "video" {
+		f.VideoBVID, f.VideoAID, f.TriggerEvent = item.ExternalID, item.AID, true
+	}
 	if !item.PublishedAt.IsZero() {
 		f.OccurredAt = &item.PublishedAt
 	}
 	return f
+}
+
+func (r *GatewayBrowseRunner) selectVideos(ctx context.Context, items []gateway.BrowseItem) ([]gateway.BrowseItem, error) {
+	var ids, urls []string
+	for _, x := range items {
+		ids = append(ids, x.ExternalID)
+		urls = append(urls, x.URL)
+	}
+	seen, err := r.Store.SeenVideos(ctx, r.LifeFeedSourceID, ids, urls)
+	if err != nil {
+		return nil, err
+	}
+	unseen := map[string]gateway.BrowseItem{}
+	var candidates []map[string]any
+	first := ""
+	for _, x := range items {
+		if seen[x.ExternalID] || seen[x.URL] || x.ExternalID == "" {
+			continue
+		}
+		seen[x.ExternalID] = true
+		if first == "" {
+			first = x.ExternalID
+		}
+		unseen[x.ExternalID] = x
+		candidates = append(candidates, map[string]any{"bvid": x.ExternalID, "title": x.Title, "author": x.Author, "tname": x.Category, "rcmd_reason": x.Reason, "views": x.Metrics["views"], "duration_ms": x.Metrics["duration_ms"]})
+	}
+	if first == "" {
+		return nil, nil
+	}
+	if r.Selector == nil {
+		return []gateway.BrowseItem{unseen[first]}, nil
+	}
+	raw, _ := json.Marshal(candidates)
+	selected, err := r.Selector.SelectBilibiliVideos(ctx, string(raw))
+	if err != nil {
+		selected = []string{first}
+	}
+	var out []gateway.BrowseItem
+	for _, id := range selected {
+		if item, ok := unseen[id]; ok {
+			out = append(out, item)
+			delete(unseen, id)
+		}
+		if len(out) == 2 {
+			break
+		}
+	}
+	return out, nil
 }

@@ -13,6 +13,8 @@ import (
 )
 
 type LifeFeed struct {
+	VideoBVID         string          `json:"video_bvid,omitempty"`
+	VideoAID          string          `json:"video_aid,omitempty"`
 	ID                int64           `json:"id"`
 	SourceID          string          `json:"source_id"`
 	Origin            string          `json:"origin"`
@@ -58,10 +60,10 @@ type LifeFeedResult struct {
 	MemoryType    string   `json:"memory_type"`
 }
 
-const feedColumns = `id,source_id::text,origin,plugin_id,idempotency_key,kind,title,url,raw_text,raw_meta,images,trigger_event,occurred_at,state,attempts,lease_until,interest_score,summary,impression,tags,promoted_memory_id,promoted_library_at,created_at,summarized_at`
+const feedColumns = `id,source_id::text,origin,plugin_id,idempotency_key,kind,title,url,raw_text,raw_meta,images,trigger_event,occurred_at,state,attempts,lease_until,interest_score,summary,impression,tags,promoted_memory_id,promoted_library_at,created_at,summarized_at,video_bvid,video_aid`
 
 func scanFeed(row pgx.Row) (f LifeFeed, err error) {
-	err = row.Scan(&f.ID, &f.SourceID, &f.Origin, &f.PluginID, &f.IdempotencyKey, &f.Kind, &f.Title, &f.URL, &f.Text, &f.Meta, &f.Images, &f.TriggerEvent, &f.OccurredAt, &f.State, &f.Attempts, &f.LeaseUntil, &f.InterestScore, &f.Summary, &f.Impression, &f.Tags, &f.PromotedMemoryID, &f.PromotedLibraryAt, &f.CreatedAt, &f.SummarizedAt)
+	err = row.Scan(&f.ID, &f.SourceID, &f.Origin, &f.PluginID, &f.IdempotencyKey, &f.Kind, &f.Title, &f.URL, &f.Text, &f.Meta, &f.Images, &f.TriggerEvent, &f.OccurredAt, &f.State, &f.Attempts, &f.LeaseUntil, &f.InterestScore, &f.Summary, &f.Impression, &f.Tags, &f.PromotedMemoryID, &f.PromotedLibraryAt, &f.CreatedAt, &f.SummarizedAt, &f.VideoBVID, &f.VideoAID)
 	return
 }
 func (s ExternalPlugins) LifeConfig(ctx context.Context) (c LifeFeedConfig, err error) {

@@ -145,10 +145,6 @@ func (s *Session) ResetCircuit(ctx context.Context, b string, rev int64) error {
 	return err
 }
 
-func (s *Session) BrowseFeed(context.Context, gateway.BrowseRequest) (gateway.BrowseResult, error) {
-	return gateway.BrowseResult{}, gateway.ErrUnsupported
-}
-
 func (s *Session) readAction(ctx context.Context, action v1.Action, p any) (json.RawMessage, error) {
 	a, err := s.call(ctx, request{Action: action, Params: p})
 	return a.Result, err

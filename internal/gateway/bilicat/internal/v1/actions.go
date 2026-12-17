@@ -219,3 +219,16 @@ type WriteActionUnknown struct {
 	RetryAfterMS *int64    `json:"retry_after_ms" min:"0"`
 	Message      *string   `json:"message,omitempty"`
 }
+
+type ListPopularVideosParams struct {
+	Page  int64 `json:"page"`
+	Limit int64 `json:"limit"`
+}
+
+func (ListPopularVideosParams) isReadParams() {}
+
+type ListRecommendedVideosParams struct {
+	Limit int64 `json:"limit"`
+}
+
+func (ListRecommendedVideosParams) isReadParams() {}

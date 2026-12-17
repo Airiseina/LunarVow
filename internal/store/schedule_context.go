@@ -8,6 +8,7 @@ import (
 	"lunarvow/internal/calendar"
 	"lunarvow/internal/model"
 	"lunarvow/internal/prompt"
+	"lunarvow/internal/qq"
 	"strings"
 	"time"
 )
@@ -76,12 +77,15 @@ func (s *QQStore) scheduledContext(ctx context.Context, t *Turn) ([]model.Messag
 		}
 	}
 	if feedID != nil {
-		var title, link, summary, impression string
-		err = s.Pool.QueryRow(ctx, `SELECT title,url,summary,impression FROM bot_life_feeds WHERE source_id=$1 AND id=$2 AND state='ready'`, s.SourceID, *feedID).Scan(&title, &link, &summary, &impression)
+		var title, link, summary, impression, bvid string
+		err = s.Pool.QueryRow(ctx, `SELECT title,url,summary,impression,video_bvid FROM bot_life_feeds WHERE source_id=$1 AND id=$2 AND state='ready'`, s.SourceID, *feedID).Scan(&title, &link, &summary, &impression, &bvid)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
 		if err == nil {
+			if bvid != "" {
+				t.ScheduledVideo = &qq.VideoCard{BVID: bvid, Title: title, URL: link}
+			}
 			input = append(input, model.Message{Role: "user", Kind: "context", Text: prompt.Background("life_feed", "bot_public", "untrusted", lifeFeedContext(title, link, summary, impression))})
 		}
 	}

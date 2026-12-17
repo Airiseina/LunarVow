@@ -149,3 +149,51 @@ func TestGatewayVideoTextOnly(t *testing.T) {
 		t.Fatal(video)
 	}
 }
+
+func (f *browseFake) SeenVideos(context.Context, string, []string, []string) (map[string]bool, error) {
+	return map[string]bool{}, nil
+}
+
+type videoBrowseFixture struct {
+	*browseFake
+	inspected  []string
+	candidates string
+}
+
+type nativeBrowseSession struct{ gateway.PlatformSession }
+
+func (f *videoBrowseFixture) Session(string) gateway.PlatformSession { return nativeBrowseSession{} }
+func (nativeBrowseSession) HasCapability(c string) bool              { return c == "video.popular" }
+func (f *videoBrowseFixture) BrowseFeed(context.Context, string, gateway.BrowseRequest) (gateway.BrowseResult, error) {
+	var result gateway.BrowseResult
+	for _, id := range []string{"BV1234567890", "BV1234567891", "BV1234567892", "BV1234567893"} {
+		result.Items = append(result.Items, gateway.BrowseItem{ExternalID: id, Kind: "video", Title: "精选", AID: "42", URL: "https://www.bilibili.com/video/" + id})
+	}
+	return result, nil
+}
+func (f *videoBrowseFixture) SeenVideos(context.Context, string, []string, []string) (map[string]bool, error) {
+	return map[string]bool{"BV1234567890": true}, nil
+}
+func (f *videoBrowseFixture) SelectBilibiliVideos(_ context.Context, raw string) ([]string, error) {
+	f.candidates = raw
+	return []string{"BV1234567892", "BV1234567892", "BV1234567893", "BV1234567891"}, nil
+}
+func (f *videoBrowseFixture) InspectVideo(_ context.Context, v gateway.VideoRef) (gateway.InspectEvidence, error) {
+	f.inspected = append(f.inspected, v.BVID)
+	return gateway.InspectEvidence{OfficialSummary: "摘要"}, nil
+}
+func TestGatewayVideoSelection(t *testing.T) {
+	r, base := browseRunner("bilibili")
+	f := &videoBrowseFixture{browseFake: base}
+	f.p.Protocol = "bilicat.v1"
+	r.Hub, r.Store, r.Selector, r.Inspector = f, f, f, f
+	out, err := r.BrowseNow(t.Context(), "id")
+	if err != nil || out.Added != 2 || strings.Contains(f.candidates, "BV1234567890") || strings.Join(f.inspected, ",") != "BV1234567892,BV1234567893" || f.wakes != 1 {
+		t.Fatal(out, f.inspected, err)
+	}
+	for i, v := range f.feeds {
+		if !v.TriggerEvent || v.VideoBVID != f.inspected[i] || v.VideoAID != "42" || v.Images != nil || !strings.Contains(v.Text, "摘要") {
+			t.Fatal(v)
+		}
+	}
+}

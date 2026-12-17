@@ -13,7 +13,7 @@ import (
 type schema map[string]any
 
 var enumValues = map[string]string{
-	"Cap":            "im.receive,dm.text,dm.video,dm.video.native,video.inspect,video.comments,video.danmaku,relation,dm.verify,dm.delivery,admin.reset",
+	"Cap":            "im.receive,dm.text,dm.video,dm.video.native,video.popular,video.recommend,video.inspect,video.comments,video.danmaku,relation,dm.verify,dm.delivery,admin.reset",
 	"Bucket":         "auth,dm.read,dm.write,relation,video.view,conclusion,subtitle,comment,danmaku,dynamic.write",
 	"ErrorCode":      "INVALID,UNSUPPORTED,VERSION,CONFLICT,UNAUTHORIZED,FORBIDDEN,IDENTITY,EXPIRED,NOT_FOUND,BUSY,OFFLINE,TIMEOUT,UPSTREAM,STORAGE,PROTOCOL,AUTH,CSRF,RATE_LIMIT,CIRCUIT_OPEN,RISK,NON_MUTUAL_LIMIT,PEER_DENIED,REPLIED,SUPERSEDED,VERIFY_UNKNOWN,REJECTED,IN_PROGRESS,UNCONFIRMED",
 	"ContentKind":    "text,image,video,share,unsupported",
@@ -97,6 +97,8 @@ func variants() []variant {
 	readVariants[GetRelationParams](&r, GetRelation)
 	readVariants[VerifyDMRepliedParams](&r, VerifyDMReplied)
 	readVariants[GetDeliveryParams](&r, GetDelivery)
+	readVariants[ListPopularVideosParams](&r, ListPopularVideos)
+	readVariants[ListRecommendedVideosParams](&r, ListRecommendedVideos)
 	readVariants[InspectVideoParams](&r, InspectVideo)
 	readVariants[GetVideoCommentsParams](&r, GetVideoComments)
 	readVariants[GetVideoDanmakuParams](&r, GetVideoDanmaku)
@@ -110,6 +112,8 @@ func variants() []variant {
 	responseVariants[json.RawMessage](&r, GetRelation)
 	responseVariants[ReplyCheck](&r, VerifyDMReplied)
 	responseVariants[Delivery](&r, GetDelivery)
+	responseVariants[json.RawMessage](&r, ListPopularVideos)
+	responseVariants[json.RawMessage](&r, ListRecommendedVideos)
 	responseVariants[json.RawMessage](&r, InspectVideo)
 	responseVariants[json.RawMessage](&r, GetVideoComments)
 	responseVariants[json.RawMessage](&r, GetVideoDanmaku)
