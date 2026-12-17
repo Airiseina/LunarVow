@@ -1,7 +1,10 @@
 package bilicat
 
 import (
+	"bytes"
+	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -9,10 +12,8 @@ import (
 	"lunarvow/internal/gateway/bilicat/internal/v1"
 )
 
-func TestReliable(t *testing.T) {
-	c := setup(t, "resume")
-	c.connect("resume")
-	msg := v1.IncomingData{
+func incomingMessage() v1.IncomingData {
+	return v1.IncomingData{
 		ReliableHead: v1.ReliableHead{EventID: "dm:1:2:3",
 			WindowID: other,
 			Ordinal:  1},
@@ -29,6 +30,64 @@ func TestReliable(t *testing.T) {
 			Text: "hello"},
 		ReadStatus: "unread",
 	}
+}
+
+// Hijacked WebSocket handlers from earlier tests can still log during cleanup.
+type logCapture struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *logCapture) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *logCapture) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+func TestUngrantedDMDisconnect(t *testing.T) {
+	var logs logCapture
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(before) })
+	c := setup(t, "resume")
+	c.db.p.GrantedCapabilities = nil
+	c.dial("Authorization", "Bearer secret-token", v1.Subprotocol, 401)
+	c.connect("resume")
+	msg := incomingMessage()
+	msg.Content = v1.TextContent{Kind: "text", Text: "private-message"}
+	c.send("dm.message", msg)
+	if _, _, err := c.conn.Read(c.ctx); err == nil || c.ctx.Err() != nil {
+		t.Fatal("expected disconnect", err)
+	}
+	select {
+	case <-c.db.presence:
+	case <-c.ctx.Done():
+		t.Fatal("session not released")
+	}
+	if c.db.through != 0 || len(c.ready) != 0 || c.hub.OnlineStatus("source") {
+		t.Fatal("ungranted message accepted")
+	}
+	got := logs.String()
+	for _, want := range []string{"status=401", "effective_capabilities=0", "gateway rejected ungranted frame", "frame_type=dm.message", "source_id=source", "capability=im.receive", "gateway session disconnected", `reason="unsupported or ungranted capability"`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in logs", want)
+		}
+	}
+	if strings.Contains(got, "private-message") || strings.Contains(got, "secret-token") {
+		t.Fatal("sensitive data logged")
+	}
+}
+
+func TestReliable(t *testing.T) {
+	c := setup(t, "resume")
+	c.connect("resume")
+	msg := incomingMessage()
 	ack := func(want v1.AckDisposition, n int64) {
 		t.Helper()
 		a := c.read().(*v1.Ack).Data

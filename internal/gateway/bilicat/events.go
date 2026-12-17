@@ -3,6 +3,7 @@ package bilicat
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -27,7 +28,6 @@ func parsed(t *v1.UTC) *time.Time {
 }
 
 func (s *Session) process() {
-	defer s.cancel()
 	if s.health.Auth == "expired" || s.health.Auth == "missing" {
 		s.alert(gateway.PlatformAlert{Scope: "auth", Current: s.health.Auth})
 	}
@@ -45,9 +45,36 @@ func (s *Session) process() {
 			err := s.handle(ctx, f)
 			cancel()
 			if err != nil {
+				if err == gateway.ErrUnsupported {
+					slog.Warn("gateway rejected ungranted frame", "source_id", s.source, "platform", s.Platform(), "frame_type", frameType(f), "capability", "im.receive", "err", err)
+				} else {
+					slog.Warn("gateway frame handling failed", "source_id", s.source, "platform", s.Platform(), "frame_type", frameType(f), "err", logReason(err))
+				}
+				s.cancel(err)
 				return
 			}
 		}
+	}
+}
+
+func frameType(f v1.Frame) string {
+	switch v := f.(type) {
+	case *v1.Heartbeat:
+		return v.Type
+	case *v1.Lifecycle:
+		return v.Type
+	case *v1.Status:
+		return v.Type
+	case *v1.Incoming:
+		return v.Type
+	case *v1.Observed:
+		return v.Type
+	case *v1.Revoked:
+		return v.Type
+	case *v1.WindowEnd:
+		return v.Type
+	default:
+		return "unexpected"
 	}
 }
 

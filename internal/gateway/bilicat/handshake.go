@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"net/http"
 	"time"
 
 	"lunarvow/internal/gateway"
@@ -12,6 +14,11 @@ import (
 )
 
 var errProtocol = errors.New("invalid bilicat frame")
+
+func rejectHandshake(w http.ResponseWriter, status int, reason string) {
+	slog.Warn("gateway handshake rejected", "platform", "bilibili", "status", status, "reason", reason)
+	w.WriteHeader(status)
+}
 
 func capabilities(names []string) []v1.Cap {
 	caps := make([]v1.Cap, len(names))
