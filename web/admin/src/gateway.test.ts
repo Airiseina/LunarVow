@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createSSRApp, h } from 'vue'
+import { createSSRApp, h, nextTick, onMounted } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import GatewayTests from './views/GatewayTests.vue'
 import { gatewayAPI, setCSRF } from './api'
@@ -132,6 +132,64 @@ describe('多平台网关', () => {
       expect(new Headers(init.headers).get('X-CSRF-Token')).toBe('csrf')
     }
   })
+  it('挂载时回填最近有效会话，切换通道后选择同来源好友并允许手动覆盖', async () => {
+    const p = { ...platform, protocol: 'bilicat.v1', platform: 'bilibili', source_id: 's' }
+    const latest = { peer_id: '1', seq: '2', msg_key: '3', platform_at: '2026-12-17T01:02:03Z' }
+    const other = { peer_id: '4', seq: '5', msg_key: '6', platform_at: null }
+    const inbound = [{ ...other, revoked: true }, latest, { ...latest, seq: '1' }, other]
+    const bound = { platform: p.platform, gateway_source_id: 's', status: 'approved', external_user_id: '1', qq_actor_id: '11', score: 60 }
+    const bindings = [{ ...bound, gateway_source_id: 'other', score: 99 }, { ...bound, status: 'pending', score: 100 },
+      { ...bound, qq_actor_id: '33', score: 59 }, bound, { ...bound, qq_actor_id: '22', score: 80 }]
+    const fetch = vi.fn(async (path: string, _init: RequestInit) => Response.json(
+      path.endsWith('/recent') ? { inbound, outbound: [] } : path.includes('/bindings?') ? { bindings } : { request_id: 'ok' }))
+    vi.stubGlobal('fetch', fetch)
+    const v = (GatewayTests as any).setup({ p }, { emit: vi.fn(), expose: vi.fn() })
+    await vi.mocked(onMounted).mock.calls.at(-1)![0]()
+    expect(fetch.mock.calls.map(([path]) => path)).toEqual(['/api/admin/gateway/platforms/registry/recent',
+      '/api/admin/gateway/bindings?status=approved&platform=bilibili'])
+    expect(v.peers.value.map((x: any) => x.row)).toEqual([latest, other])
+    expect(v.peer.value).toBe('1')
+    expect(v.reply).toEqual({ seq: '2', msg_key: '3', occurred_at: latest.platform_at })
+    v.selectedPeer.value = '4'
+    expect(v.peer.value).toBe('4')
+    expect(v.reply).toEqual({ seq: '5', msg_key: '6', occurred_at: '' })
+    v.fillInbound(latest)
+    expect(v.selectedPeer.value).toBe('1')
+    v.share.input = 'av42'
+    v.share.channel = 'qq'
+    await nextTick()
+    expect(v.friends.value.map((b: any) => b.qq_actor_id)).toEqual(['22', '11', '33'])
+    expect(v.share.actor).toBe('22')
+    v.selectedActor.value = '11'
+    await v.sendVideo()
+    expect(fetch.mock.calls.at(-1)![0]).toContain('/test/send-video')
+    expect(JSON.parse(String(fetch.mock.calls.at(-1)![1].body))).toEqual({ channel: 'qq', video: { aid: '42' }, qq_actor_id: '11', note: '' })
+    v.share.actor = '999'
+    await v.loadRecent()
+    expect(v.selectedActor.value).toBe('')
+    await v.sendVideo()
+    expect(JSON.parse(String(fetch.mock.calls.at(-1)![1].body)).qq_actor_id).toBe('999')
+    v.reply.seq = ''
+    v.share.channel = 'client'
+    await nextTick()
+    expect(v.reply.seq).toBe('2')
+  })
+  it('绑定服务不可用时仍可使用私信锚点并手动指定 QQ', async () => {
+    const p = { ...platform, protocol: 'bilicat.v1', platform: 'bilibili' }
+    const v = (GatewayTests as any).setup({ p }, { emit: vi.fn(), expose: vi.fn() })
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => path.endsWith('/recent')
+      ? Response.json({ inbound: [{ peer_id: '7', seq: '8', msg_key: '9' }], outbound: [] })
+      : Response.json({}, { status: 503 })))
+    await v.loadRecent()
+    expect(v.peer.value).toBe('7')
+    expect(v.bindingFailed.value).toBe(true)
+    v.share.channel = 'qq'
+    await nextTick()
+    expect(v.share.actor).toBe('')
+    v.share.actor = '123'
+    await v.loadRecent()
+    expect(v.share.actor).toBe('123')
+  })
   it('从最近记录与取证结果回填参数，发送后直接对账', async () => {
     const p = { ...platform, protocol: 'bilicat.v1' }
     const v = (GatewayTests as any).setup({ p }, { emit: vi.fn(), expose: vi.fn() })
@@ -154,19 +212,19 @@ describe('多平台网关', () => {
     expect(v.report.value.summary).toBe('摘要')
     v.text.value = '你好'
     await v.send()
-    expect(JSON.parse(String(fetch.mock.calls[2][1].body))).toEqual({ peer_id: '1', text: '你好', reply_to: v.reply })
+    expect(JSON.parse(String(fetch.mock.calls.at(-1)![1].body))).toEqual({ peer_id: '1', text: '你好', reply_to: v.reply })
     expect(v.report.value.status).toContain('REPLIED')
     await v.reconcile(v.receipt.value)
-    expect(JSON.parse(String(fetch.mock.calls[3][1].body))).toEqual(receipt)
+    expect(JSON.parse(String(fetch.mock.calls.at(-1)![1].body))).toEqual(receipt)
     v.share.input = 'av42'
     await v.sendVideo()
-    expect(fetch.mock.calls[4][0]).toContain('/test/send-video')
-    expect(JSON.parse(String(fetch.mock.calls[4][1].body))).toMatchObject({ channel: 'client', video: { aid: '42' }, peer_id: '1', reply_to: v.reply })
+    expect(fetch.mock.calls.at(-1)![0]).toContain('/test/send-video')
+    expect(JSON.parse(String(fetch.mock.calls.at(-1)![1].body))).toMatchObject({ channel: 'client', video: { aid: '42' }, peer_id: '1', reply_to: v.reply })
     await v.reconcile(v.videoReceipt.value)
-    expect(JSON.parse(String(fetch.mock.calls[5][1].body))).toEqual(receipt)
+    expect(JSON.parse(String(fetch.mock.calls.at(-1)![1].body))).toEqual(receipt)
     Object.assign(v.share, { channel: 'qq', actor: '88888', input: 'BV1234567890' })
     await v.sendVideo()
-    expect(JSON.parse(String(fetch.mock.calls[6][1].body))).toEqual({ channel: 'qq', video: { bvid: 'BV1234567890' }, qq_actor_id: '88888', note: '' })
+    expect(JSON.parse(String(fetch.mock.calls.at(-1)![1].body))).toEqual({ channel: 'qq', video: { bvid: 'BV1234567890' }, qq_actor_id: '88888', note: '' })
   })
   it.each(['bilicat.v1', 'channel.v1'])('功能测试按协议展示 %s', async protocol => {
     const component = GatewayView as any

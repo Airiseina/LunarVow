@@ -103,7 +103,8 @@ export interface BindingData {
 }
 const bindings = '/api/admin/gateway/bindings'
 export const gatewayAPI = {
-  bindings: () => api<BindingData>(bindings),
+  bindings: (filters?: { status: string; platform: string }) =>
+    api<BindingData>(bindings + (filters ? '?' + new URLSearchParams(filters) : '')),
   changeBinding: (op:string, id:string, body:unknown) => api(bindings + (id ? '/' + encodeURIComponent(id) + '/' + op : ''), {method:op==='settings'?'PUT':'POST',body:JSON.stringify(body)}),
   recent: (id: string) => api<GatewayRecentActivity>(platformPath(id) + '/recent'),
   testHealth: (id: string) => post<GatewayHealthResult>(platformPath(id) + '/test/health', {}),

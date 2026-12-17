@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { MessagePlugin, Popconfirm as TPopconfirm } from 'tdesign-vue-next'
 import { APIError, gatewayAPI, type GatewayDelivery, type GatewayPlatform, type GatewayRecentActivity,
-  type GatewayRecentInbound } from '../api'
+  type GatewayRecentInbound, type BindingData } from '../api'
 
 const props = defineProps<{ p: GatewayPlatform; canBrowse: boolean }>()
 const emit = defineEmits<{ copy: [text: string]; refresh: [] }>()
@@ -21,18 +21,70 @@ function available(cap: string) {
   return props.p.online && (props.p.effective_capabilities.includes(cap) ||
     (cap === 'im.get_delivery' && props.p.effective_capabilities.includes('im.send_text')))
 }
-async function loadRecent() {
-  loading.value = true
-  try { recent.value = await gatewayAPI.recent(props.p.id) }
-  catch (e) { MessagePlugin.error((e as Error).message) }
-  finally { loading.value = false }
-}
-onMounted(loadRecent)
-function fillInbound(row: GatewayRecentInbound) {
+const share = reactive({ channel: 'client' as 'client' | 'qq', input: '', note: '', actor: '' })
+const friends = ref<BindingData['bindings']>([])
+const bindingFailed = ref(false)
+const eligible = computed(() => friends.value.find(b => b.score >= 60))
+const peers = computed(() => {
+  const rows = new Map<string, GatewayRecentInbound>()
+  // 最近记录按入库时间倒序，每个会话只取第一条未撤回消息。
+  for (const row of recent.value.inbound) {
+    if (!row.revoked && !rows.has(row.peer_id)) rows.set(row.peer_id, row)
+  }
+  return Array.from(rows.values(), row => ({
+    row, friend: friends.value.find(b => b.external_user_id === row.peer_id),
+  }))
+})
+function applyInbound(row: GatewayRecentInbound) {
   peer.value = row.peer_id
   Object.assign(reply, { seq: row.seq, msg_key: row.msg_key, occurred_at: row.platform_at || '' })
+}
+function fillInbound(row: GatewayRecentInbound) {
+  applyInbound(row)
   MessagePlugin.success('已填入私信测试参数')
 }
+const selectedPeer = computed({
+  get: () => peers.value.some(({ row }) => row.peer_id === peer.value) ? peer.value : '',
+  set(id: string) {
+    const match = peers.value.find(({ row }) => row.peer_id === id)
+    if (match) applyInbound(match.row)
+  },
+})
+const selectedActor = computed({
+  get: () => friends.value.some(b => b.qq_actor_id === share.actor) ? share.actor : '',
+  set(id: string) { share.actor = id },
+})
+function autofill() {
+  if (!bili.value) return
+  if (share.channel === 'qq') {
+    if (!share.actor && eligible.value) share.actor = eligible.value.qq_actor_id
+  } else if (peers.value.length && (!peer.value || !reply.seq || !reply.msg_key)) {
+    applyInbound(peers.value[0].row)
+  }
+}
+watch(() => share.channel, autofill)
+async function loadBindings() {
+  try {
+    const { bindings } = await gatewayAPI.bindings({ status: 'approved', platform: props.p.platform })
+    friends.value = (bindings ?? []).filter(b => b.status === 'approved' && b.platform === props.p.platform &&
+      (!props.p.source_id || b.gateway_source_id === props.p.source_id)).sort((a, b) => b.score - a.score)
+    bindingFailed.value = false
+  } catch {
+    bindingFailed.value = true
+    friends.value = []
+  }
+}
+async function loadRecent() {
+  loading.value = true
+  try {
+    await Promise.all([
+      gatewayAPI.recent(props.p.id).then(data => { recent.value = data }).catch(e => MessagePlugin.error(e.message)),
+      bili.value && loadBindings(),
+    ])
+    autofill()
+  } finally { loading.value = false }
+}
+onMounted(loadRecent)
 function fillDelivery(row: GatewayDelivery) {
   delivery.action_id = row.action_id
   delivery.idempotency_key = row.idempotency_key
@@ -73,7 +125,6 @@ function inspectVideo() {
     return result
   })
 }
-const share = reactive({ channel: 'client' as 'client' | 'qq', input: '', note: '', actor: '' })
 const videoReceipt = ref<GatewayDelivery>()
 function sendVideo() {
   return test('转发视频测试', async () => {
@@ -152,12 +203,33 @@ const sendCap = computed(() => bili.value ? 'dm.text' : 'im.send_text')
           <input v-model="share.note" placeholder="推荐语（可选）">
         </div>
         <div v-if="share.channel === 'client'" class="bar">
+          <label>选择好友 / 会话
+            <select v-model="selectedPeer">
+              <option value="" disabled>{{ peers.length ? '手动输入' : '暂无可选私信，可手动输入' }}</option>
+              <option v-for="{ row, friend } in peers" :key="row.peer_id" :value="row.peer_id">
+                {{ row.sender_name || friend?.external_display_name || 'B 站用户' }} (UID {{ row.peer_id }})
+                {{ friend ? ' · 已绑定 QQ ' + (friend.qq_display_name || friend.qq_actor_id) + ' (' + friend.score + '分)' : '' }}
+                · {{ row.platform_at || row.created_at || '时间未知' }}
+              </option>
+            </select>
+          </label>
           <input v-model="peer" placeholder="peer_id（可从最近私信回填）">
           <input v-model="reply.seq" placeholder="seq"><input v-model="reply.msg_key" placeholder="msg_key">
           <input v-model="reply.occurred_at" placeholder="occurred_at (RFC3339)">
         </div>
         <div v-else class="bar">
+          <label>选择已绑定 QQ 好友
+            <select v-model="selectedActor">
+              <option value="" disabled>手动输入 QQ 号</option>
+              <option v-for="b in friends" :key="b.id" :value="b.qq_actor_id">
+                {{ b.qq_display_name || 'QQ 好友' }} ({{ b.qq_actor_id }}) · 好感度 {{ b.score }} 分
+                {{ b.score < 60 ? '（低于 60 分）' : '' }} · B站 {{ b.external_display_name || '用户' }} ({{ b.external_user_id }})
+              </option>
+            </select>
+          </label>
           <input v-model="share.actor" placeholder="QQ 号">仅限已审核绑定且好感度 ≥ 60 的 QQ 好友
+          <small v-if="bindingFailed">绑定列表加载失败，可刷新最近记录重试或手动输入 QQ 号。</small>
+          <small v-else-if="!loading && !eligible">暂无符合条件的好友，可前往「账号绑定」绑定好感度 ≥ 60 的 QQ 好友。</small>
         </div>
         <div class="bar">
           <t-button :disabled="busy || !share.input.trim() || (share.channel === 'client' && !['dm.video','dm.video.native','dm.text'].some(available))" @click="sendVideo">发送真实视频</t-button>
@@ -236,6 +308,8 @@ small { display: block; color: var(--muted); margin: 6px 0 }
 summary { cursor: pointer; color: var(--primary) }
 .bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap }
 input { flex: 1 1 140px; min-width: 0 }
+label { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; width: 100% }
+label select { max-width: 100%; min-width: 0 }
 textarea { width: 100% }
 pre { white-space: pre-wrap; max-height: 400px; overflow: auto; background: var(--bg); padding: 12px; border-radius: 8px }
 </style>
