@@ -2,6 +2,7 @@ package bilicat
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -22,8 +23,29 @@ func (c *client) request() request {
 	return f.Data
 }
 
+func TestVideoRPC(t *testing.T) {
+	c := setup(t, "resume")
+	c.db.p.GrantedCapabilities = append(c.db.p.GrantedCapabilities, "dm.video")
+	c.connect("resume")
+	results := make(chan gateway.OutboundResult, 1)
+	go func() {
+		out, _ := c.hub.SendDM(c.ctx, "source", gateway.OutboundRequest{PeerID: "2", ActionID: other, IdempotencyKey: "card", MediaRef: &gateway.VideoRef{AID: "123"}, ReplyTo: gateway.ReplyTarget{MsgKey: "3", Seq: "4", OccurredAt: time.Now()}, ExpiresAt: time.Now().Add(time.Minute)})
+		results <- out
+	}()
+	q := c.request()
+	if q.Action != v1.SendDMVideo || q.Key != "card" {
+		t.Fatal(q)
+	}
+	receipt := v1.Receipt{ActionID: other, PeerID: "2", MsgKey: "5", MsgType: 7, Format: "video_card", Evidence: "platform_ack", ConfirmedAt: utc(time.Now())}
+	c.send("action.response", v1.WriteActionResponse{Action: q.Action, Echo: q.Echo, ActionID: other, Outcome: "confirmed", Status: "ok", Result: receipt})
+	if out := <-results; out.Outcome != "confirmed" || out.DeliveryReceipt() == nil || out.DeliveryReceipt().MsgType != 7 || out.DeliveryReceipt().Format != "video_card" {
+		t.Fatal(out)
+	}
+}
+
 func TestRPC(t *testing.T) {
 	c := setup(t, "resume")
+	c.db.p.GrantedCapabilities = append(c.db.p.GrantedCapabilities, "video.comments")
 	c.connect("resume")
 	r := gateway.OutboundRequest{
 		PeerID:         "2",
@@ -68,7 +90,7 @@ func TestRPC(t *testing.T) {
 	video := make(chan gateway.InspectEvidence, 1)
 	go func() { v, _ := c.hub.InspectVideo(c.ctx, gateway.VideoRef{AID: "7"}); video <- v }()
 	q = c.request()
-	if q.Action != v1.InspectVideo || len(q.Params.(map[string]any)["include"].([]any)) != 2 {
+	if q.Action != v1.InspectVideo || !reflect.DeepEqual(q.Params.(map[string]any)["include"], []any{"official", "comments"}) {
 		t.Fatal(q)
 	}
 	c.send("action.response", v1.ReadOrAdminResponse[any]{Echo: q.Echo, Action: q.Action, Status: "ok", Result: json.RawMessage(`{"video":{"title":"clip"},"official":{"summary":"story"},"stages":[{"stage":"subtitle","status":"timeout"}]}`)})
@@ -93,5 +115,32 @@ func TestRPC(t *testing.T) {
 	c.conn.CloseNow()
 	if out := <-results; out.Outcome != "unknown" || out.Retryable {
 		t.Fatal(out)
+	}
+}
+
+func TestVideoFallbackStages(t *testing.T) {
+	for _, status := range []string{"absent", "pending", "failed", "ok"} {
+		t.Run(status, func(t *testing.T) {
+			c := setup(t, "resume")
+			c.db.p.GrantedCapabilities = append(c.db.p.GrantedCapabilities, "video.comments", "video.danmaku")
+			c.connect("resume")
+			result := make(chan gateway.InspectEvidence, 1)
+			go func() { v, _ := c.hub.InspectVideo(c.ctx, gateway.VideoRef{AID: "7"}); result <- v }()
+			for i, stages := range [][]any{{"official", "comments"}, {"subtitle", "danmaku"}} {
+				q := c.request()
+				if !reflect.DeepEqual(q.Params.(map[string]any)["include"], stages) {
+					t.Fatal(q)
+				}
+				raw := `{"comments":{"items":[{"text":"hot"}]},"stages":[{"stage":"official","status":"` + status + `"}]}`
+				if i == 1 {
+					raw = `{"subtitle":{"lines":[{"content":"story"}]},"danmaku":{"items":[{"text":"wow"}]}}`
+				}
+				c.send("action.response", v1.ReadOrAdminResponse[any]{Echo: q.Echo, Action: q.Action, Status: "ok", Result: json.RawMessage(raw)})
+			}
+			v := <-result
+			if len(v.TopComments) != 1 || len(v.SubtitleLines) != 1 || len(v.DanmakuClusters) != 1 {
+				t.Fatal(v)
+			}
+		})
 	}
 }

@@ -18,6 +18,7 @@ import (
 )
 
 type fixture struct {
+	turns chan *store.GatewayTurn
 	*store.Store
 	gateway.Models
 	p       store.GatewayPlatform
@@ -52,8 +53,26 @@ func (d *fixture) RecordChannelInboxEvent(_ context.Context, e store.ChannelInbo
 	} else if e.Filtered {
 		r.Disposition = "filtered"
 	}
+	if r.Disposition == "stored" && len(d.turns) < cap(d.turns) {
+		d.turns <- &store.GatewayTurn{EventID: r.EventID, ThreadID: r.ThreadID, AccountID: d.p.AccountID, Platform: d.p.Platform, Message: e, Deadline: time.Now().Add(time.Minute)}
+	}
 	d.seen = true
 	return r, nil
+}
+func (d *fixture) ClaimGatewayTurn(context.Context, string) (*store.GatewayTurn, error) {
+	select {
+	case t := <-d.turns:
+		return t, nil
+	default:
+		return nil, nil
+	}
+}
+func (d *fixture) SweepGatewayTurns(context.Context) ([]string, error) { return nil, nil }
+func (d *fixture) TransitionGatewayTurn(context.Context, store.GatewayTurn, string, string) error {
+	return nil
+}
+func (d *fixture) ApprovedGatewayBinding(context.Context, string, string) (*store.PlatformBinding, error) {
+	return nil, nil
 }
 func (d *fixture) GetChannelSendState(context.Context, string, string) (store.ChannelSendState, error) {
 	return store.ChannelSendState{}, nil
@@ -100,7 +119,7 @@ type client struct {
 }
 
 func setup(t *testing.T, platform string, timeout time.Duration) *client {
-	d := &fixture{p: store.GatewayPlatform{SourceID: "src", AccountID: "42", Platform: platform, Protocol: "channel.v1", Enabled: true, TokenHash: store.GatewayTokenHash("token"), GrantedCapabilities: []string{"im.receive", "im.send_text", "content.inspect", "content.browse", "admin.reset_circuit", "extra"}, Settings: store.GatewayPlatformSettings{DMEnabled: true, DMReplyMaxChars: 100}}, saved: make(chan store.GatewayPlatform, 3), actions: make(chan store.GatewayAction, 2), settled: make(chan string, 2), alerts: make(chan gateway.PlatformAlert, 2), health: make(chan json.RawMessage, 4)}
+	d := &fixture{turns: make(chan *store.GatewayTurn, 2), p: store.GatewayPlatform{SourceID: "src", AccountID: "42", Platform: platform, Protocol: "channel.v1", Enabled: true, TokenHash: store.GatewayTokenHash("token"), GrantedCapabilities: []string{"im.receive", "im.send_text", "content.inspect", "content.browse", "admin.reset_circuit", "extra"}, Settings: store.GatewayPlatformSettings{DMEnabled: true, DMReplyMaxChars: 100}}, saved: make(chan store.GatewayPlatform, 3), actions: make(chan store.GatewayAction, 2), settled: make(chan string, 2), alerts: make(chan gateway.PlatformAlert, 2), health: make(chan json.RawMessage, 4)}
 	h := gateway.NewHub(d)
 	h.OnAlert = func(a gateway.PlatformAlert) { d.alerts <- a }
 	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)

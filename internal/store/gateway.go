@@ -42,6 +42,8 @@ type GatewayPlatform struct {
 }
 
 type GatewayPlatformSettings struct {
+	VideoForwardTarget    string          `json:"video_forward_target"`
+	MaxConcurrentTurns    int             `json:"max_concurrent_turns"`
 	DMEnabled             bool            `json:"dm_enabled"`
 	DMReplyMaxChars       int             `json:"dm_reply_max_chars"`
 	BrowseEnabled         bool            `json:"browse_enabled"`
@@ -172,7 +174,9 @@ func (s *Store) MarkAllGatewayPlatformsOffline(ctx context.Context) error {
 }
 
 func (s *Store) UpdateGatewayPlatformSettings(ctx context.Context, source string, c GatewayPlatformSettings, name *string) error {
-	return s.gatewayUpdate(ctx, `WITH changed AS (UPDATE gateway_platform_settings SET dm_enabled=$2,dm_reply_max_chars=$3,
+	return s.gatewayUpdate(ctx, `WITH changed AS (UPDATE gateway_platform_settings SET
+video_forward_target=coalesce(nullif($13,''),video_forward_target),
+max_concurrent_turns=coalesce(nullif($14,0),max_concurrent_turns),dm_enabled=$2,dm_reply_max_chars=$3,
 browse_enabled=$4,browse_runs_per_day=$5,browse_interval_minutes=$6,browse_items_per_run=$7,
 window_start_hour=$8,window_end_hour=$9,browse_options=coalesce($10,'{}'::jsonb),
 next_browse_at=CASE WHEN NOT $4 THEN NULL WHEN NOT browse_enabled OR
@@ -180,7 +184,7 @@ next_browse_at=CASE WHEN NOT $4 THEN NULL WHEN NOT browse_enabled OR
 THEN coalesce($11,now()) ELSE next_browse_at END,updated_at=now() WHERE source_id=$1 RETURNING source_id)
 UPDATE gateway_platforms SET display_name=coalesce($12,display_name),updated_at=now()
 FROM changed WHERE gateway_platforms.source_id=changed.source_id`,
-		source, c.DMEnabled, c.DMReplyMaxChars, c.BrowseEnabled, c.BrowseRunsPerDay, c.BrowseIntervalMinutes, c.BrowseItemsPerRun, c.WindowStartHour, c.WindowEndHour, c.BrowseOptions, c.NextBrowseAt, name)
+		source, c.DMEnabled, c.DMReplyMaxChars, c.BrowseEnabled, c.BrowseRunsPerDay, c.BrowseIntervalMinutes, c.BrowseItemsPerRun, c.WindowStartHour, c.WindowEndHour, c.BrowseOptions, c.NextBrowseAt, name, c.VideoForwardTarget, c.MaxConcurrentTurns)
 }
 func (s *Store) RecordGatewayBrowseRun(ctx context.Context, source, status string, next time.Time) error {
 	return s.gatewayUpdate(ctx, `UPDATE gateway_platform_settings SET last_browse_at=now(),last_browse_status=$2,next_browse_at=$3,updated_at=now() WHERE source_id=$1`, source, status, next)
@@ -377,6 +381,9 @@ VALUES($1,$2,$3,$4,$5,$6,coalesce(nullif($7,''),'text'),$8,coalesce($9,'[]'::jso
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO channel_send_state(source_id,peer_id,last_in_seq) VALUES($1,$2,$3)
  ON CONFLICT(source_id,peer_id) DO UPDATE SET last_in_seq=excluded.last_in_seq,updated_at=now()`, e.SourceID, e.PeerID, e.Seq)
+	if err == nil && e.Kind == "im.message" {
+		return enqueueGatewayTurn(ctx, tx, r.EventID)
+	}
 	return err
 }
 
@@ -419,6 +426,9 @@ coverage=$7,gap_reason=nullif($8,''),baseline_at=$9,updated_at=now() WHERE sourc
  AND NOT EXISTS (SELECT FROM actions a WHERE a.source_id=i.source_id AND a.event_id=i.event_id AND a.status IN ('authorized','sending','unknown','confirmed'))
  ORDER BY e.seq DESC LIMIT 1`, w.SourceID, w.WindowID).Scan(&r.EventID, &r.ThreadID, &c.WireEventID, &c.Seq, &c.PlatformMessageID,
 			&c.SenderName, &c.MsgType, &c.Text, &c.Attachments, &c.PlatformAt, &c.Ordinal)
+		if err == nil {
+			return enqueueGatewayTurn(ctx, tx, r.EventID)
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}

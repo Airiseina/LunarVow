@@ -28,3 +28,19 @@ func TestLifeFeedSummaryUsesBoundVisionAndPersona(t *testing.T) {
 		t.Fatal(out, calls, e)
 	}
 }
+
+func TestVideoLifeFeedNoVision(t *testing.T) {
+	vision := 0
+	b := Uniform(Target{Provider: "fixture", Model: "summary"})
+	b["vision"] = Target{Provider: "fixture", Model: "vision"}
+	g := New(&independentCriticLedger{}, rsiAdapter(func(_ context.Context, target Target, m []Message, _ int) (Result, error) {
+		if target.Model == "vision" || len(m[1].Images) > 0 {
+			vision++
+		}
+		return Result{Text: `{"interest_score":8}`}, nil
+	}), b, map[string]bool{"fixture": true})
+	_, err := g.SummarizeLifeFeed(t.Context(), `{"kind":"video","title":"clip"}`, []string{"https://example.org/cover"})
+	if err != nil || vision != 0 {
+		t.Fatal(err, vision)
+	}
+}

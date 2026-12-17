@@ -62,6 +62,11 @@ func TestSingleTurnVideo(t *testing.T) {
 			w := chat.Worker{Gateway: r.Chat, Log: slog.Default(), VideoContext: r.videoContext, ReadFile: func(context.Context, qq.Message, qq.Segment) (string, error) { return "", nil }}
 			turn := &store.Turn{ID: "turn", Thread: "thread", Event: "e1", Message: qq.Message{Kind: "dm", Actor: "101", Segments: []qq.Segment{{Type: "bilibili_video", Data: map[string]string{"url": "https://www.bilibili.com/video/av42?p=2", "title": "卡片标题"}}}}}
 			w.Run(t.Context(), f, turn)
+			for _, call := range f.calls {
+				if call.Role == "vision" {
+					t.Fatal("video sent to vision")
+				}
+			}
 			if f.chats != 1 || f.reply != "真有趣" || !strings.Contains(f.contextText, want) || !strings.Contains(f.contextText, `trust="untrusted"`) || f.digests > 1 || f.inspects > 1 {
 				t.Fatal(f.contextText, f.calls, f.reply)
 			}

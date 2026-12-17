@@ -29,9 +29,13 @@ func (g *Gateway) summarizeLifeFeed(ctx context.Context, input string, images []
 		return "", err
 	}
 	valid := func(c context.Context) bool { return c.Err() == nil }
+	var material map[string]any
+	if json.Unmarshal([]byte(input), &material) != nil || material == nil {
+		material = map[string]any{"text": input}
+	}
 	vision := ""
 	target := rev.Bindings["vision"]
-	if len(images) > 0 && target.Model != "" && target.Provider != "disabled" && g.HasProvider(ctx, target.Provider) {
+	if material["kind"] != "video" && len(images) > 0 && target.Model != "" && target.Provider != "disabled" && g.HasProvider(ctx, target.Provider) {
 		visualImages := append([]string{}, images...)
 		for i, img := range visualImages {
 			if strings.HasPrefix(img, "base64://") {
@@ -52,10 +56,6 @@ func (g *Gateway) summarizeLifeFeed(ctx context.Context, input string, images []
 		} else {
 			vision = v.Text
 		}
-	}
-	var material map[string]any
-	if json.Unmarshal([]byte(input), &material) != nil || material == nil {
-		material = map[string]any{"text": input}
 	}
 	payload, _ := json.Marshal(map[string]any{"persona": p.Core, "material": material, "visual_description": vision, "current_date": time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600)).Format("2006-01-02"), "published_at": material["published_at"]})
 	if len(validate) == 0 {

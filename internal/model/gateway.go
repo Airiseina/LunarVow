@@ -30,7 +30,9 @@ const Personality = prompts.DefaultCore
 
 var Roles = []string{"chat", "router", "summary", "memory_extract", "vision", "critic", "digest"}
 
-func OptionalRole(role string) bool { return role == "vision" || role == "critic" || role == "digest" }
+func OptionalRole(role string) bool {
+	return role == "vision" || role == "critic" || role == "digest" || role == "router"
+}
 
 type Style struct {
 	Revision int64
@@ -212,6 +214,7 @@ func NewWithOptions(l Ledger, a Adapter, defaults Bindings, providers map[string
 	for _, role := range Roles {
 		g.roleSlots[role] = make(chan struct{}, n)
 	}
+	g.laneSlots["gateway_dm"] = map[string]chan struct{}{"chat": make(chan struct{}, max(2, n-2))}
 	// Low-frequency work retains isolated lanes, separately for each model role.
 	for _, lane := range []string{"profile", "qzone", "sticker"} {
 		g.laneSlots[lane] = map[string]chan struct{}{}
@@ -235,6 +238,14 @@ func (g *Gateway) SubmitDigest(ctx context.Context, work func(context.Context) (
 }
 func (g *Gateway) Shutdown(ctx context.Context) error { return g.digestWorker.Shutdown(ctx) }
 
+func RouterTarget(b Bindings) Target {
+	t := b["router"]
+	if t.Provider == "" || t.Provider == "disabled" || t.Model == "" {
+		return b["summary"]
+	}
+	return t
+}
+
 // DigestTarget follows summary for legacy revisions and disabled optional bindings.
 func DigestTarget(bindings Bindings) Target {
 	t := bindings["digest"]
@@ -246,7 +257,7 @@ func DigestTarget(bindings Bindings) Target {
 func Uniform(t Target) Bindings {
 	b := Bindings{}
 	for _, r := range Roles {
-		if !OptionalRole(r) {
+		if !OptionalRole(r) || r == "router" {
 			b[r] = t
 		}
 	}
@@ -274,7 +285,7 @@ func (g *Gateway) ValidateContext(ctx context.Context, b Bindings) bool {
 			return false
 		}
 	}
-	if len(b) < 4 || len(b) > len(BindingRoles) {
+	if len(b) < 3 || len(b) > len(BindingRoles) {
 		return false
 	}
 	for role := range b {
@@ -314,7 +325,7 @@ func (g *Gateway) Active(ctx context.Context) (Revision, error) {
 			if OptionalRole(role) {
 				if _, ok := r.Bindings[role]; !ok {
 					t := g.defaults[role]
-					if role == "digest" {
+					if role == "digest" || role == "router" {
 						t = Target{}
 					} // Old revisions follow their own summary binding.
 					if t.Model == "" {
@@ -377,7 +388,11 @@ func (g *Gateway) Chat(ctx context.Context, id string, messages []Message, still
 	if role == "vision" {
 		timeout = 65 * time.Second
 	}
-	result, err := g.generate(ctx, Call{Operation: operation, EventID: eventID, Revision: r.ID, TurnID: id, Role: role, Purpose: "chat", Personality: version, Target: r.Bindings[role]}, messages, g.Budgets.defaults().ChatMaxTokens, 2, timeout, stillActive)
+	lane := ""
+	if externalDM {
+		lane = "gateway_dm"
+	}
+	result, err := g.generate(ctx, Call{Lane: lane, Operation: operation, EventID: eventID, Revision: r.ID, TurnID: id, Role: role, Purpose: "chat", Personality: version, Target: r.Bindings[role]}, messages, g.Budgets.defaults().ChatMaxTokens, 2, timeout, stillActive)
 	return result.Text, err
 }
 func (g *Gateway) Probe(ctx context.Context, r Revision, t Target, role string) error {
@@ -522,18 +537,34 @@ func (g *Gateway) AnalyzeMemory(ctx context.Context, event string, input memory.
 	return d, nil
 }
 func (g *Gateway) Route(ctx context.Context, event, text string, permitted func(context.Context) bool) (task.Decision, error) {
+	return g.route(ctx, event, text, permitted, false)
+}
+func (g *Gateway) RouteGateway(ctx context.Context, event, text string, permitted func(context.Context) bool) (task.Decision, error) {
+	return g.route(ctx, event, text, permitted, true)
+}
+func (g *Gateway) route(ctx context.Context, event, text string, permitted func(context.Context) bool, external bool) (task.Decision, error) {
 	r, err := g.Active(ctx)
 	if err != nil {
 		return task.Decision{}, Failure{Code: "ledger_unavailable"}
 	}
-	target := r.Bindings["router"]
+	target := RouterTarget(r.Bindings)
 	if target.Provider == "mock" {
 		return task.Decision{Kind: "chat"}, nil
 	}
-	in := []Message{{Role: "system", Text: prompts.Route}, {Role: "user", Text: prompts.Block("user_message", "qq_user", "untrusted", task.Text(text))}}
+	instruction := prompts.Route
+	if external {
+		instruction += "\n若明确要求发送或分享视频（含发我QQ、就在B站发等省略说法），额外允许输出 " + `{"kind":"video_forward"}`
+	}
+	in := []Message{{Role: "system", Text: instruction}, {Role: "user", Text: prompts.Block("user_message", "qq_user", "untrusted", task.Text(text))}}
 	got, err := g.generate(ctx, Call{Operation: "route.lookup_decision", Revision: r.ID, EventID: event, Role: "router", Purpose: "route", Target: target}, in, g.Budgets.defaults().RouteMaxTokens, 1, 12*time.Second, permitted)
 	if err != nil {
 		return task.Decision{}, err
+	}
+	if external {
+		var decision task.Decision
+		if json.Unmarshal([]byte(got.Text), &decision) == nil && decision.Kind == "video_forward" {
+			return task.Decision{Kind: "video_forward"}, nil
+		}
 	}
 	d, valid := task.ValidateDecision(got.Text)
 	if !valid {
@@ -563,7 +594,7 @@ func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens,
 		return Result{}, Failure{Code: "provider_unavailable"}
 	}
 	slots := g.roleSlots[c.Role]
-	if lane := g.laneSlots[c.Lane]; lane != nil {
+	if lane := g.laneSlots[c.Lane]; lane[c.Role] != nil {
 		slots = lane[c.Role]
 	}
 	if c.Purpose == "probe" {

@@ -31,6 +31,7 @@ type gatewayAdminStore interface {
 }
 
 type GatewayAdmin struct {
+	SendQQVideo     func(context.Context, string, string, gateway.VideoRef, string, string) error
 	Store           gatewayAdminStore
 	VideoSummarizer gateway.VideoSummarizer
 	Hub             interface {
@@ -127,7 +128,7 @@ func registerGatewayAdmin(admin *gin.RouterGroup, a *GatewayAdmin) {
 		activity, err := a.Store.ListGatewayRecentActivity(ctx, p.SourceID, 10)
 		apiResult(c, activity, err)
 	}))
-	for _, op := range []string{"health", "inspect-video", "video-comments", "video-danmaku", "relation", "verify-dm", "delivery", "send-dm"} {
+	for _, op := range []string{"health", "inspect-video", "video-comments", "video-danmaku", "relation", "verify-dm", "delivery", "send-dm", "send-video"} {
 		g.POST("/:id/test/"+op, withPlatform(func(c *gin.Context, ctx context.Context, p store.GatewayPlatform) {
 			start := time.Now()
 			result, err := a.testGateway(c, ctx, p, op)
@@ -176,6 +177,10 @@ func registerGatewayAdmin(admin *gin.RouterGroup, a *GatewayAdmin) {
 			return
 		}
 		s := in.GatewayPlatformSettings
+		if s.MaxConcurrentTurns < 0 || s.MaxConcurrentTurns > 8 || s.VideoForwardTarget != "" && s.VideoForwardTarget != "auto" && s.VideoForwardTarget != "client" && s.VideoForwardTarget != "qq" {
+			c.JSON(400, gin.H{"error": "无效的视频转发通道或平台并发数"})
+			return
+		}
 		if s.DMReplyMaxChars < 50 || s.DMReplyMaxChars > 4000 ||
 			s.BrowseRunsPerDay < 1 || s.BrowseRunsPerDay > 24 ||
 			s.BrowseIntervalMinutes < 0 || s.BrowseIntervalMinutes > 1440 ||

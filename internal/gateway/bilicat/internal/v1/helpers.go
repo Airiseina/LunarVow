@@ -37,7 +37,7 @@ func ActionCapability(a Action) (Cap, bool) {
 	case SendDMText:
 		return CapDMText, true
 	case SendDMVideo:
-		return CapDMVideoNative, true
+		return CapDMVideo, true
 	case ResetCircuit:
 		return CapAdminReset, true
 	default:
@@ -95,7 +95,7 @@ func AuthorizeAction(action Action, include []string, effective []Cap) error {
 	if !ok {
 		return errors.New("unsupported action")
 	}
-	if c != "" && !has(c) {
+	if c != "" && !has(c) && !(action == SendDMVideo && has(CapDMVideoNative)) {
 		return errors.New("capability denied")
 	}
 	if action == InspectVideo {

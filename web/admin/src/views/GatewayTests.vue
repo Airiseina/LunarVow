@@ -50,7 +50,7 @@ async function test(name: string, action: () => Promise<unknown>) {
     const data = await action() as { duration_ms?: number; result?: { outcome?: string; code?: string }; summary?: string; status?: string }
     const status = ['HTTP 200', data.status, data.result?.outcome, data.result?.code].filter(Boolean).join(' · ')
     report.value = { name, status, ms: data.duration_ms ?? Date.now() - start, json: JSON.stringify(data, null, 2), summary: data.summary }
-    const notify = data.result?.outcome && data.result.outcome !== 'confirmed' ? MessagePlugin.warning : MessagePlugin.success
+    const notify = data.result?.outcome && !['confirmed', 'queued'].includes(data.result.outcome) ? MessagePlugin.warning : MessagePlugin.success
     notify(name + ' · ' + status)
   } catch (e) {
     const status = e instanceof APIError ? 'HTTP ' + e.status : '请求失败'
@@ -71,6 +71,20 @@ function inspectVideo() {
     const result = await gatewayAPI.testInspectVideo(props.p.id, { ...inspect, page: inspect.page || 0 })
     inspected.value = result.evidence.video
     return result
+  })
+}
+const share = reactive({ channel: 'client' as 'client' | 'qq', input: '', note: '', actor: '' })
+const videoReceipt = ref<GatewayDelivery>()
+function sendVideo() {
+  return test('转发视频测试', async () => {
+    videoReceipt.value = undefined
+    const input = share.input.trim()
+    const video = /^av[0-9]+$/i.test(input) ? { aid: input.slice(2) } :
+      /^BV[a-z0-9]{10}$/i.test(input) ? { bvid: input } : { url: input }
+    const target = share.channel === 'client' ? { peer_id: peer.value, reply_to: reply } : { qq_actor_id: share.actor.trim() }
+    const result = await gatewayAPI.testSendVideo(props.p.id, { channel: share.channel, video, note: share.note, ...target })
+    if (result.action_id && result.idempotency_key) videoReceipt.value = { action_id: result.action_id, idempotency_key: result.idempotency_key }
+    return result.request_id ? { ...result, status: '绑定已审核，好感度 ≥ 60，已进入 QQ 发送队列' } : result
   })
 }
 function send() {
@@ -127,6 +141,29 @@ const sendCap = computed(() => bili.value ? 'dm.text' : 'im.send_text')
       </div>
     </section>
     <template v-if="bili">
+      <section>
+        <h4>转发视频测试</h4>
+        <div class="bar">
+          <select v-model="share.channel" aria-label="转发通道">
+            <option value="client">B 站客户端卡片</option>
+            <option value="qq">QQ 绑定好友转发</option>
+          </select>
+          <input v-model="share.input" placeholder="BV 号 / av 号 / 视频链接">
+          <input v-model="share.note" placeholder="推荐语（可选）">
+        </div>
+        <div v-if="share.channel === 'client'" class="bar">
+          <input v-model="peer" placeholder="peer_id（可从最近私信回填）">
+          <input v-model="reply.seq" placeholder="seq"><input v-model="reply.msg_key" placeholder="msg_key">
+          <input v-model="reply.occurred_at" placeholder="occurred_at (RFC3339)">
+        </div>
+        <div v-else class="bar">
+          <input v-model="share.actor" placeholder="QQ 号">仅限已审核绑定且好感度 ≥ 60 的 QQ 好友
+        </div>
+        <div class="bar">
+          <t-button :disabled="busy || !share.input.trim() || (share.channel === 'client' && !['dm.video','dm.video.native','dm.text'].some(available))" @click="sendVideo">发送真实视频</t-button>
+          <t-button v-if="videoReceipt && share.channel === 'client'" variant="outline" :disabled="!available(deliveryCap)" @click="reconcile(videoReceipt)">用视频回执对账</t-button>
+        </div>
+      </section>
       <section>
         <h4>视频热评 <span class="pill">video.comments</span></h4>
         <div class="bar">

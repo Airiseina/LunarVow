@@ -118,3 +118,18 @@ func (h *Hub) GetVideoDanmaku(ctx context.Context, sourceID string, aid string, 
 	}
 	return rpc.GetVideoDanmaku(ctx, aid, cid)
 }
+
+// DeliveryReceipt projects only fields acknowledged by the platform.
+type DeliveryReceipt struct {
+	MsgKey  string `json:"msg_key"`
+	MsgType int64  `json:"msg_type"`
+	Format  string `json:"format"`
+}
+
+func (r OutboundResult) DeliveryReceipt() *DeliveryReceipt {
+	var receipt DeliveryReceipt
+	if json.Unmarshal(r.ReceiptJSON, &receipt) != nil || receipt.MsgKey == "" {
+		return nil
+	}
+	return &receipt
+}

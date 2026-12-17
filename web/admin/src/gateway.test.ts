@@ -158,6 +158,15 @@ describe('多平台网关', () => {
     expect(v.report.value.status).toContain('REPLIED')
     await v.reconcile(v.receipt.value)
     expect(JSON.parse(String(fetch.mock.calls[3][1].body))).toEqual(receipt)
+    v.share.input = 'av42'
+    await v.sendVideo()
+    expect(fetch.mock.calls[4][0]).toContain('/test/send-video')
+    expect(JSON.parse(String(fetch.mock.calls[4][1].body))).toMatchObject({ channel: 'client', video: { aid: '42' }, peer_id: '1', reply_to: v.reply })
+    await v.reconcile(v.videoReceipt.value)
+    expect(JSON.parse(String(fetch.mock.calls[5][1].body))).toEqual(receipt)
+    Object.assign(v.share, { channel: 'qq', actor: '88888', input: 'BV1234567890' })
+    await v.sendVideo()
+    expect(JSON.parse(String(fetch.mock.calls[6][1].body))).toEqual({ channel: 'qq', video: { bvid: 'BV1234567890' }, qq_actor_id: '88888', note: '' })
   })
   it.each(['bilicat.v1', 'channel.v1'])('功能测试按协议展示 %s', async protocol => {
     const component = GatewayView as any
@@ -180,5 +189,35 @@ describe('多平台网关', () => {
     v.origin.value = 'gateway'
     expect(v.filteredFeeds.value).toEqual([feed])
     expect(v.originLabel(feed)).toBe('多平台网关 · tieba · 42')
+  })
+})
+import GatewayBindings from './views/GatewayBindings.vue'
+import MemoriesView from './views/MemoriesView.vue'
+
+describe('跨平台记忆', () => {
+  it('按平台展示待审与绑定记录，修改视频转发渠道', async () => {
+    const v = (GatewayBindings as any).setup({ platforms: [] }, { expose: vi.fn() })
+    v.data.value = { peers: [{source_id:'s',peer_id:'42'}], friends:[], bindings:[{status:'pending'}, {status:'approved',platform:'bilibili'}, {status:'revoked',platform:'douyin'}] }
+    v.form.gateway_source_id = 's'
+    v.platform.value = 'bilibili'
+    expect(v.peers.value[0].peer_id).toBe('42')
+    expect(v.pending.value).toHaveLength(1)
+    expect(v.history.value).toEqual([{status:'approved',platform:'bilibili'}])
+    const fetch = vi.fn().mockResolvedValue({ok:true,json:async()=>({})})
+    vi.stubGlobal('fetch', fetch)
+    await v.change('settings','binding','qq')
+    expect(fetch).toHaveBeenCalledWith('/api/admin/gateway/bindings/binding/settings',expect.objectContaining({method:'PUT',body:'{"video_forward_target":"qq"}'}))
+  })
+  it('L0 查询携带来源并区分已绑定和瞬时记忆', async () => {
+    const v = (MemoriesView as any).setup({}, {expose:vi.fn()})
+    v.layer.value='L0'
+    v.platform.value='bilibili'
+    expect(v.sourceColumns.value[0].key).toBe('platform')
+    expect(v.bindingLabel({binding_status:'unbound'})).toBe('未绑定（仅 L0 瞬时）')
+    expect(v.bindingLabel({binding_status:'bound',bound_qq_actor_id:'77777'})).toBe('已绑定 QQ 77777')
+    const fetch=vi.fn().mockResolvedValue({ok:true,json:async()=>[]})
+    vi.stubGlobal('fetch',fetch)
+    await v.load()
+    expect(fetch.mock.calls[0][0]).toContain('layer=L0&platform=bilibili')
   })
 })

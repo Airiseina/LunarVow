@@ -1,0 +1,274 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	"lunarvow/internal/model"
+	"lunarvow/internal/qq"
+	"lunarvow/internal/router"
+	"lunarvow/internal/store"
+)
+
+const bindingNotice = "QQ 转发需要已审核的 B 站绑定和好感度至少 60 的 QQ 好友。"
+
+var ErrVideoBinding = errors.New(bindingNotice)
+
+func (r *Runtime) InspectVideo(ctx context.Context, ref VideoRef) (InspectEvidence, error) {
+	return r.videos.InspectVideo(ctx, ref)
+}
+func VideoURL(v VideoRef) string {
+	const base = "https://www.bilibili.com/video/"
+	if v.BVID != "" {
+		return base + v.BVID
+	}
+	if v.AID != "" {
+		return base + "av" + v.AID
+	}
+	return v.URL
+}
+func VideoMessage(v VideoRef, title, note string) string {
+	if note == "" {
+		note = "看看这个～"
+	}
+	return strings.TrimSpace(strings.TrimSpace(title) + "\n" + note + "\n" + VideoURL(v))
+}
+
+func videoTarget(text, binding, platform, current string) string {
+	text = strings.ToLower(strings.Join(strings.Fields(text), ""))
+	for _, ch := range []string{"qq", "b站", "哔哩哔哩"} {
+		for _, phrase := range []string{"发我" + ch, "发给我" + ch, "发到" + ch, "发到我的" + ch, ch + "发", "在" + ch + "转", "转到" + ch} {
+			if strings.Contains(text, phrase) {
+				if ch == "qq" {
+					return "qq"
+				}
+				return "client"
+			}
+		}
+	}
+	target := binding
+	if target == "" || target == "inherit" {
+		target = platform
+	}
+	if target == "" || target == "auto" {
+		return current
+	}
+	return target
+}
+
+func (r *Runtime) pickVideo(ctx context.Context, refs []qq.VideoCard) (VideoRef, string) {
+	if len(refs) == 0 {
+		title, url, err := r.db.RecentPublicVideo(ctx)
+		if err == nil {
+			refs = qq.ExtractBilibiliVideoRefs(qq.Message{Text: url})
+			if len(refs) > 0 {
+				refs[0].Title = title
+			}
+		}
+	}
+	if len(refs) == 0 {
+		return VideoRef{}, ""
+	}
+	v := refs[0]
+	ref := VideoRef{BVID: v.BVID}
+	if v.BVID == "" {
+		ref.AID = v.AID
+	}
+	if ref.AID == "" && ref.BVID == "" {
+		ev, err := r.InspectVideo(ctx, VideoRef{URL: v.URL})
+		if err == nil {
+			ref.BVID = ev.Video.BVID
+			v.Title = ev.Video.Title
+			if ref.BVID == "" {
+				ref.AID = ev.Video.AID
+			}
+		}
+	}
+	return ref, v.Title
+}
+
+func (r *Runtime) queueCard(ctx context.Context, m InboundMessage, p store.GatewayPlatform, v VideoRef) error {
+	if m.MsgKey == "" || m.Seq == "" || m.OccurredAt == nil || m.OccurredAt.IsZero() || p.Protocol != "bilicat.v1" {
+		return ErrUnsupported
+	}
+	st, err := r.db.GetChannelSendState(ctx, m.SourceID, m.PeerID)
+	if err != nil {
+		return err
+	}
+	if blocked(st, m.Seq) {
+		return ErrUnsupported
+	}
+	return r.enqueueReply(ctx, m, p, "看看这个～", &v)
+}
+
+func (r *Runtime) forwardVideo(ctx context.Context, m InboundMessage) (bool, error) {
+	if m.Platform != "bilibili" {
+		return false, nil
+	}
+	p, ok, err := r.platform(ctx, m.SourceID)
+	if err != nil || !ok || m.AccountID != p.AccountID {
+		return true, err
+	}
+	st, err := r.db.GetChannelSendState(ctx, m.SourceID, m.PeerID)
+	if err != nil || blocked(st, m.Seq) {
+		return true, err
+	}
+	feedback := func(text string) (bool, error) {
+		s := r.hub.Session(m.SourceID)
+		if s == nil || !s.HasCapability("dm.text") {
+			return true, ErrUnsupported
+		}
+		return true, r.enqueueReply(ctx, m, p, text, nil)
+	}
+	b, err := r.db.ApprovedGatewayBinding(ctx, m.SourceID, m.PeerID)
+	if err != nil {
+		return true, err
+	}
+	pref := ""
+	if b != nil {
+		pref = b.VideoForwardTarget
+	}
+	target := videoTarget(m.Text, pref, p.Settings.VideoForwardTarget, "client")
+	if target == "qq" && (b == nil || b.Score < 60) {
+		return feedback(bindingNotice)
+	}
+	refs := dmVideos(m)
+	if len(refs) == 0 {
+		history, err := r.db.ListChannelL0History(ctx, m.SourceID, m.ThreadID, 12)
+		if err != nil {
+			return true, err
+		}
+		for i := len(history) - 1; i >= 0 && len(refs) == 0; i-- {
+			h := history[i]
+			refs = dmVideos(InboundMessage{Platform: m.Platform, Text: h.Text, Attachments: h.Attachments})
+		}
+	}
+	v, title := r.pickVideo(ctx, refs)
+	if VideoURL(v) == "" {
+		return feedback("没找到那条视频，再发我一下链接吧。")
+	}
+	if target == "qq" {
+		if err := r.sendBound(ctx, *b, v, title, "", m.EventID); err != nil {
+			if errors.Is(err, ErrVideoBinding) {
+				return feedback(bindingNotice)
+			}
+			return feedback("QQ 这边没发成功，等会儿再试试吧。")
+		}
+		return feedback("已经安排发到你 QQ 啦。")
+	}
+	return true, r.queueCard(ctx, m, p, v)
+}
+
+func (r *Runtime) sendBound(ctx context.Context, b store.PlatformBinding, v VideoRef, title, note, key string) error {
+	if r.SendQQ == nil {
+		return ErrOffline
+	}
+	if title == "" || v.BVID == "" {
+		if ev, e := r.InspectVideo(ctx, v); e == nil {
+			if ev.Video.Title != "" {
+				title = ev.Video.Title
+			}
+			if ev.Video.BVID != "" {
+				v.BVID = ev.Video.BVID
+			}
+		}
+	}
+	fresh, err := r.db.ApprovedGatewayBinding(ctx, b.GatewaySourceID, b.ExternalUserID)
+	if err != nil {
+		return err
+	}
+	if fresh == nil || fresh.ID != b.ID || fresh.Score < 60 || fresh.QQActorID != b.QQActorID {
+		return ErrVideoBinding
+	}
+	return r.SendQQ(ctx, *fresh, VideoMessage(v, title, note), key)
+}
+
+func (r *Runtime) TestQQVideo(ctx context.Context, source, actor string, v VideoRef, note, key string) error {
+	if r.QQSource == nil {
+		return ErrOffline
+	}
+	qqSource, err := r.QQSource(ctx)
+	if err != nil {
+		return err
+	}
+	b, err := r.db.VideoBinding(ctx, source, qqSource, actor)
+	if err != nil {
+		return err
+	}
+	if b == nil {
+		return ErrVideoBinding
+	}
+	return r.sendBound(ctx, *b, v, "", note, key)
+}
+
+// QQ replies return through FinishTurn, retaining native policy and delivery accounting.
+func (r *Runtime) ForwardFromQQ(ctx context.Context, t *store.Turn, input []model.Message, decided bool) string {
+	if !decided {
+		if !router.MayForwardVideo(t.Message.Text) {
+			return ""
+		}
+		d, err := r.models.RouteGateway(ctx, t.Event, t.Message.Text, func(c context.Context) bool { return c.Err() == nil })
+		if err != nil || d.Kind != "video_forward" {
+			return ""
+		}
+	}
+	m := t.Message
+	source, err := r.QQSource(ctx)
+	if err != nil {
+		return "QQ 暂时不可用。"
+	}
+	b, err := r.db.VideoBinding(ctx, "", source, m.Actor)
+	if err != nil || b == nil {
+		return bindingNotice
+	}
+	p, err := r.db.GetGatewayPlatformBySourceID(ctx, b.GatewaySourceID)
+	if err != nil {
+		return "没找到绑定的 B 站客户端。"
+	}
+	refs := qq.ExtractBilibiliVideoRefs(m)
+	if len(refs) == 0 {
+		refs, err = r.db.RecentQQVideo(ctx, source, t)
+		if err != nil {
+			return "没能读到之前那条视频，再发我一下吧。"
+		}
+	}
+	for i := len(input) - 1; i >= 0 && len(refs) == 0; i-- {
+		if input[i].Kind != "context" && (input[i].Role == "user" || input[i].Role == "assistant") {
+			refs = qq.ExtractBilibiliVideoRefs(qq.Message{Text: input[i].Text})
+		}
+	}
+	v, title := r.pickVideo(ctx, refs)
+	if VideoURL(v) == "" {
+		return "没找到那条视频，再发我一下链接吧。"
+	}
+	if videoTarget(m.Text, b.VideoForwardTarget, p.Settings.VideoForwardTarget, "qq") == "qq" {
+		if title == "" || v.BVID == "" {
+			if ev, e := r.InspectVideo(ctx, v); e == nil {
+				if ev.Video.Title != "" {
+					title = ev.Video.Title
+				}
+				if ev.Video.BVID != "" {
+					v.BVID = ev.Video.BVID
+				}
+			}
+		}
+		fresh, e := r.db.ApprovedGatewayBinding(ctx, b.GatewaySourceID, b.ExternalUserID)
+		if e != nil || fresh == nil || fresh.ID != b.ID || r.QQFriend == nil || !r.QQFriend(ctx, m.Actor) {
+			return bindingNotice
+		}
+		return VideoMessage(v, title, "")
+	}
+	if _, ok, e := r.platform(ctx, b.GatewaySourceID); e != nil || !ok {
+		return "B 站客户端离线或没有私信权限。"
+	}
+	a, event, thread, e := r.db.VideoAnchor(ctx, *b)
+	if e != nil {
+		return "先在 B 站私信我一下吧，我得有条能回复的消息。"
+	}
+	msg := InboundMessage{SourceID: b.GatewaySourceID, PeerID: b.ExternalUserID, EventID: event, ThreadID: thread, WireEventID: "qq-video:" + t.ID, MsgKey: a.PlatformMessageID, Seq: a.Seq, OccurredAt: a.PlatformAt}
+	if r.queueCard(ctx, msg, p, v) != nil {
+		return "B 站这条私信暂时不能回复，重新私信我一下吧。"
+	}
+	return "已经安排发到 B 站啦。"
+}

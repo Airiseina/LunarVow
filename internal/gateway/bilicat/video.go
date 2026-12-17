@@ -3,6 +3,7 @@ package bilicat
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"lunarvow/internal/gateway"
@@ -17,13 +18,38 @@ func (s *Session) InspectVideo(ctx context.Context, r gateway.VideoRef, timeout 
 			AID:  optional(v1.ID(r.AID)),
 			URL:  optional(r.URL),
 			Page: optional(r.Page)},
-		Include: []string{"official", "subtitle"},
+		Include: []string{"official"},
 	}
-	for _, stage := range []string{"comments", "danmaku"} {
-		if s.HasCapability("video." + stage) {
-			p.Include = append(p.Include, stage)
+	if s.HasCapability("video.comments") {
+		p.Include = append(p.Include, "comments")
+	}
+	out, err := s.inspectRound(ctx, p)
+	if err != nil {
+		return out, err
+	}
+	out.SubtitleLines = nil
+	out.DanmakuClusters = nil
+	for _, report := range out.Reports {
+		if report.Stage == "official" && report.Status != "ok" {
+			out.OfficialSummary = ""
 		}
 	}
+	if strings.TrimSpace(out.OfficialSummary) != "" {
+		return out, nil
+	}
+	out.OfficialSummary = ""
+	p.Include = []string{"subtitle"}
+	if s.HasCapability("video.danmaku") {
+		p.Include = append(p.Include, "danmaku")
+	}
+	extra, err := s.inspectRound(ctx, p)
+	out.Partial = out.Partial || extra.Partial || err != nil
+	out.Reports = append(out.Reports, extra.Reports...)
+	out.SubtitleLines = extra.SubtitleLines
+	out.DanmakuClusters = extra.DanmakuClusters
+	return out, nil
+}
+func (s *Session) inspectRound(ctx context.Context, p v1.InspectVideoParams) (gateway.InspectEvidence, error) {
 	b, err := s.readAction(ctx, v1.InspectVideo, p)
 	if err != nil {
 		return gateway.InspectEvidence{}, err

@@ -13,7 +13,7 @@ import (
 type schema map[string]any
 
 var enumValues = map[string]string{
-	"Cap":            "im.receive,dm.text,dm.video.native,video.inspect,video.comments,video.danmaku,relation,dm.verify,dm.delivery,admin.reset",
+	"Cap":            "im.receive,dm.text,dm.video,dm.video.native,video.inspect,video.comments,video.danmaku,relation,dm.verify,dm.delivery,admin.reset",
 	"Bucket":         "auth,dm.read,dm.write,relation,video.view,conclusion,subtitle,comment,danmaku,dynamic.write",
 	"ErrorCode":      "INVALID,UNSUPPORTED,VERSION,CONFLICT,UNAUTHORIZED,FORBIDDEN,IDENTITY,EXPIRED,NOT_FOUND,BUSY,OFFLINE,TIMEOUT,UPSTREAM,STORAGE,PROTOCOL,AUTH,CSRF,RATE_LIMIT,CIRCUIT_OPEN,RISK,NON_MUTUAL_LIMIT,PEER_DENIED,REPLIED,SUPERSEDED,VERIFY_UNKNOWN,REJECTED,IN_PROGRESS,UNCONFIRMED",
 	"ContentKind":    "text,image,video,share,unsupported",

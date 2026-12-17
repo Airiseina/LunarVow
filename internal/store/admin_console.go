@@ -50,24 +50,53 @@ func consoleRows(ctx context.Context, q memoryReader, sql string, args ...any) (
 	return out, rows.Err()
 }
 func (c Console) Memories(ctx context.Context, layer, subject string) ([]map[string]any, error) {
-	s, err := c.Ledger(ctx)
-	if err != nil {
-		return nil, err
+	return c.SourceMemories(ctx, layer, subject, "", "")
+}
+
+// The QQ hot/cold view stays native. Gateway replies use the destination of the confirmed action.
+const gatewayTimeline = `SELECT e.id,e.thread_id,'user' role,m.text_body body,e.seq,m.peer_id,e.received_at,m.source_id,m.revoked
+ FROM channel_messages m JOIN events e ON e.id=m.event_id AND e.source_id=m.source_id
+ UNION ALL SELECT a.event_id,a.thread_id,'assistant',case when a.operation='send_dm_video' then '[视频] '||coalesce(nullif(o.payload#>>'{video,bvid}',''),nullif(o.payload->>'bvid',''),'av'||nullif(o.payload#>>'{video,aid}',''),'av'||(o.payload->>'aid'),'') else coalesce(nullif(o.payload->>'text',''),o.payload#>>'{data,text}', '') end,e.seq,a.destination,o.created_at,a.source_id,false
+ FROM actions a JOIN outbox o ON o.action_id=a.id JOIN events e ON e.id=a.event_id JOIN gateway_platforms gp ON gp.source_id=a.source_id
+ WHERE a.status='confirmed' AND o.status='confirmed'`
+
+func (c Console) SourceMemories(ctx context.Context, layer, subject, source, platform string) ([]map[string]any, error) {
+	if source == "all" {
+		source = ""
+	}
+	if platform == "all" {
+		platform = ""
+	}
+	if layer == "L0" {
+		return consoleRows(ctx, c.Pool, `WITH timeline AS (
+ SELECT e.id::text,c.thread_id::text,c.role,c.text_body body,c.seq,e.actor_id subject,e.received_at,e.source_id::text,'qq' platform,NULL::text peer_id,NULL::text binding_status,NULL::text bound_qq_actor_id
+ FROM conversation_messages c JOIN events e ON e.id=c.event_id JOIN sources s ON s.id=e.source_id AND s.kind='qq_onebot11'
+ UNION ALL
+ SELECT t.id::text,t.thread_id::text,t.role,t.body,t.seq,t.peer_id,t.received_at,s.id::text,g.platform,t.peer_id,CASE WHEN b.id IS NULL THEN 'unbound' ELSE 'bound' END,b.qq_actor_id
+ FROM (`+gatewayTimeline+`) t JOIN sources s ON s.id=t.source_id JOIN gateway_platforms g ON g.source_id=s.id
+ LEFT JOIN platform_identity_bindings b ON b.gateway_source_id=s.id AND b.external_user_id=t.peer_id AND b.status='approved')
+ SELECT * FROM timeline WHERE ($1='' OR subject=$1 OR bound_qq_actor_id=$1) AND ($2='' OR source_id=$2) AND ($3='' OR platform=$3)
+ ORDER BY received_at DESC,seq DESC,role LIMIT 100`, subject, source, platform)
 	}
 	var query string
 	switch layer {
-	case "L0":
-		query = `SELECT e.id::text,c.thread_id::text,c.role,c.text_body AS body,c.seq,e.actor_id AS subject,e.received_at FROM conversation_messages c JOIN events e ON e.id=c.event_id WHERE e.source_id=$1 AND ($2='' OR e.actor_id=$2) ORDER BY e.received_at DESC,c.seq DESC LIMIT 100`
 	case "L1", "":
-		query = `SELECT m.id,m.thread_id::text,m.subject,m.fact_key,m.full_body AS body,m.full_card AS card,m.note_format AS format,m.memory_type,m.visibility,m.visibility_level,m.active,m.admin_curated,m.external_allowed,m.revision,m.hits,m.valid_from,m.source_event_id::text,m.trajectory_state FROM memory_fact_contents m WHERE source_id=$1 AND ($2='' OR subject=$2) ORDER BY active DESC,id DESC LIMIT 200`
-	case "L2":
-		query = `SELECT 'raptor' AS kind,d.node::text,d.scope_key,d.body,to_jsonb(d) AS detail FROM raptor_summary_nodes d WHERE source_id=$1 AND ($2='' OR scope_key LIKE '%/'||$2||'/%') UNION ALL SELECT 'graph',concat_ws(':',d.head,d.relation,d.tail),d.scope_key,d.head||' —'||d.relation||'→ '||d.tail,to_jsonb(d) FROM memory_graph_edges d WHERE source_id=$1 AND ($2='' OR scope_key LIKE '%/'||$2||'/%') LIMIT 100`
-	case "L3":
-		query = `SELECT scope_key,body,generation,evidence FROM user_persona_nav WHERE source_id=$1 AND ($2='' OR scope_key LIKE '%/'||$2||'/%') ORDER BY scope_key LIMIT 100`
+		query = `SELECT m.id,m.thread_id::text,m.subject,m.fact_key,m.full_body AS body,m.full_card AS card,m.note_format AS format,m.memory_type,m.visibility,m.visibility_level,m.active,m.admin_curated,m.external_allowed,m.revision,m.hits,m.valid_from,m.source_event_id::text,m.trajectory_state,
+ coalesce(e.source_id,m.source_id)::text source_id,coalesce(g.platform,'qq') platform FROM memory_fact_contents m LEFT JOIN events e ON e.id=m.source_event_id LEFT JOIN gateway_platforms g ON g.source_id=e.source_id
+ WHERE ($1='' OR m.subject=$1) AND ($2='' OR coalesce(e.source_id,m.source_id)::text=$2) AND ($3='' OR coalesce(g.platform,'qq')=$3) ORDER BY m.active DESC,m.id DESC LIMIT 200`
+	case "L2", "L3":
+		derived := `SELECT scope_key,body,generation,evidence,source_id FROM user_persona_nav`
+		if layer == "L2" {
+			derived = `SELECT 'raptor' AS kind,d.node::text,d.scope_key,d.body,to_jsonb(d) AS detail,d.evidence,d.source_id FROM raptor_summary_nodes d UNION ALL SELECT 'graph',concat_ws(':',d.head,d.relation,d.tail),d.scope_key,d.head||' —'||d.relation||'→ '||d.tail,to_jsonb(d),d.evidence,d.source_id FROM memory_graph_edges d`
+		}
+		query = `SELECT d.*,p.platform FROM (` + derived + `) d CROSS JOIN LATERAL (
+ SELECT string_agg(DISTINCT coalesce(g.platform,'qq'), ' / ') platform FROM user_memories m LEFT JOIN events e ON e.id=m.source_event_id LEFT JOIN gateway_platforms g ON g.source_id=e.source_id
+ WHERE m.id=ANY(d.evidence) AND ($2='' OR coalesce(e.source_id,m.source_id)::text=$2) AND ($3='' OR coalesce(g.platform,'qq')=$3)) p
+ WHERE ($1='' OR split_part(scope_key,'/',2)=$1) AND (($2='' AND $3='') OR p.platform IS NOT NULL) ORDER BY scope_key LIMIT 100`
 	default:
 		return nil, InputError("unknown memory layer")
 	}
-	return consoleRows(ctx, c.Pool, query, s.SourceID, subject)
+	return consoleRows(ctx, c.Pool, query, subject, source, platform)
 }
 
 type MemoryEdit struct {

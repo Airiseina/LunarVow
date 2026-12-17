@@ -132,7 +132,7 @@ func TestSummarizeInspectEvidence(t *testing.T) {
 		{nil, true, nil}, {summaryStub{" ", nil}, true, nil}, {summaryStub{"", context.DeadlineExceeded}, true, context.DeadlineExceeded}, {summaryStub{"digest", nil}, false, nil},
 	} {
 		summary, fallback, err := SummarizeInspectEvidence(t.Context(), tc.models, VideoRef{BVID: "BV"}, InspectEvidence{Video: VideoMetadata{Title: "title"}, TopComments: []Comment{{Text: "reply"}}})
-		if err != tc.err || fallback != tc.fallback || fallback && summary != "title" || !fallback && summary != "digest" {
+		if err != tc.err || fallback != tc.fallback || fallback && summary != "title 热评：reply" || !fallback && summary != "digest" {
 			t.Fatal(summary, fallback, err)
 		}
 	}

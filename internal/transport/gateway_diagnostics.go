@@ -39,6 +39,9 @@ func (r gatewayReplyInput) target(peer string, requiredTime bool) (gateway.Reply
 }
 
 type gatewayTestInput struct {
+	Channel, Note string
+	QQActorID     string `json:"qq_actor_id"`
+	Video         gateway.VideoRef
 	gatewayReplyInput
 	ReplyTo                                  *gatewayReplyInput `json:"reply_to"`
 	ActionID                                 string             `json:"action_id"`
@@ -102,6 +105,8 @@ func (e gatewayValidationError) Error() string { return string(e) }
 func gatewayTestError(c *gin.Context, err error) {
 	var invalid gatewayValidationError
 	switch {
+	case errors.Is(err, gateway.ErrVideoBinding):
+		c.JSON(400, gin.H{"error": err.Error()})
 	case errors.As(err, &invalid):
 		c.JSON(400, gin.H{"error": invalid.Error()})
 	case errors.Is(err, gateway.ErrOffline):
@@ -190,8 +195,48 @@ func (a *GatewayAdmin) testGateway(c *gin.Context, ctx context.Context, p store.
 			return nil, gatewayValidationError("请填写 action_id 和 idempotency_key")
 		}
 		result, err = a.Hub.GetDelivery(ctx, id, action, key)
-	case "send-dm":
-		if peer == "" || strings.TrimSpace(in.Text) == "" || len([]rune(in.Text)) > p.Settings.DMReplyMaxChars {
+	case "send-dm", "send-video":
+		var media *gateway.VideoRef
+		if op == "send-video" {
+			ctx, cancel := context.WithTimeout(ctx, 18*time.Second)
+			defer cancel()
+			ref, ok := (gatewayTestInput{Input: in.Video.URL, BVID: in.Video.BVID, AID: in.Video.AID}).videoRef(p.Platform)
+			if !ok || p.Protocol != "bilicat.v1" || (in.Channel != "client" && in.Channel != "qq") {
+				return nil, gatewayValidationError("请选择转发通道并提供有效的 B 站视频")
+			}
+			if ref.URL != "" {
+				if len(qq.ExtractBilibiliVideoRefs(qq.Message{Text: ref.URL})) != 1 {
+					return nil, gatewayValidationError("请填写 B 站视频链接")
+				}
+				ev, e := a.Hub.InspectVideoBySource(ctx, id, ref)
+				if e != nil {
+					return nil, e
+				}
+				ref = gateway.VideoRef{BVID: ev.Video.BVID}
+				if ref.BVID == "" {
+					ref.AID = ev.Video.AID
+				}
+				if gateway.VideoURL(ref) == "" {
+					return nil, gatewayValidationError("无法解析视频链接")
+				}
+			}
+			if in.Channel == "qq" {
+				if in.QQActorID == "" {
+					return nil, gateway.ErrVideoBinding
+				}
+				if a.SendQQVideo == nil {
+					return nil, gateway.ErrOffline
+				}
+				action := uuid.NewString()
+				if err := a.SendQQVideo(ctx, id, in.QQActorID, ref, in.Note, action); err != nil {
+					return nil, err
+				}
+				return gin.H{"request_id": action, "channel": "qq", "qq_actor_id": in.QQActorID, "result": gin.H{"outcome": "queued", "format": "text", "binding": "approved", "score_at_least": 60}}, nil
+			}
+			media = &ref
+			in.Text = in.Note
+		}
+		if peer == "" || media == nil && strings.TrimSpace(in.Text) == "" || len([]rune(in.Text)) > p.Settings.DMReplyMaxChars {
 			return nil, gatewayValidationError("请填写 peer_id 和未超过字数上限的私信正文")
 		}
 		var target gateway.ReplyTarget
@@ -206,14 +251,21 @@ func (a *GatewayAdmin) testGateway(c *gin.Context, ctx context.Context, p store.
 			}
 		}
 		action := uuid.NewString()
-		req := gateway.OutboundRequest{ActionID: action, IdempotencyKey: "admin_test:" + action, PeerID: peer, Text: in.Text, ReplyTo: target, ExpiresAt: time.Now().UTC().Add(10 * time.Minute)}
+		req := gateway.OutboundRequest{MediaRef: media, ActionID: action, IdempotencyKey: "admin_test:" + action, PeerID: peer, Text: in.Text, ReplyTo: target, ExpiresAt: time.Now().UTC().Add(10 * time.Minute)}
 		send, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		out, err := a.Hub.SendDM(send, id, req)
 		if out.Outcome == "not_sent" && out.Code != "" && !errors.Is(err, gateway.ErrOffline) && !errors.Is(err, gateway.ErrUnsupported) {
 			err = nil
 		}
-		return gin.H{"action_id": action, "idempotency_key": req.IdempotencyKey, "result": out}, err
+		response := gin.H{"action_id": action, "idempotency_key": req.IdempotencyKey, "result": out}
+		if media != nil {
+			response["channel"] = "client"
+			if receipt := out.DeliveryReceipt(); receipt != nil {
+				response["msg_key"], response["msg_type"], response["format"] = receipt.MsgKey, receipt.MsgType, receipt.Format
+			}
+		}
+		return response, err
 	}
 	return gin.H{"result": result}, err
 }

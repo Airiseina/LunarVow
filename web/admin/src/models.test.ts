@@ -15,3 +15,18 @@ it('历史版本可删除并刷新，当前生效版本不能删除',async()=>{
     expect(fetch.mock.calls.some(([path])=>path==='/api/admin/models')).toBe(true)
   } finally { vi.unstubAllGlobals() }
 })
+
+it('消息路由可独立配置、跟随摘要、单独测试', async () => {
+  const page = (ModelsView as any).setup({}, { expose: vi.fn() })
+  expect(page.labels.router).toBe('消息路由')
+  page.bindings.router = { provider: 'custom', model: 'fast' }
+  const fetch = vi.fn(async (_path: string, _options: RequestInit) => new Response(JSON.stringify({ results: [] })))
+  vi.stubGlobal('fetch', fetch)
+  try {
+    await page.probe('router')
+    expect(JSON.parse(String(fetch.mock.calls[0]?.[1].body))).toMatchObject({ role: 'router', bindings: { router: { provider: 'custom', model: 'fast' } } })
+    page.bindings.router.provider = 'disabled'
+    page.providerChanged('router')
+    expect(page.bindings.router.model).toBe('')
+  } finally { vi.unstubAllGlobals() }
+})

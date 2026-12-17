@@ -12,6 +12,7 @@ import (
 
 	"lunarvow/internal/calendar"
 	"lunarvow/internal/gateway"
+	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
 )
 
@@ -26,6 +27,8 @@ type GatewayBrowseHub interface {
 	BrowseFeed(context.Context, string, gateway.BrowseRequest) (gateway.BrowseResult, error)
 }
 type GatewayBrowseRunner struct {
+	Inspector        gateway.VideoInspector
+	Summarizer       gateway.VideoSummarizer
 	Store            GatewayBrowseStore
 	Hub              GatewayBrowseHub
 	LifeFeedSourceID string
@@ -170,6 +173,17 @@ func (r *GatewayBrowseRunner) run(ctx context.Context, p store.GatewayPlatform, 
 			}
 			if item.ExternalID == "" {
 				continue
+			}
+			if item.Kind == "video" && p.Platform == "bilibili" && r.Inspector != nil {
+				refs := qq.ExtractBilibiliVideoRefs(qq.Message{Text: item.URL})
+				if len(refs) == 0 {
+					refs = qq.ExtractBilibiliVideoRefs(qq.Message{Text: "https://www.bilibili.com/video/" + item.ExternalID})
+				}
+				if len(refs) > 0 {
+					refs[0].Title = item.Title
+					item.URL = refs[0].URL
+					item.Text = gateway.VideoContext(work, r.Inspector, r.Summarizer, refs)
+				}
 			}
 			feed := gatewayLifeFeed(r.LifeFeedSourceID, p, item)
 			_, duplicate, e := r.Store.EnqueueGatewayLifeFeed(work, r.LifeFeedSourceID, feed)

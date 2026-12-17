@@ -7,6 +7,18 @@ import (
 	"testing"
 )
 
+func TestRouterEnvironment(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(p, []byte(`{"model":{"router_provider":"one","router_model":"small"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LUNARVOW_ROUTER_PROVIDER", "backup")
+	t.Setenv("LUNARVOW_ROUTER_MODEL", "fast")
+	c, err := Load(p)
+	if err != nil || c.Model.RouterProvider != "backup" || c.Model.RouterModel != "fast" {
+		t.Fatal(err)
+	}
+}
 func TestTelemetryConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(path, []byte(`{"telemetry":{"otlp_endpoint":"http://collector:4318/my/path?tenant=one&api-version=3","otlp_headers":{"x-client":"bot"}}}`), 0600); err != nil {

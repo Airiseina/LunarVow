@@ -58,6 +58,9 @@ func (h *Hub) Reserve(s PlatformSession) error {
 		return ErrConflict
 	}
 	h.sessions[s.SourceID()] = entry{session: s}
+	if h.onOnline != nil {
+		h.onOnline()
+	}
 	h.mu.Unlock()
 	if old != nil && old != s {
 		old.Close("reconnected")
@@ -85,6 +88,9 @@ func (h *Hub) Release(s PlatformSession) bool {
 		return false
 	}
 	delete(h.sessions, s.SourceID())
+	if h.onOnline != nil {
+		h.onOnline()
+	}
 	return true
 }
 
@@ -93,6 +99,9 @@ func (h *Hub) Disconnect(id, reason string) error {
 	s := h.sessions[id].session
 	if s != nil {
 		h.sessions[id] = entry{session: s}
+		if h.onOnline != nil {
+			h.onOnline()
+		}
 	}
 	h.mu.Unlock()
 	if s != nil {
@@ -193,7 +202,17 @@ func (h *Hub) SendDM(ctx context.Context, id string, r OutboundRequest) (Outboun
 	}
 	capability := "dm.text"
 	if r.MediaRef != nil {
+		if s.Protocol() != "bilicat.v1" {
+			return OutboundResult{Outcome: "not_sent"}, ErrUnsupported
+		}
 		capability = "dm.video.native"
+		if s.HasCapability("dm.video") {
+			capability = "dm.video"
+		} else if !s.HasCapability(capability) && s.HasCapability("dm.text") {
+			capability = "dm.text"
+			r.Text = VideoMessage(*r.MediaRef, "", r.Text)
+			r.MediaRef = nil
+		}
 	}
 	if s.Protocol() == "bilicat.v1" && !s.HasCapability(capability) || s.Protocol() == "channel.v1" && !s.HasCapability("im.send_text") {
 		return OutboundResult{ActionID: r.ActionID, Outcome: "not_sent"}, ErrUnsupported

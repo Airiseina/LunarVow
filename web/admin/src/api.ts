@@ -96,7 +96,15 @@ export interface GatewayInspectResult extends GatewayTestResult {
 export interface GatewayDeliveryResult extends GatewayTestResult {
   result: { action_id: string; outcome: string; code: string; retryable: boolean; retry_after_ms: number; platform_message_id: string }
 }
+export interface BindingData {
+  peers: {source_id:string; peer_id:string; sender_name:string}[]
+  friends: {actor_id:string; qq_display_name:string; score:number}[]
+  bindings: { id:string; platform:string; gateway_source_id:string; external_display_name:string; external_user_id:string; qq_actor_id:string; qq_display_name:string; score:number; reviewed_by:string; reviewed_at:string; video_forward_target:string; status:'approved'|'pending'|'rejected'|'revoked' }[]
+}
+const bindings = '/api/admin/gateway/bindings'
 export const gatewayAPI = {
+  bindings: () => api<BindingData>(bindings),
+  changeBinding: (op:string, id:string, body:unknown) => api(bindings + (id ? '/' + encodeURIComponent(id) + '/' + op : ''), {method:op==='settings'?'PUT':'POST',body:JSON.stringify(body)}),
   recent: (id: string) => api<GatewayRecentActivity>(platformPath(id) + '/recent'),
   testHealth: (id: string) => post<GatewayHealthResult>(platformPath(id) + '/test/health', {}),
   testInspectVideo: (id: string, input: { input?: string; bvid?: string; aid?: string; url?: string; page?: number; summarize?: boolean }) =>
@@ -109,6 +117,8 @@ export const gatewayAPI = {
   testVerifyDM: (id: string, input: GatewayReply & { peer_id: string }) =>
     post<GatewayTestResult>(platformPath(id) + '/test/verify-dm', input),
   testDelivery: (id: string, input: GatewayDelivery) => post<GatewayDeliveryResult>(platformPath(id) + '/test/delivery', input),
+  testSendVideo: (id: string, input: { channel: 'client' | 'qq'; video: { bvid?: string; aid?: string; url?: string }; note?: string; peer_id?: string; reply_to?: GatewayReply; qq_actor_id?: string }) =>
+    post<GatewayTestResult & { action_id?: string; idempotency_key?: string; request_id?: string; msg_key?: string; msg_type?: number; format?: string }>(platformPath(id) + '/test/send-video', input),
   testSendDM: (id: string, input: { peer_id: string; text: string; reply_to?: GatewayReply }) =>
     post<GatewayDeliveryResult & GatewayDelivery>(platformPath(id) + '/test/send-dm', input),
   list: () => api<{ platforms: GatewayPlatform[] }>(platforms),

@@ -90,6 +90,12 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		return nil, nil
 	}
 	history := hot.messages
+	if eligible && t.Message.Kind == "dm" {
+		history, err = s.mergeFriendHistory(ctx, t, history)
+		if err != nil {
+			return nil, err
+		}
+	}
 	query := t.Message.Text
 	if len(history) > 0 {
 		query = t.Message.Text

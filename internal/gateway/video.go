@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"sort"
 	"strings"
 	"time"
 
@@ -25,6 +26,9 @@ func VideoContext(ctx context.Context, inspector VideoInspector, models VideoSum
 	defer cancel()
 	var parts []string
 	for i, v := range refs {
+		if v.URL == "" {
+			v.URL = VideoURL(VideoRef{AID: v.AID, BVID: v.BVID})
+		}
 		ev := model.VideoEvidence{Title: v.Title, Author: v.Author, BVID: v.BVID, CanonicalURL: v.URL}
 		summary := model.FallbackVideoSummary(ev)
 		// Inspect the first share only. Other shares retain their canonical metadata.
@@ -77,6 +81,13 @@ func summarizeEvidence(ctx context.Context, models VideoSummarizer, ev model.Vid
 	if evidence.Video.BVID != "" {
 		ev.BVID = evidence.Video.BVID
 	}
+	if ev.CanonicalURL == "" {
+		ev.CanonicalURL = VideoURL(VideoRef{BVID: ev.BVID, AID: evidence.Video.AID})
+	}
+	if strings.TrimSpace(evidence.OfficialSummary) != "" {
+		evidence.SubtitleLines = nil
+		evidence.DanmakuClusters = nil
+	}
 	ev.Partial = evidence.Partial
 	ev.DurationMS = evidence.Video.DurationMS
 	ev.OfficialSummary = bounded(evidence.OfficialSummary, 2000)
@@ -91,9 +102,19 @@ func summarizeEvidence(ctx context.Context, models VideoSummarizer, ev model.Vid
 		subtitles.WriteString(bounded(line.Content, 500) + " ")
 	}
 	ev.SubtitleExcerpt = bounded(subtitles.String(), 5000)
-	for _, list := range [][]Comment{evidence.SummaryComments, evidence.TopComments} {
-		for _, c := range list[:min(len(list), 6)] {
-			ev.Comments = append(ev.Comments, bounded(c.Text, 150))
+	comments := append([]Comment(nil), evidence.TopComments...)
+	sort.SliceStable(comments, func(i, j int) bool { return comments[i].Likes > comments[j].Likes })
+	seen := map[string]bool{}
+	for _, list := range [][]Comment{evidence.SummaryComments, comments} {
+		for _, c := range list {
+			text := strings.TrimSpace(c.Text)
+			if len(ev.Comments) == 6 {
+				break
+			}
+			if text != "" && !seen[text] {
+				seen[text] = true
+				ev.Comments = append(ev.Comments, bounded(text, 150))
+			}
 		}
 	}
 	for _, d := range evidence.DanmakuClusters[:min(len(evidence.DanmakuClusters), 12)] {

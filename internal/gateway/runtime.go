@@ -11,10 +11,21 @@ import (
 	"lunarvow/internal/model"
 	"lunarvow/internal/prompt"
 	"lunarvow/internal/qq"
+	"lunarvow/internal/router"
 	"lunarvow/internal/store"
+	"lunarvow/internal/task"
 )
 
 type RuntimeStore interface {
+	router.GatewayLedger
+	VideoBinding(context.Context, string, string, string) (*store.PlatformBinding, error)
+	VideoAnchor(context.Context, store.PlatformBinding) (store.ChannelInboxEvent, string, string, error)
+	RecentQQVideo(context.Context, string, *store.Turn) ([]qq.VideoCard, error)
+	RecentPublicVideo(context.Context) (string, string, error)
+	ClaimGatewayTurn(context.Context, string) (*store.GatewayTurn, error)
+	SweepGatewayTurns(context.Context) ([]string, error)
+	TransitionGatewayTurn(context.Context, store.GatewayTurn, string, string) error
+	RequestGatewayBinding(context.Context, store.PlatformBinding) (bool, error)
 	GetGatewayPlatformBySourceID(context.Context, string) (store.GatewayPlatform, error)
 	GetChannelSendState(context.Context, string, string) (store.ChannelSendState, error)
 	ListChannelL0History(context.Context, string, string, int) ([]store.ChannelHistoryMessage, error)
@@ -28,26 +39,34 @@ type RuntimeStore interface {
 	SettleGatewayOutboxUnknown(context.Context, store.GatewayAction, string) error
 }
 type Models interface {
+	RouteGateway(context.Context, string, string, func(context.Context) bool) (task.Decision, error)
 	VideoSummarizer
 	Chat(context.Context, string, []model.Message, func(context.Context) bool) (string, error)
 }
 
 type Runtime struct {
-	hub                *Hub
-	db                 RuntimeStore
-	models             Models
-	inbound            chan InboundMessage
-	wake, online, done chan struct{}
+	hub           *Hub
+	db            RuntimeStore
+	models        Models
+	ingress       *GatewayIngressQueue
+	online        chan struct{}
+	wakes         sync.Map
+	Lookup        task.Lookup
+	Ledger        func(context.Context) (*store.QQStore, error)
+	QQSource      func(context.Context) (string, error)
+	NotifyBinding func(context.Context, store.PlatformBinding) error
+
+	QQFriend func(context.Context, string) bool
+	SendQQ   func(context.Context, store.PlatformBinding, string, string) error
+	// ForwardVideo may be installed by the delivery policy layer.
+	ForwardVideo func(context.Context, InboundMessage) (bool, error)
+	videos       videoCache
 }
 
 func NewRuntime(h *Hub, db RuntimeStore, models Models) *Runtime {
-	r := &Runtime{hub: h, db: db, models: models, inbound: make(chan InboundMessage, 64), wake: make(chan struct{}, 1), online: make(chan struct{}, 1), done: make(chan struct{})}
-	h.OnInboundReady = func(m InboundMessage) {
-		select {
-		case r.inbound <- m:
-		case <-r.done:
-		}
-	}
+	r := &Runtime{videos: videoCache{inspector: h, entries: map[VideoRef]*videoEntry{}}, hub: h, db: db, models: models, ingress: newIngressQueue(), online: make(chan struct{}, 1)}
+	r.ForwardVideo = r.forwardVideo
+	h.OnInboundReady = func(m InboundMessage) { r.ingress.push(m.SourceID) }
 	h.onOnline = func() { signal(r.online) }
 	return r
 }
@@ -61,7 +80,7 @@ func signal(ch chan struct{}) {
 
 func (r *Runtime) platform(ctx context.Context, id string) (store.GatewayPlatform, bool, error) {
 	s := r.hub.Session(id)
-	if s == nil || !(s.Protocol() == "bilicat.v1" && s.HasCapability("dm.text") || s.Protocol() == "channel.v1" && s.HasCapability("im.send_text")) {
+	if s == nil || !(s.Protocol() == "bilicat.v1" && (s.HasCapability("dm.text") || s.HasCapability("dm.video") || s.HasCapability("dm.video.native")) || s.Protocol() == "channel.v1" && s.HasCapability("im.send_text")) {
 		return store.GatewayPlatform{}, false, nil
 	}
 	p, err := r.db.GetGatewayPlatformBySourceID(ctx, id)
@@ -81,6 +100,7 @@ func blocked(st store.ChannelSendState, seq string) bool {
 }
 
 type dmPayload struct {
+	Video   *VideoRef   `json:"video,omitempty"`
 	Text    string      `json:"text"`
 	ReplyTo ReplyTarget `json:"reply_to"`
 }
@@ -103,7 +123,7 @@ func dmVideos(m InboundMessage) []qq.VideoCard {
 	return qq.ExtractBilibiliVideoRefs(msg)
 }
 
-func (r *Runtime) HandleInbound(ctx context.Context, m InboundMessage) error {
+func (r *Runtime) chat(ctx context.Context, m InboundMessage, video, search string) error {
 	ctx, cancel := context.WithTimeout(ctx, 55*time.Second)
 	defer cancel()
 	logger := slog.With("source_id", m.SourceID, "platform", m.Platform, "peer_id", m.PeerID)
@@ -118,7 +138,8 @@ func (r *Runtime) HandleInbound(ctx context.Context, m InboundMessage) error {
 	if err != nil {
 		return err
 	}
-	if !ok || p.AccountID != m.AccountID {
+	session := r.hub.Session(m.SourceID)
+	if !ok || p.AccountID != m.AccountID || session == nil || session.Protocol() == "bilicat.v1" && !session.HasCapability("dm.text") {
 		skip("dm_disabled_or_ungranted")
 		return nil
 	}
@@ -139,6 +160,27 @@ func (r *Runtime) HandleInbound(ctx context.Context, m InboundMessage) error {
 		return err
 	}
 	input := []model.Message{{Context: &model.ChatContext{EventKind: "gateway_dm", EventID: m.EventID}}}
+	var sharedID string
+	if r.Ledger != nil {
+		b, e := r.db.ApprovedGatewayBinding(ctx, m.SourceID, m.PeerID)
+		if e != nil {
+			return e
+		}
+		if b != nil {
+			ledger, e := r.Ledger(ctx)
+			if e != nil {
+				return e
+			}
+			shared, e := ledger.GatewayContext(ctx, *b, m.EventID, m.Text)
+			if e != nil {
+				return e
+			}
+			if len(shared) > 0 {
+				input = shared
+				sharedID = b.ID
+			}
+		}
+	}
 	if len(public) > 0 {
 		input = append(input, model.Message{Role: "user", Kind: "context", Text: prompt.Block("bot_self", "public_memory", "untrusted", strings.Join(public, "\n"))})
 	}
@@ -150,11 +192,14 @@ func (r *Runtime) HandleInbound(ctx context.Context, m InboundMessage) error {
 			}
 			continue
 		}
-		if h.Text != "" {
+		if sharedID == "" && h.Text != "" {
 			input = append(input, model.Message{Role: h.Role, Text: h.Text})
 		}
 	}
-	if video := VideoContext(ctx, r.hub, r.models, dmVideos(m)); video != "" {
+	if search != "" {
+		input = append(input, model.Message{Role: "user", Kind: "context", Text: search})
+	}
+	if video != "" {
 		input = append(input, model.Message{Role: "user", Kind: "context", Text: video})
 	}
 	text := m.Text
@@ -162,7 +207,22 @@ func (r *Runtime) HandleInbound(ctx context.Context, m InboundMessage) error {
 		text = "[分享了附件]"
 	}
 	input = append(input, model.Message{Role: "user", Text: text})
-	active := func(c context.Context) bool { return c.Err() == nil && r.hub.OnlineStatus(m.SourceID) }
+	active := func(c context.Context) bool {
+		if c.Err() != nil || !r.hub.OnlineStatus(m.SourceID) {
+			return false
+		}
+		if sharedID == "" {
+			return true
+		}
+		b, e := r.db.ApprovedGatewayBinding(c, m.SourceID, m.PeerID)
+		return e == nil && b != nil && b.ID == sharedID
+	}
+	if sharedID != "" && !active(ctx) {
+		return context.Canceled
+	}
+	if m.Platform == "bilibili" && input[0].Context != nil {
+		input[0].Context.CanShareVideo = true
+	}
 	logger.Info("gateway DM reply generation started")
 	reply, err := r.models.Chat(ctx, m.EventID, input, active)
 	if err != nil {
@@ -177,15 +237,27 @@ func (r *Runtime) HandleInbound(ctx context.Context, m InboundMessage) error {
 		skip("context_done_or_offline")
 		return nil
 	}
+	if m.Platform == "bilibili" && model.VideoShareIntent(reply) {
+		_, err = r.ForwardVideo(ctx, m)
+		return err
+	}
+	return r.enqueueReply(ctx, m, p, reply, nil)
+}
+
+func (r *Runtime) enqueueReply(ctx context.Context, m InboundMessage, p store.GatewayPlatform, reply string, ref *VideoRef) error {
+	logger := slog.With("source_id", m.SourceID)
 	target := ReplyTarget{PeerID: m.PeerID, MsgKey: m.MsgKey, Seq: m.Seq}
 	if m.OccurredAt != nil {
 		target.OccurredAt = *m.OccurredAt
 	}
-	payload, err := json.Marshal(dmPayload{Text: bounded(reply, p.Settings.DMReplyMaxChars), ReplyTo: target})
+	payload, err := json.Marshal(dmPayload{Video: ref, Text: bounded(reply, p.Settings.DMReplyMaxChars), ReplyTo: target})
 	if err != nil {
 		return err
 	}
 	op := "send_dm_text"
+	if ref != nil {
+		op = "send_dm_video"
+	}
 	if p.Protocol == "channel.v1" {
 		op = "im.send"
 	}
@@ -193,7 +265,7 @@ func (r *Runtime) HandleInbound(ctx context.Context, m InboundMessage) error {
 	_, err = r.db.EnqueueGatewayOutboundAction(ctx, store.GatewayAction{SourceID: m.SourceID, ThreadID: m.ThreadID, EventID: m.EventID, PeerID: m.PeerID, Operation: op, Payload: payload, IdempotencyKey: m.WireEventID, ExpiresAt: time.Now().Add(10 * time.Minute)})
 	if err == nil {
 		logger.Info("gateway DM reply queued", "operation", op)
-		signal(r.wake)
+		r.wake(m.SourceID)
 	}
 	return err
 }
@@ -239,13 +311,20 @@ func (r *Runtime) send(ctx context.Context, id string) error {
 	if json.Unmarshal(a.Payload, &payload) != nil || payload.ReplyTo.PeerID != a.PeerID {
 		return r.settle(ctx, *a, OutboundResult{Outcome: "not_sent", Code: "INVALID_PAYLOAD"})
 	}
+	if a.Operation == "send_dm_video" {
+		if payload.Video == nil || payload.Video.BVID == "" && payload.Video.AID == "" {
+			return r.settle(ctx, *a, OutboundResult{Outcome: "not_sent", Code: "INVALID_PAYLOAD"})
+		}
+	} else {
+		payload.Video = nil
+	}
 	call, stop := context.WithTimeout(ctx, 15*time.Second)
-	result, err := r.hub.SendDM(call, id, OutboundRequest{ActionID: a.ActionID, IdempotencyKey: a.IdempotencyKey, PeerID: a.PeerID, Text: payload.Text, ReplyTo: payload.ReplyTo, ExpiresAt: a.ExpiresAt})
+	result, err := r.hub.SendDM(call, id, OutboundRequest{ActionID: a.ActionID, IdempotencyKey: a.IdempotencyKey, PeerID: a.PeerID, Text: payload.Text, MediaRef: payload.Video, ReplyTo: payload.ReplyTo, ExpiresAt: a.ExpiresAt})
 	stop()
 	if err != nil && result.Outcome != "not_sent" {
 		result.Outcome = "unknown"
 	}
-	signal(r.wake)
+	r.wake(id)
 	return r.settle(ctx, *a, result)
 }
 
@@ -268,61 +347,4 @@ func (r *Runtime) reconcile(ctx context.Context, id string) error {
 		}
 	}
 	return nil
-}
-
-func (r *Runtime) Run(ctx context.Context) {
-	var wg sync.WaitGroup
-	defer wg.Wait()
-	defer close(r.done)
-	for range 5 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case m := <-r.inbound:
-					if err := r.HandleInbound(ctx, m); err != nil && ctx.Err() == nil {
-						slog.WarnContext(ctx, "平台私信处理失败", "source", m.SourceID)
-					}
-				}
-			}
-		}()
-	}
-	retry := time.NewTicker(2 * time.Second)
-	defer retry.Stop()
-	check := time.NewTicker(30 * time.Second)
-	defer check.Stop()
-	for {
-		reconcile := false
-		select {
-		case <-ctx.Done():
-			return
-		case <-retry.C:
-		case <-r.wake:
-		case <-check.C:
-			reconcile = true
-		case <-r.online:
-			reconcile = true
-		}
-		r.hub.mu.RLock()
-		var ids []string
-		for id, e := range r.hub.sessions {
-			if e.online {
-				ids = append(ids, id)
-			}
-		}
-		r.hub.mu.RUnlock()
-		for _, id := range ids {
-			if reconcile {
-				if err := r.reconcile(ctx, id); err != nil && ctx.Err() == nil {
-					slog.WarnContext(ctx, "平台私信对账失败", "source", id)
-				}
-			}
-			if err := r.send(ctx, id); err != nil && ctx.Err() == nil {
-				slog.WarnContext(ctx, "平台私信发送失败", "source", id)
-			}
-		}
-	}
 }

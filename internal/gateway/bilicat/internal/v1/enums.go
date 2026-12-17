@@ -5,6 +5,7 @@ type Cap string
 const (
 	CapIMReceive     Cap = "im.receive"
 	CapDMText        Cap = "dm.text"
+	CapDMVideo       Cap = "dm.video"
 	CapDMVideoNative Cap = "dm.video.native"
 	CapVideoInspect  Cap = "video.inspect"
 	CapVideoComments Cap = "video.comments"

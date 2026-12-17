@@ -8,7 +8,7 @@ import (
 )
 
 func TestMigrationsPreserveObservabilityAndUniqueVersions(t *testing.T) {
-	if Version != 12 {
+	if Version != 13 {
 		t.Fatal(Version)
 	}
 	seen := map[int]string{}
@@ -28,6 +28,15 @@ func TestMigrationsPreserveObservabilityAndUniqueVersions(t *testing.T) {
 	}
 	if seen[9] != "00009_model_call_observability.sql" || seen[10] != "00010_poke_and_chat_avatars.sql" || seen[11] != "00011_plugin_chat_tools.sql" {
 		t.Fatal(seen)
+	}
+	v13, err := FS.ReadFile(seen[13])
+	if err != nil || seen[13] != "00013_gateway_bindings_and_queues.sql" {
+		t.Fatal(seen, err)
+	}
+	for _, name := range []string{"idx_platform_bindings_ext_active", "idx_platform_bindings_qq_active", "idx_platform_bindings_qq_lookup", "idx_gateway_turns_claim", "idx_gateway_turns_thread_active", "max_concurrent_turns BETWEEN 1 AND 8", "DROP TABLE gateway_turns;", "DROP TABLE platform_identity_bindings;"} {
+		if !strings.Contains(string(v13), name) {
+			t.Fatal(name)
+		}
 	}
 	raw, _ := FS.ReadFile(seen[10])
 	up, down, ok := strings.Cut(string(raw), "-- +goose Down")

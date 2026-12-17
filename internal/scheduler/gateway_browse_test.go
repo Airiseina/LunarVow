@@ -68,7 +68,7 @@ func (f *browseFake) BrowseFeed(ctx context.Context, id string, q gateway.Browse
 		panic("wrong browse request")
 	}
 	f.calls++
-	return gateway.BrowseResult{Items: []gateway.BrowseItem{{ExternalID: "one", Title: "title", Kind: "post", URL: "https://example.com", Author: "friend", PublishedAt: time.Now(), Text: strings.Repeat("文", 6000), Tags: []string{"tag"}, Metrics: map[string]int64{"views": 3}}, {ExternalID: "two", Kind: "video"}}}, nil
+	return gateway.BrowseResult{Items: []gateway.BrowseItem{{ExternalID: "one", Title: "title", Kind: "post", URL: "https://example.com", Author: "friend", PublishedAt: time.Now(), Text: strings.Repeat("文", 6000), Tags: []string{"tag"}, Metrics: map[string]int64{"views": 3}}, {ExternalID: "two", Kind: "video", URL: "https://www.bilibili.com/video/av42"}}}, nil
 }
 func browseRunner(platform string) (*GatewayBrowseRunner, *browseFake) {
 	f := &browseFake{p: store.GatewayPlatform{Platform: platform, Enabled: true, SourceID: "producer", AccountID: "acct", Settings: store.GatewayPlatformSettings{BrowseEnabled: true, BrowseIntervalMinutes: 30, WindowStartHour: 9, WindowEndHour: 23, BrowseItemsPerRun: 2, BrowseOptions: json.RawMessage("{}")}}}
@@ -129,5 +129,23 @@ func TestGatewayBrowseSkipsAndManual(t *testing.T) {
 	f.offline = true
 	if out, err = r.BrowseNow(t.Context(), "id"); err != nil || out.Status != "skipped_offline" || f.calls != 1 {
 		t.Fatal(out, err)
+	}
+}
+
+func (f *browseFake) InspectVideo(ctx context.Context, v gateway.VideoRef) (gateway.InspectEvidence, error) {
+	if v.AID != "42" {
+		panic("wrong selector")
+	}
+	return gateway.InspectEvidence{OfficialSummary: "story", TopComments: []gateway.Comment{{Text: "hot"}}}, nil
+}
+func TestGatewayVideoTextOnly(t *testing.T) {
+	r, f := browseRunner("bilibili")
+	r.Inspector = f
+	if _, err := r.BrowseNow(t.Context(), "id"); err != nil {
+		t.Fatal(err)
+	}
+	video := f.feeds[1]
+	if len(video.Images) != 0 || !strings.Contains(video.Text, "story") || !strings.Contains(video.Text, "hot") {
+		t.Fatal(video)
 	}
 }

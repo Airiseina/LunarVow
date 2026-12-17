@@ -12,6 +12,8 @@ import (
 )
 
 type dmFixture struct {
+	*store.Store
+	Models
 	fakeSession
 	t                       *testing.T
 	state                   store.ChannelSendState
@@ -128,7 +130,7 @@ func TestDMDeliveryAndReconciliation(t *testing.T) {
 			r, f, m := dmTest(t)
 			f.result = OutboundResult{Outcome: tc.outcome, Code: tc.code}
 			r.hub.OnInboundReady(m)
-			if e := r.HandleInbound(t.Context(), <-r.inbound); e != nil {
+			if e := r.chat(t.Context(), m, VideoContext(t.Context(), r.hub, r.models, dmVideos(m)), ""); e != nil {
 				t.Fatal(e)
 			}
 			for _, s := range []string{"同源历史", "公开见闻", "视频摘要", "新消息"} {
@@ -165,7 +167,7 @@ func TestDMBlockedBeforeGeneration(t *testing.T) {
 	for _, st := range []store.ChannelSendState{{PrivacyDenied: true}, {LastBlockSeq: &seq}, {LastConsumedSeq: &seq}, {NotBefore: &later}, {UnresolvedActionID: &seq}} {
 		r, f, m := dmTest(t)
 		f.state = st
-		if e := r.HandleInbound(t.Context(), m); e != nil || f.chatText != "" || f.pending {
+		if e := r.chat(t.Context(), m, "", ""); e != nil || f.chatText != "" || f.pending {
 			t.Fatal(e, st)
 		}
 	}

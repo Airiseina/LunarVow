@@ -3,13 +3,14 @@ import { computed, onMounted, ref } from 'vue'
 import { MessagePlugin, Popconfirm as TPopconfirm, Alert as TAlert } from 'tdesign-vue-next'
 import { gatewayAPI, type GatewayCircuit, type GatewayPlatform, type GatewayRegistration } from '../api'
 import { optionLabel, optionValue } from '../components/pluginSchema'
+import GatewayBindings from './GatewayBindings.vue'
 import GatewayTests from './GatewayTests.vue'
 
 const preset = ref('bilibili')
 const presets = ['bilibili', 'douyin', 'tieba'].map(value => ({ value, label: value }))
 presets.push({ value: 'custom', label: '自定义平台' })
 const known = {
-  'bilicat.v1': ['im.receive', 'dm.text', 'dm.video.native', 'dm.delivery', 'dm.verify', 'video.inspect', 'video.comments', 'video.danmaku', 'relation', 'browse_feed', 'admin.reset'],
+  'bilicat.v1': ['im.receive', 'dm.text', 'dm.video', 'dm.video.native', 'dm.delivery', 'dm.verify', 'video.inspect', 'video.comments', 'video.danmaku', 'relation', 'browse_feed', 'admin.reset'],
   'channel.v1': ['im.receive', 'im.send_text', 'im.get_delivery', 'content.inspect', 'content.browse', 'admin.reset_circuit'],
 }
 const numeric = [
@@ -148,7 +149,8 @@ function warning(p: GatewayPlatform) { return p.health_json?.circuits?.some(c =>
 const capabilities: Record<string, [string, string]> = {
   'im.receive': ['接收私信', '接收客户端转发的新消息'],
   'dm.text': ['发送私信', '向对话方发送文字回复'],
-  'dm.video.native': ['分享视频', '发送原生视频卡片'],
+  'dm.video': ['分享视频', '发送原生视频卡片'],
+  'dm.video.native': ['分享视频（旧版）', '兼容旧版客户端'],
   'dm.delivery': ['发送对账', '查询私信送达结果'],
   'dm.verify': ['回复复核', '核对会话中实际发送的回复'],
   'video.inspect': ['视频内容取证', '读取视频详情和内容摘要'],
@@ -195,6 +197,7 @@ onMounted(load)
     <h2>还没有接入平台</h2><p class="muted">新增平台后，将一次性 Token 配置到对应客户端。</p>
   </section>
 
+  <GatewayBindings v-if="rows.length" :platforms="rows.map(r=>r.p)" />
   <div class="platforms">
     <article v-for="row in rows" :key="row.p.id" class="card platform">
       <div class="actions">

@@ -205,7 +205,15 @@ func (s *gatewayAdminSession) GetDelivery(_ context.Context, id, key string) (ga
 func TestGatewayDiagnosticsHTTP(t *testing.T) {
 	f := &gatewayFixture{p: store.GatewayPlatform{SourceID: "source", Platform: "bilibili", Protocol: "bilicat.v1", TokenHash: "secret", Settings: store.GatewayPlatformSettings{DMReplyMaxChars: 2}}}
 	hub := gateway.NewHub(nil)
-	h := NewHTTP(app.StatusService{}, "admin", "test-password", slog.Default(), Options{Gateway: &GatewayAdmin{Store: f, Hub: hub}})
+	h := NewHTTP(app.StatusService{}, "admin", "test-password", slog.Default(), Options{Gateway: &GatewayAdmin{Store: f, Hub: hub, SendQQVideo: func(ctx context.Context, source, actor string, v gateway.VideoRef, note, key string) error {
+		if actor != "88888" {
+			return gateway.ErrVideoBinding
+		}
+		if source != "source" || v.AID != "42" || key == "" {
+			t.Fatal(source, v, key)
+		}
+		return nil
+	}}})
 	const base = "/api/admin/gateway/platforms/registry/"
 	csrf := ""
 	request := func(method, path, body string, want int) string {
@@ -288,6 +296,13 @@ func TestGatewayDiagnosticsHTTP(t *testing.T) {
 	post("relation", tests[4].body, 504)
 	s.failure = errors.New("secret")
 	post("health", "{}", 502)
+	post("send-video", `{"channel":"client","video":{"aid":"42"},"peer_id":"1","reply_to":{"seq":"2","msg_key":"3","occurred_at":"2026-12-16T01:02:03Z"}}`, 200)
+	if s.sent.MediaRef == nil || s.sent.MediaRef.AID != "42" {
+		t.Fatal(s.sent)
+	}
+	post("send-video", `{"channel":"client","video":{"aid":"42"},"peer_id":"1"}`, 400)
+	post("send-video", `{"channel":"qq","video":{"aid":"42"},"qq_actor_id":"88888"}`, 200)
+	post("send-video", `{"channel":"qq","video":{"aid":"42"},"qq_actor_id":"77777"}`, 400)
 	s.failure = gateway.ErrUnsupported
 	post("health", "{}", 200)
 	f.p.Protocol = "channel.v1"

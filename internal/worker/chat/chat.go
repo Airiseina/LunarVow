@@ -23,6 +23,7 @@ import (
 )
 
 type Worker struct {
+	ForwardVideo func(context.Context, *store.Turn, []model.Message, bool) string
 	VideoContext func(context.Context, qq.Message) string
 	Gateway      *model.Gateway
 	Policy       qq.Policy
@@ -141,13 +142,33 @@ func (w Worker) Run(ctx context.Context, ledger turnLedger, t *store.Turn) {
 	case len(input) == 0:
 		code = "empty_input"
 	default:
+		canShare := w.ForwardVideo != nil && !t.Proactive && t.Message.Kind == "dm"
+		if canShare && active(run) {
+			if input[0].Context != nil {
+				input[0].Context.CanShareVideo = true
+			}
+			text = w.ForwardVideo(run, t, input, false)
+			if text != "" {
+				break
+			}
+		}
+		videoTurn := false
 		if w.VideoContext != nil && (!t.Proactive || t.EventKind == "qq_message") {
 			if video := w.VideoContext(run, t.Message); video != "" {
+				videoTurn = true
 				input = append(input, model.Message{Role: "user", Kind: "context", Text: video})
 			}
 		}
-		input = w.withImages(run, ledger, t, input, active)
+		if !videoTurn {
+			input = w.withImages(run, ledger, t, input, active)
+		}
 		text, err = w.Gateway.Chat(run, t.ID, input, active)
+		if canShare && err == nil && model.VideoShareIntent(text) {
+			text = ""
+			if active(run) {
+				text = w.ForwardVideo(run, t, input, true)
+			}
+		}
 		code = model.Code(err)
 		if err == nil && text != "" && t.Proactive && t.ScheduleKind != "reminder" && w.RSI.ProactiveGate(run) {
 			// Preserve enough of the turn's deadline to send the existing draft

@@ -1,5 +1,7 @@
 # 变更记录
 
+- 网关私信新增持久队列、平台独立发送与绑定申请。迁移至 00013 后，消息路由可通过 LUNARVOW_ROUTER_PROVIDER 和 LUNARVOW_ROUTER_MODEL 独立配置，默认跟随摘要。
+
 - 2026-12-17：多平台网关新增功能测试页、最近收发记录回填与实时健康探测，支持视频取证和摘要、热评、弹幕、关系查询、私信复核、测试发送与送达对账。无需新增迁移。
 
 - 2026-12-16：阶段五多平台聚合网关，升级须执行迁移 `00012_multi_platform_gateway.sql`。新增 `internal/gateway` Hub、`bilicat.v1` 与 `channel.v1`，支持同源私信收发、QQ OneBot `json` 卡片解析和经 `SubmitDigest` 调用 `SummarizeVideo`。各平台由 `gateway_browse` 独立巡航，见闻可按来源筛选。新增 `/api/admin/gateway/*` 与 `GatewayView.vue` 管理凭据、授权、频率及熔断。
