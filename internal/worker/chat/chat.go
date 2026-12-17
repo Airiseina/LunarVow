@@ -172,6 +172,11 @@ func (w Worker) Run(ctx context.Context, ledger turnLedger, t *store.Turn) {
 		text = "提醒一下：" + t.ScheduleSummary
 		code = ""
 	}
+	if t.Proactive && t.Message.Kind == "group" && t.EventKind == "qq_message" && text != "" && w.Gateway != nil {
+		if reader, ok := ledger.(groupFreshnessStore); ok && staleDraft(run, reader, t, text, w.Gateway.GroupDraftStale) {
+			text = ""
+		}
+	}
 	stop()
 	<-watchDone
 	db, cancel = context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
@@ -413,4 +418,31 @@ func annotateImages(text string, labels []string) string {
 		out.WriteString(" " + label)
 	}
 	return out.String()
+}
+
+type groupFreshnessStore interface {
+	NewGroupMessages(context.Context, *store.Turn) (string, error)
+	MarkGroupStale(context.Context, *store.Turn) error
+}
+
+func staleDraft(ctx context.Context, s groupFreshnessStore, t *store.Turn, text string, check func(context.Context, string, string, string) (bool, error)) bool {
+	timeout := 8 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, time.Until(deadline)-2*time.Second)
+	}
+	if timeout <= 0 {
+		return false
+	}
+	call, stop := context.WithTimeout(ctx, timeout)
+	defer stop()
+	recent, err := s.NewGroupMessages(call, t)
+	if err != nil || recent == "" {
+		return false
+	}
+	stale, err := check(call, t.Message.Text, text, recent)
+	if err != nil || !stale {
+		return false
+	}
+	_ = s.MarkGroupStale(ctx, t)
+	return true
 }

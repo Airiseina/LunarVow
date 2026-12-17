@@ -29,7 +29,7 @@ func TestGroupOpeningWeatherOnlyForWeatherAngleAndSingleStateLines(t *testing.T)
 	now := time.Now()
 	for _, angle := range []string{"life_feed", "mood_life", "group_care", "weather_time"} {
 		state := s.groupOpeningState(t.Context(), angle, "杭州", now, "此刻状态：刚刷到新鲜事", "已完成 set_qq_avatar：新头像")
-		for _, line := range []string{"此刻状态：", "北京时间段：", "节气约在", "已完成 set_qq_avatar"} {
+		for _, line := range []string{"此刻状态：", "已完成 set_qq_avatar"} {
 			if strings.Count(state, line) != 1 {
 				t.Fatal("repeated or missing state line", angle, line, state)
 			}
@@ -58,20 +58,15 @@ func TestScheduledGroupRelationshipUsesGroupOnlyWithoutHuman(t *testing.T) {
 		}
 	}
 }
-func TestOpeningAnglesRotateAndFallback(t *testing.T) {
-	for _, hasFeed := range []bool{false, true} {
-		for _, last := range []string{"", "mood_life", "group_care", "weather_time", "life_feed"} {
-			seen := map[string]bool{}
-			for i := 0; i < 12; i++ {
-				angle := chooseOpenAngle(last, hasFeed, func(n int) int { return i % n })
-				if angle == last || !hasFeed && angle == "life_feed" {
-					t.Fatal(angle, last, hasFeed)
-				}
-				seen[angle] = true
-			}
-			if hasFeed && last == "" && len(seen) != 4 {
-				t.Fatal(seen)
-			}
+func TestOpeningAnglesRequireMaterial(t *testing.T) {
+	if chooseOpenAngle("", false, false, false, false) != "" || chooseOpenAngle("", true, true, true, true) != "life_feed" || chooseOpenAngle("life_feed", true, false, true, false) != "group_care" {
+		t.Fatal("opening priority")
+	}
+	a, b, c, d := moodBaseline(time.Now())
+	for h := range 24 {
+		w, x, y, z := moodBaseline(time.Now().Add(time.Duration(h) * time.Hour))
+		if a != w || b != x || c != y || d != z {
+			t.Fatal("circadian mood")
 		}
 	}
 }

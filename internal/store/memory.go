@@ -11,7 +11,11 @@ import (
 	"lunarvow/internal/trace"
 )
 
-type AccessScope struct{ Source, Thread, Actor, Kind, Group, Event string }
+type AccessScope struct {
+	Source, Thread, Actor, Kind, Group, Event string
+	current                                   string
+	opener                                    bool
+}
 
 // All long-term memory entry points require both the original admission decision
 // and current eligibility. Later increases never promote old conversations.

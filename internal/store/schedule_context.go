@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/jackc/pgx/v5"
-	"lunarvow/internal/calendar"
+
 	"lunarvow/internal/model"
 	"lunarvow/internal/prompt"
 	"strings"
@@ -86,33 +86,22 @@ func (s *QQStore) scheduledContext(ctx context.Context, t *Turn) ([]model.Messag
 		}
 	}
 	if angle == "group_care" {
-		rows, e := s.Pool.Query(ctx, `SELECT fact_key,full_body FROM memory_fact_contents m WHERE m.source_id=$1 AND m.active AND m.external_allowed AND m.visibility_level='chat_shareable' AND m.thread_id=$2 AND m.visibility='GROUP_ONLY' AND `+admittedMemoryFact+` AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=m.source_event_id) AND EXISTS(SELECT FROM qq_relations r WHERE r.source_id=m.source_id AND r.actor_id=m.subject AND r.score>=60) ORDER BY m.valid_from DESC LIMIT 3`, s.SourceID, t.Thread)
+		var topic string
+		e := s.Pool.QueryRow(ctx, `SELECT fact_key||'：'||full_body `+freshGroupCare+` AND m.id=(SELECT open_memory_id FROM events WHERE id=$3)`, s.SourceID, t.Thread, t.Event).Scan(&topic)
+		if errors.Is(e, pgx.ErrNoRows) {
+			return nil, nil
+		}
 		if e != nil {
 			return nil, e
 		}
-		var topics []string
-		for rows.Next() {
-			var key, body string
-			if e = rows.Scan(&key, &body); e != nil {
-				rows.Close()
-				return nil, e
-			}
-			topics = append(topics, key+"："+body)
-		}
-		rows.Close()
-		if e = rows.Err(); e != nil {
-			return nil, e
-		}
-		if len(topics) > 0 {
-			input = append(input, model.Message{Role: "user", Kind: "context", Text: prompt.Background("group_public_topics", "group_recent", "untrusted", strings.Join(topics, "\n"))})
-		}
+		input = append(input, model.Message{Role: "user", Kind: "context", Text: prompt.Background("group_public_topics", "group_recent", "untrusted", topic)})
 	}
 
 	return input, nil
 }
 
 func (s *QQStore) groupOpeningState(ctx context.Context, angle, city string, now time.Time, mood, activity string) string {
-	timing := calendar.LifeRhythm(now)
+	timing := ""
 	if angle == "weather_time" {
 		timing = s.Weather.Context(ctx, city, now)
 	}
@@ -131,7 +120,7 @@ func (s *QQStore) scheduledGroupBackground(ctx context.Context, t *Turn) (string
  left(coalesce(c.text_body,q.text_body),300) AS body
  FROM events e JOIN threads th ON th.id=e.thread_id AND th.kind='group'
  JOIN qq_messages q ON q.event_id=e.id LEFT JOIN conversation_messages_cold c ON c.event_id=e.id
- WHERE e.source_id=$1 AND e.thread_id=$2 AND e.kind='qq_message' AND e.seq<$3 AND e.received_at>=now()-interval '48 hours' AND NOT q.anonymous AND NOT EXISTS(SELECT FROM qq_relations r WHERE r.source_id=e.source_id AND r.actor_id=e.actor_id AND r.score<0)
+ WHERE e.source_id=$1 AND e.thread_id=$2 AND e.kind='qq_message' AND e.seq<$3 AND e.received_at>=now()-interval '24 hours' AND NOT q.anonymous AND NOT EXISTS(SELECT FROM qq_relations r WHERE r.source_id=e.source_id AND r.actor_id=e.actor_id AND r.score<0)
  AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id)
  UNION ALL
  SELECT a.id::text,coalesce(anchor.created_at,o.created_at),tr.input_watermark,1,'机器人',
@@ -142,7 +131,7 @@ func (s *QQStore) scheduledGroupBackground(ctx context.Context, t *Turn) (string
  JOIN events e ON e.id=tr.input_event_id JOIN actions a ON a.turn_id=tr.id
  JOIN outbox o ON o.action_id=a.id LEFT JOIN conversation_replies_cold c ON c.action_id=a.id
  LEFT JOIN message_anchors anchor ON anchor.source_id=e.source_id AND anchor.thread_id=e.thread_id AND anchor.platform_message_id=o.platform_message_id
- WHERE e.source_id=$1 AND tr.thread_id=$2 AND tr.input_watermark<$3 AND o.status='confirmed' AND coalesce(anchor.created_at,o.created_at)>=now()-interval '48 hours'
+ WHERE e.source_id=$1 AND tr.thread_id=$2 AND tr.input_watermark<$3 AND o.status='confirmed' AND coalesce(anchor.created_at,o.created_at)>=now()-interval '24 hours'
  AND NOT EXISTS(SELECT FROM events hidden JOIN memory_hidden_events h ON h.event_id=hidden.id
  WHERE hidden.thread_id=tr.thread_id AND hidden.seq BETWEEN e.seq AND tr.input_watermark)
  ), recent AS (
@@ -202,3 +191,7 @@ func lifeFeedContext(title, link, summary, impression string) string {
 	}
 	return text + "\n摘要：" + summary + "\n感想：" + impression
 }
+
+const freshGroupCare = `FROM memory_fact_contents m WHERE m.source_id=$1 AND m.active AND m.external_allowed AND m.visibility_level='chat_shareable' AND m.thread_id=$2 AND m.visibility='GROUP_ONLY' AND ` + admittedMemoryFact + ` AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=m.source_event_id) AND EXISTS(SELECT FROM qq_relations r WHERE r.source_id=m.source_id AND r.actor_id=m.subject AND r.score>=60)
+ AND m.valid_from>=now()-interval '24 hours'
+ AND NOT EXISTS(SELECT FROM proactive_memory_mentions x WHERE x.thread_id=m.thread_id AND x.topic_key=m.fact_key AND x.mentioned_at>now()-interval '72 hours')`

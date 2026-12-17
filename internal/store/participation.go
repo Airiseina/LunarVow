@@ -217,25 +217,17 @@ func (s *QQStore) NextGroupInspection(ctx context.Context, p qq.Policy) (time.Du
 		}
 	}
 	var millis int
-	err = s.Pool.QueryRow(ctx, `SELECT least(10000,greatest(250,coalesce(extract(epoch FROM(min(CASE WHEN g.active_until IS NOT NULL THEN least(g.active_until,coalesce((SELECT min(e.received_at)+$4*interval '1 second' FROM qq_group_queue q JOIN events e ON e.id=q.event_id WHERE q.thread_id=t.id AND q.seq>g.checked_through),g.active_until)) ELSE g.next_check_at END)-clock_timestamp()))*1000,10000)))::int FROM qq_group_activity g JOIN threads t ON t.id=g.thread_id WHERE t.logical_key='qq:'||$1||':group:'||t.group_id AND ($2='' OR t.group_id=$2) AND NOT(t.group_id=ANY($3::text[])) AND `+familiarGroup, s.Account, p.TrialGroup, disabled, cfg.DebounceSec).Scan(&millis)
+	err = s.Pool.QueryRow(ctx, `SELECT least(10000,greatest(250,coalesce(extract(epoch FROM(min(CASE WHEN g.active_until IS NOT NULL THEN least(g.active_until,coalesce((SELECT least(max(e.received_at)+$4*interval '1 second',min(e.received_at)+$5*interval '1 second') FROM qq_group_queue q JOIN events e ON e.id=q.event_id WHERE q.thread_id=t.id AND q.seq>g.checked_through),g.active_until)) ELSE g.next_check_at END)-clock_timestamp()))*1000,10000)))::int FROM qq_group_activity g JOIN threads t ON t.id=g.thread_id WHERE t.logical_key='qq:'||$1||':group:'||t.group_id AND ($2='' OR t.group_id=$2) AND NOT(t.group_id=ANY($3::text[])) AND `+familiarGroup, s.Account, p.TrialGroup, disabled, cfg.DebounceSec, cfg.AdaptiveDebounceMaxSec).Scan(&millis)
 	return time.Duration(millis) * time.Millisecond, err
 }
 func (s *QQStore) ScheduleParticipation(ctx context.Context, p qq.Policy, manual ...bool) error {
-	tx, err := s.Pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	var locked bool
-	if err = tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1,602)) AND EXISTS(SELECT FROM sources WHERE id=$1::uuid AND enabled)`, s.SourceID).Scan(&locked); err != nil || !locked {
-		return err
-	}
-	cfg, err := readRhythm(ctx, tx)
+	cfg, err := readRhythm(ctx, s.Pool)
 	if err != nil {
 		return err
 	}
 	force := len(manual) > 0 && manual[0]
-	rows, err := tx.Query(ctx, `SELECT t.group_id FROM qq_group_activity g JOIN threads t ON t.id=g.thread_id WHERE t.logical_key='qq:'||$1||':group:'||t.group_id AND ($2='' OR t.group_id=$2) AND `+familiarGroup+` AND ($3 OR g.active_until IS NOT NULL OR g.next_check_at<=now()) ORDER BY g.next_check_at,t.id LIMIT 32`, s.Account, p.TrialGroup, force)
+	rows, err := s.Pool.Query(ctx, `SELECT t.group_id FROM qq_group_activity g JOIN threads t ON t.id=g.thread_id WHERE t.logical_key='qq:'||$1||':group:'||t.group_id AND ($2='' OR t.group_id=$2) AND `+familiarGroup+` AND EXISTS(SELECT FROM sources WHERE id=$4 AND enabled)
+ AND ($3 OR g.active_until<=now() OR g.active_until IS NULL AND g.next_check_at<=now() OR EXISTS(SELECT FROM qq_group_queue x WHERE x.thread_id=t.id AND x.seq>g.checked_through) AND g.active_until>now()) ORDER BY g.next_check_at,t.id LIMIT 32`, s.Account, p.TrialGroup, force, s.SourceID)
 	if err != nil {
 		return err
 	}
@@ -243,14 +235,21 @@ func (s *QQStore) ScheduleParticipation(ctx context.Context, p qq.Policy, manual
 	if err != nil {
 		return err
 	}
+	results := make(chan error, len(groups))
+	count := 0
 	for _, group := range groups {
 		if p.CanSend("group", group) {
-			if err = s.inspectGroup(ctx, tx, group, cfg, force); err != nil {
-				return err
-			}
+			count++
+			go func() { results <- s.runGroupBatch(ctx, group, cfg, force) }()
 		}
 	}
-	return tx.Commit(ctx)
+	var first error
+	for range count {
+		if e := <-results; e != nil && first == nil {
+			first = e
+		}
+	}
+	return first
 }
 
 // Apply the same test when choosing a question and when revalidating its reply.

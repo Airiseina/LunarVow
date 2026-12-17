@@ -38,7 +38,7 @@ func TestDynamicStyleContextStaysSmallAndRelevant(t *testing.T) {
 }
 
 func TestDecayMoodHalfLife(t *testing.T) {
-	now := time.Date(2026, 12, 8, 8, 0, 0, 0, time.UTC) // 16:00 CST (baseline valence=0.25, energy=0.70, snark=0.52)
+	now := time.Date(2026, 12, 8, 8, 0, 0, 0, time.UTC)
 	initial := MoodState{
 		Label:           "有点无语、懒得哄人",
 		Valence:         -0.75,
@@ -49,14 +49,15 @@ func TestDecayMoodHalfLife(t *testing.T) {
 		UpdatedAt:       now.Add(-2 * time.Hour), // exactly 1 half-life
 	}
 	decayed := DecayMood(initial, now)
-	if math.Abs(decayed.Valence-(-0.25)) > 0.01 {
-		t.Fatalf("expected valence ~ -0.25 after 1 half-life, got %.4f", decayed.Valence)
+	_, v, e, s := moodBaseline(now)
+	if math.Abs(decayed.Valence-(initial.Valence+v)/2) > 0.01 {
+		t.Fatalf("expected midpoint valence after 1 half-life, got %.4f", decayed.Valence)
 	}
-	if math.Abs(decayed.Energy-0.50) > 0.01 {
-		t.Fatalf("expected energy ~ 0.50 after 1 half-life, got %.4f", decayed.Energy)
+	if math.Abs(decayed.Energy-(initial.Energy+e)/2) > 0.01 {
+		t.Fatalf("expected midpoint energy after 1 half-life, got %.4f", decayed.Energy)
 	}
-	if math.Abs(decayed.Snark-0.72) > 0.01 {
-		t.Fatalf("expected snark ~ 0.72 after 1 half-life, got %.4f", decayed.Snark)
+	if math.Abs(decayed.Snark-(initial.Snark+s)/2) > 0.01 {
+		t.Fatalf("expected midpoint snark after 1 half-life, got %.4f", decayed.Snark)
 	}
 	if decayed.Reason != "刚被刷屏吵到" {
 		t.Fatalf("expected fresh reason kept at 0.5 factor, got %q", decayed.Reason)

@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"lunarvow/internal/calendar"
+	"lunarvow/internal/model"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/redline"
 	"lunarvow/internal/storage"
@@ -24,6 +25,8 @@ import (
 )
 
 type QQStore struct {
+	JudgeGroup        func(context.Context, string, []string) (model.GroupDecision, error)
+	GroupImage        func(context.Context, qq.Segment) (string, error)
 	Pool              *pgxpool.Pool
 	SourceID, Account string
 	AdminID           string
@@ -353,6 +356,9 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 			}
 		} else if in != nil {
 			if m.Kind == "group" && m.Mentioned {
+				if _, err = tx.Exec(ctx, `UPDATE qq_group_activity SET ignored_streak=0,last_proactive_reply_at=NULL WHERE thread_id=$1`, thread); err != nil {
+					return false, err
+				}
 				if _, err = tx.Exec(ctx, `UPDATE events SET chat_pending=false WHERE thread_id=$1
 				    AND chat_pending AND qq_observed AND seq<$2`, thread, seq); err != nil {
 					return false, err
@@ -683,6 +689,9 @@ func (s *QQStore) Finish(ctx context.Context, action string, fence int64, state,
 		if _, err = tx.Exec(ctx, `SELECT id FROM threads WHERE id=$1 FOR UPDATE`, thread); err != nil {
 			return err
 		}
+		if _, err = tx.Exec(ctx, `UPDATE qq_group_activity g SET last_proactive_reply_at=now() FROM actions a WHERE a.id=$1 AND a.thread_id=g.thread_id AND a.qq_proactive='group'`, action); err != nil {
+			return err
+		}
 		if err = s.recordFeedDelivery(ctx, tx, action); err != nil {
 			return err
 		}
@@ -865,6 +874,12 @@ func (s *QQStore) recordFeedDelivery(ctx context.Context, tx pgx.Tx, action stri
  LEFT JOIN bot_schedules b ON b.fired_event_id=e.id AND b.kind='external_event'
  WHERE a.id=$1 AND e.source_id=$2 AND ((e.kind='qq_group_open' AND e.open_feed_id IS NOT NULL) OR b.feed_id IS NOT NULL)
  ON CONFLICT DO NOTHING`, action, s.SourceID)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO proactive_memory_mentions(thread_id,topic_key)
+ SELECT e.thread_id,m.fact_key FROM actions a JOIN events e ON e.id=a.event_id JOIN user_memories m ON m.id=e.open_memory_id WHERE a.id=$1 AND e.open_angle='group_care'
+ ON CONFLICT(thread_id,topic_key) DO UPDATE SET mentioned_at=now()`, action)
 	if err != nil {
 		return err
 	}

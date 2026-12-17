@@ -28,20 +28,30 @@ func (s *QQStore) DeliveryReplyTarget(ctx context.Context, d *QQDelivery) (strin
 	if d.EventID == "" || d.ScheduleKind != "" || (d.Kind != "dm" && d.Kind != "group") || d.Proactive == "dm" {
 		return "", nil
 	}
-	var id, kind string
+	var id, kind, action string
 	var total, other int
-	err := s.Pool.QueryRow(ctx, `SELECT q.platform_message_id,e.kind,
+	err := s.Pool.QueryRow(ctx, `SELECT q.platform_message_id,e.kind,e.qq_participation_action,
  (SELECT count(*) FROM events n WHERE n.thread_id=$2 AND n.kind='qq_message' AND n.seq>coalesce((SELECT input_watermark FROM turns WHERE id=NULLIF($3,'')::uuid),e.seq)),
  (SELECT count(*) FROM events n WHERE n.thread_id=$2 AND n.kind='qq_message' AND n.seq>coalesce((SELECT input_watermark FROM turns WHERE id=NULLIF($3,'')::uuid),e.seq) AND n.actor_id<>e.actor_id)
- FROM events e JOIN qq_messages q ON q.event_id=e.id WHERE e.id=$1 AND e.thread_id=$2 AND e.source_id=$4`, d.EventID, d.ThreadID, d.TurnID, s.SourceID).Scan(&id, &kind, &total, &other)
+ FROM events e JOIN qq_messages q ON q.event_id=e.id WHERE e.id=$1 AND e.thread_id=$2 AND e.source_id=$4`, d.EventID, d.ThreadID, d.TurnID, s.SourceID).Scan(&id, &kind, &action, &total, &other)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
 	}
-	if kind == "qq_message" && qq.ID(id).ValidMessage() && (total >= 2 || d.Kind == "group" && other >= 1) {
+	if kind == "qq_message" && qq.ID(id).ValidMessage() && quoteParticipation(action, total, other, d.Kind == "group") {
 		return id, nil
 	}
 	return "", nil
+}
+
+func quoteParticipation(action string, total, other int, group bool) bool {
+	switch action {
+	case "chime_in_group", "sticker_only":
+		return false
+	case "reply_message":
+		return true
+	}
+	return total >= 2 || group && other >= 1
 }

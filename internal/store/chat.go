@@ -13,12 +13,14 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"lunarvow/internal/model"
+	"lunarvow/internal/prompt"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/task"
 	"lunarvow/internal/worker/sticker"
 )
 
 type Turn struct {
+	ParticipationAction, ParticipationAngle  string
 	EventIDs                                 []string
 	ID, Thread, Event                        string
 	Message                                  qq.Message
@@ -70,9 +72,9 @@ func (s *QQStore) ClaimTurn(ctx context.Context, worker string, allowProactive .
         COALESCE(p.topic_id::text,''),COALESCE(p.quoted_event_id::text,''),COALESCE(p.quoted_action_id::text,''),
         (p.qq_observed OR p.kind IN ('qq_dm_open','qq_group_open','qq_schedule_fire')), coalesce(k.id,0),coalesce(k.input_revision,0),w.external_result::jsonb,
         CASE WHEN p.kind IN ('qq_dm_open','qq_group_open','qq_schedule_fire') THEN p.proactive_until WHEN k.id IS NOT NULL THEN k.deadline_at WHEN t.kind='group' THEN COALESCE(p.qq_selected_at,p.received_at)+
-          CASE WHEN p.qq_observed THEN interval '120 seconds' ELSE interval '180 seconds' END END,p.qq_participation_score,p.qq_participation_detail,p.kind
+          CASE WHEN p.qq_observed THEN interval '120 seconds' ELSE interval '180 seconds' END END,p.qq_participation_score,p.qq_participation_detail,p.kind,p.qq_participation_action,p.qq_participation_angle
         FROM threads t JOIN LATERAL(
-          SELECT e.id,e.actor_id,e.seq,e.received_at,m.topic_id,m.quoted_event_id,m.quoted_action_id,e.qq_observed,e.qq_selected_at,e.kind,e.proactive_until,e.qq_participation_score,e.qq_participation_detail
+          SELECT e.id,e.actor_id,e.seq,e.received_at,m.topic_id,m.quoted_event_id,m.quoted_action_id,e.qq_observed,e.qq_selected_at,e.kind,e.proactive_until,e.qq_participation_score,e.qq_participation_detail,e.qq_participation_action,e.qq_participation_angle
           FROM events e LEFT JOIN qq_topic_members m ON m.event_id=e.id
           WHERE e.source_id=$1 AND e.thread_id=t.id AND e.chat_pending AND ($2 OR (NOT e.qq_observed AND e.kind NOT IN ('qq_dm_open','qq_group_open','qq_schedule_fire')))
           ORDER BY (e.qq_observed OR e.kind IN ('qq_dm_open','qq_group_open','qq_schedule_fire')),e.seq LIMIT 1
@@ -86,7 +88,7 @@ func (s *QQStore) ClaimTurn(ctx context.Context, worker string, allowProactive .
         AND EXISTS(SELECT 1 FROM sources WHERE id=$1 AND enabled)
         ORDER BY (p.qq_observed OR p.kind IN ('qq_dm_open','qq_group_open','qq_schedule_fire')),p.received_at,t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED`, s.SourceID, background).
 		Scan(&t.Thread, &t.Message.ThreadKey, &t.Message.Kind, &t.Message.Group, &t.Event, &firstActor, &t.Watermark,
-			&t.received, &t.topic.topicID, &t.topic.eventID, &t.topic.actionID, &t.Proactive, &t.lookupID, &t.lookupRevision, &evidence, &t.Deadline, &t.ParticipationScore, &t.ParticipationDetail, &t.EventKind)
+			&t.received, &t.topic.topicID, &t.topic.eventID, &t.topic.actionID, &t.Proactive, &t.lookupID, &t.lookupRevision, &evidence, &t.Deadline, &t.ParticipationScore, &t.ParticipationDetail, &t.EventKind, &t.ParticipationAction, &t.ParticipationAngle)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, tx.Commit(ctx)
 	}
@@ -161,11 +163,11 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 	limit := 16
 	if t.Message.Kind == "dm" {
 		limit = 20
-		cutoff = time.Unix(0, 0)
+		cutoff = t.received.Add(-6 * time.Hour)
 	}
 	opener := t.Proactive && t.Message.Kind == "dm"
 	if opener {
-		cutoff = t.received.AddDate(0, -1, 0)
+		cutoff = t.received.Add(-24 * time.Hour)
 	}
 	if coldBefore > 0 || opener {
 		limit = 6
@@ -249,9 +251,8 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
             THEN topic_id=NULLIF($6,'')::uuid AND (seq<$10 OR quoted)
               AND EXISTS(SELECT 1 FROM events e WHERE e.id=marked.event_id AND `+eligibleMemoryEvent+`)
             ELSE event_id=$5 OR received_at>=$7 OR event_id IN (SELECT event_id FROM topology) END
-          ORDER BY (NOT $4 AND $10=0 AND NOT $12) DESC,
+          ORDER BY (event_id=$5) DESC,(event_id IN (SELECT event_id FROM topology)) DESC,
  CASE WHEN NOT $4 AND $10=0 AND NOT $12 THEN seq END DESC,
- (event_id=$5) DESC,(event_id IN (SELECT event_id FROM topology)) DESC,
  (event_id IN (SELECT id FROM social)) DESC,
  (EXISTS(SELECT FROM events e WHERE e.id=marked.event_id AND e.actor_id=$14 AND e.received_at>=$15::timestamptz-interval '120 seconds')) DESC,
  (0.35*CASE WHEN topic_id=NULLIF($6,'')::uuid THEN 1 ELSE 0 END+
@@ -300,7 +301,9 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 	rows.Close()
 	ids := []string{}
 	for _, c := range candidates {
-		ids = append(ids, c.m.EventID)
+		if !opener {
+			ids = append(ids, c.m.EventID)
+		}
 	}
 	social, err := loadSocialContext(ctx, s.Pool, s.SourceID, t.Thread, s.Account, ids, t.GroupNames)
 	if err != nil {
@@ -309,6 +312,10 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 	filtered := candidates[:0]
 	for _, c := range candidates {
 		if t.Message.Kind == "group" && !mainGroupCandidate(t.Proactive, c.trigger, c.quoted, c.hard, c.sameTopic, c.sameActor) {
+			continue
+		}
+		if opener {
+			filtered = append(filtered, c)
 			continue
 		}
 		meta := social[c.m.EventID]
@@ -378,6 +385,11 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 		}
 		remaining -= len(m.Text)
 		m.Kind = "dialogue"
+		if opener {
+			m.Kind = "context"
+			m.Text = prompt.Background("recent_dm", "history", "untrusted", "仅供避免重复，禁止接续或回复："+m.Role+" "+m.Text)
+			m.Role = "user"
+		}
 		window.messages = append(window.messages, m)
 		window.trajectories = append(window.trajectories, DiagnosticTrajectory{Role: m.Role, Speaker: m.Speaker, Body: trajectoryBody(m.OriginalText, 240), ReceivedAt: m.Timestamp, Track: "main", TopicID: c.topic, InTopology: c.hard})
 		window.firstSeq = c.seq
@@ -394,7 +406,7 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 		window.trajectories[i], window.trajectories[j] = window.trajectories[j], window.trajectories[i]
 	}
 
-	if t.Message.Kind == "dm" && len(window.messages) > 0 {
+	if t.Message.Kind == "dm" && !opener && len(window.messages) > 0 {
 		now := time.Now()
 		if !window.messages[0].Timestamp.IsZero() {
 			window.messages[0].Text = historyTimeAnchor(window.messages[0].Timestamp, now) + "\n" + window.messages[0].Text
@@ -490,8 +502,7 @@ func (s *QQStore) TurnRunning(ctx context.Context, t *Turn) bool {
 	return err == nil && running
 }
 func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p qq.Policy) error {
-	text, wantPoke := qq.ExtractPokeIntent(text)
-	text, stickerQuery := sticker.ExtractIntent(text)
+	text, wantPoke, stickerQuery := participationIntent(t.ParticipationAction, t.ParticipationAngle, text)
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -618,4 +629,24 @@ func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p 
 		enqueued = true
 	}
 	return commit()
+}
+
+func participationIntent(action, angle, text string) (string, bool, string) {
+	text, poke := qq.ExtractPokeIntent(text)
+	text, query := sticker.ExtractIntent(text)
+	switch action {
+	case "sticker_only":
+		if query == "" {
+			if _, intent, ok := strings.Cut(angle, "表情意图："); ok {
+				query = strings.TrimSpace(intent)
+			}
+		}
+		if query != "" {
+			return "", false, query
+		}
+		return text, false, ""
+	case "poke_and_reply":
+		poke = text != ""
+	}
+	return text, poke, query
 }

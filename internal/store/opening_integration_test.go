@@ -49,8 +49,8 @@ func openingEvent(t *testing.T, s *QQStore, thread, kind, angle string, feed *in
 	t.Helper()
 	tr := &Turn{Thread: thread, EventKind: kind, Message: qq.Message{Kind: "group", Group: "30001", Actor: s.Account}}
 	e := s.Pool.QueryRow(t.Context(), `WITH p AS(UPDATE threads SET next_seq=next_seq+1 WHERE id=$2 RETURNING next_seq-1 seq)
- INSERT INTO events(source_id,thread_id,seq,actor_id,dedup_key,kind,open_angle,open_feed_id,chat_pending,proactive_until)
- SELECT $1,$2,seq,$3,'test-open:'||seq,$4,nullif($5,''),$6,true,now()+interval '2 minutes' FROM p RETURNING id::text,seq`, s.SourceID, thread, s.Account, kind, angle, feed).Scan(&tr.Event, &tr.Watermark)
+ INSERT INTO events(source_id,thread_id,seq,actor_id,dedup_key,kind,open_angle,open_feed_id,chat_pending,proactive_until,occurred_at)
+ SELECT $1,$2,seq,$3,'test-open:'||seq,$4,nullif($5,''),$6,true,now()+interval '2 minutes',now() FROM p RETURNING id::text,seq`, s.SourceID, thread, s.Account, kind, angle, feed).Scan(&tr.Event, &tr.Watermark)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -63,11 +63,14 @@ func TestOpeningContextExactFeedPrivacyAndDelivery(t *testing.T) {
 	selected := openingFeed(t, s, "SELECTED")
 	openingFeed(t, s, "UNRELATED")
 	for _, level := range []string{"chat_shareable", "private_only"} {
-		if _, e := s.Pool.Exec(ctx, `INSERT INTO user_memories(source_id,thread_id,subject,fact_key,body,visibility,visibility_level,external_allowed,admin_curated) VALUES($1,$2,'20001',$3,$3,'GROUP_ONLY',$3,true,true)`, s.SourceID, thread, level); e != nil {
+		if _, e := s.Pool.Exec(ctx, `INSERT INTO user_memories(source_id,thread_id,subject,fact_key,body,visibility,visibility_level,external_allowed,admin_curated,revision) VALUES($1,$2,'20001',$3,$3,'GROUP_ONLY',$3,true,true,1)`, s.SourceID, thread, level); e != nil {
 			t.Fatal(e)
 		}
 	}
 	tr := openingEvent(t, s, thread, "qq_group_open", "group_care", nil)
+	if _, e := s.Pool.Exec(ctx, `UPDATE events SET open_memory_id=(SELECT m.id `+freshGroupCare+` LIMIT 1) WHERE id=$3`, s.SourceID, thread, tr.Event); e != nil {
+		t.Fatal(e)
+	}
 	input, e := s.scheduledContext(ctx, tr)
 	if e != nil {
 		t.Fatal(e)

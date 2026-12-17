@@ -235,7 +235,7 @@ func TestRepeatedStrangerViolationAndLiveGroupTopic(t *testing.T) {
 	}
 	speakers := map[string]bool{}
 	for _, m := range msgs {
-		if m.Role == "user" && m.Kind == "dialogue" {
+		if m.Role == "user" && m.Kind == "group_transcript" {
 			speakers[m.Speaker] = true
 		}
 	}

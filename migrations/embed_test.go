@@ -8,7 +8,7 @@ import (
 )
 
 func TestMigrationsPreserveObservabilityAndUniqueVersions(t *testing.T) {
-	if Version != 11 {
+	if Version != 12 {
 		t.Fatal(Version)
 	}
 	seen := map[int]string{}
@@ -26,7 +26,7 @@ func TestMigrationsPreserveObservabilityAndUniqueVersions(t *testing.T) {
 		}
 		seen[n] = name
 	}
-	if seen[9] != "00009_model_call_observability.sql" || seen[10] != "00010_poke_and_chat_avatars.sql" || seen[11] != "00011_plugin_chat_tools.sql" {
+	if seen[12] != "00012_group_mind_and_freshness.sql" || seen[9] != "00009_model_call_observability.sql" || seen[10] != "00010_poke_and_chat_avatars.sql" || seen[11] != "00011_plugin_chat_tools.sql" {
 		t.Fatal(seen)
 	}
 	raw, _ := FS.ReadFile(seen[10])

@@ -73,20 +73,8 @@ type JargonRecord struct {
 	LastSeenAt  time.Time `json:"last_seen_at"`
 }
 
-func moodBaseline(now time.Time) (label string, valence, energy, snark float64) {
-	h := now.In(beijing).Hour()
-	switch {
-	case h < 7:
-		return "深夜犯困、懒得客套", 0.05, 0.30, 0.60
-	case h < 11:
-		return "刚醒有点慢热", 0.12, 0.42, 0.48
-	case h < 14:
-		return "午间松弛摸鱼", 0.20, 0.58, 0.48
-	case h < 19:
-		return "精神不错、带点吐槽欲", 0.25, 0.70, 0.52
-	default:
-		return "晚间松弛、嘴上不饶人", 0.18, 0.58, 0.58
-	}
+func moodBaseline(_ time.Time) (label string, valence, energy, snark float64) {
+	return "心情平稳、随意自在", .16, .56, .50
 }
 
 func clampFloat(v, lo, hi float64) float64 {

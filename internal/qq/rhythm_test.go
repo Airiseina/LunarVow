@@ -13,9 +13,10 @@ func TestGroupReplayAtThreshold50(t *testing.T) {
 		change func(*GroupCandidate)
 		want   bool
 	}{
-		{"哈哈笑死", func(c *GroupCandidate) {}, false},
-		{"确实如此", func(c *GroupCandidate) {}, false},
-		{"我也觉得", func(c *GroupCandidate) {}, false},
+		{"哈哈笑死", func(c *GroupCandidate) { c.Water = true }, false},
+		{"确实如此", func(c *GroupCandidate) { c.Water = true }, false},
+		{"我也觉得", func(c *GroupCandidate) { c.Water = true }, false},
+		{"熟人分享近况", func(c *GroupCandidate) {}, true},
 		{"这主板怎么选？", func(c *GroupCandidate) { c.Question = true }, true},
 		{"新番更新了", func(c *GroupCandidate) { c.Interest = true }, true},
 		{"接着上个话题", func(c *GroupCandidate) { c.SameTopic = true }, true},
