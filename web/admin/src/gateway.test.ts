@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createSSRApp, h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
-import { setCSRF } from './api'
+import GatewayTests from './views/GatewayTests.vue'
+import { gatewayAPI, setCSRF } from './api'
 import GatewayView from './views/GatewayView.vue'
 import LifeFeedView from './views/LifeFeedView.vue'
 import { pages } from './router'
 
-vi.mock('tdesign-vue-next', () => ({ Alert: {}, Popconfirm: {}, MessagePlugin: { success: vi.fn(), error: vi.fn() } }))
+vi.mock('tdesign-vue-next', () => ({ Alert: {}, Popconfirm: { inheritAttrs: false, setup(_: unknown, { slots }: any) { return () => slots.default?.() } }, MessagePlugin: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } }))
 vi.mock('vue', async importOriginal => ({ ...await importOriginal<typeof import('vue')>(), onMounted: vi.fn(), onBeforeUnmount: vi.fn(), useSSRContext: () => ({ modules: new Set() }) }))
 vi.mock('vue-router', () => ({ createWebHashHistory: vi.fn(), createRouter: (options: any) => options }))
 afterEach(() => { vi.unstubAllGlobals(); setCSRF('') })
@@ -46,6 +47,7 @@ describe('多平台网关', () => {
     expect(html).toContain('Sera · bilicat.v1')
     expect(html).toContain('/bilicat/v1/ws')
     expect(html).toContain('高级巡航参数')
+    expect(html).toContain('功能测试')
     expect(html.match(/type="number"/g)).toHaveLength(6)
     expect(html).not.toMatch(/<label\b[^>]*>[^]*?type="number"/)
   })
@@ -107,6 +109,69 @@ describe('多平台网关', () => {
     expect(path).toBe('/api/admin/gateway/platforms/registry/circuit/reset')
     expect(new Headers(init.headers).get('X-CSRF-Token')).toBe('csrf')
     expect(JSON.parse(String(init.body))).toEqual({ bucket: 'auth', expected_revision: 0 })
+  })
+  it('所有手动测试均使用平台 ID 和 CSRF，读取记录使用 GET', async () => {
+    setCSRF('csrf')
+    const fetch = vi.fn(async (_path: string, _init: RequestInit) => Response.json({}))
+    vi.stubGlobal('fetch', fetch)
+    const id = 'x/y', target = { peer_id: '1', seq: '2', msg_key: '3' }
+    await gatewayAPI.recent(id)
+    await gatewayAPI.testHealth(id)
+    await gatewayAPI.testInspectVideo(id, { input: 'av1', summarize: true })
+    await gatewayAPI.testVideoComments(id, { aid: '1' })
+    await gatewayAPI.testVideoDanmaku(id, { aid: '1', cid: '2' })
+    await gatewayAPI.testRelation(id, { peer_id: '1' })
+    await gatewayAPI.testVerifyDM(id, target)
+    await gatewayAPI.testDelivery(id, { action_id: 'a', idempotency_key: 'k' })
+    await gatewayAPI.testSendDM(id, { peer_id: '1', text: '你好', reply_to: target })
+    const paths = ['recent', ...['health', 'inspect-video', 'video-comments', 'video-danmaku', 'relation', 'verify-dm', 'delivery', 'send-dm'].map(op => 'test/' + op)]
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual(paths.map(path => '/api/admin/gateway/platforms/x%2Fy/' + path))
+    expect(fetch.mock.calls[0][1].method || 'GET').toBe('GET')
+    for (const [, init] of fetch.mock.calls.slice(1)) {
+      expect(init.method).toBe('POST')
+      expect(new Headers(init.headers).get('X-CSRF-Token')).toBe('csrf')
+    }
+  })
+  it('从最近记录与取证结果回填参数，发送后直接对账', async () => {
+    const p = { ...platform, protocol: 'bilicat.v1' }
+    const v = (GatewayTests as any).setup({ p }, { emit: vi.fn(), expose: vi.fn() })
+    const inbound = { peer_id: '1', seq: '2', msg_key: '3', platform_at: '2026-12-17T01:02:03Z' }
+    const receipt = { action_id: 'a', idempotency_key: 'k' }
+    const fetch = vi.fn(async (path: string, _init: RequestInit) => Response.json(
+      path.endsWith('/recent') ? { inbound: [inbound], outbound: [] } :
+      path.endsWith('inspect-video') ? { evidence: { video: { aid: '4', cid: '5' } }, summary: '摘要' } :
+      { ...receipt, result: { outcome: 'not_sent', code: 'REPLIED' }, duration_ms: 10 }))
+    vi.stubGlobal('fetch', fetch)
+    await v.loadRecent()
+    v.fillInbound(v.recent.value.inbound[0])
+    expect(v.peer.value).toBe('1')
+    expect(v.reply).toEqual({ seq: '2', msg_key: '3', occurred_at: inbound.platform_at })
+    v.fillDelivery({ ...receipt, peer_id: 'ignored' })
+    expect(v.delivery).toEqual(receipt)
+    await v.inspectVideo()
+    v.fillVideo()
+    expect(v.video).toMatchObject({ aid: '4', cid: '5' })
+    expect(v.report.value.summary).toBe('摘要')
+    v.text.value = '你好'
+    await v.send()
+    expect(JSON.parse(String(fetch.mock.calls[2][1].body))).toEqual({ peer_id: '1', text: '你好', reply_to: v.reply })
+    expect(v.report.value.status).toContain('REPLIED')
+    await v.reconcile(v.receipt.value)
+    expect(JSON.parse(String(fetch.mock.calls[3][1].body))).toEqual(receipt)
+  })
+  it.each(['bilicat.v1', 'channel.v1'])('功能测试按协议展示 %s', async protocol => {
+    const component = GatewayView as any
+    const app = createSSRApp({ ...component, setup(props: any, ctx: any) {
+      const v = component.setup(props, ctx)
+      v.manage(v.draft({ ...platform, protocol, enabled: true, effective_capabilities: [], browse_schema: [] }))
+      v.tab.value = 2
+      return v
+    } })
+    const slot = { setup(_: any, { slots }: any) { return () => h('div', slots.default?.()) } }
+    for (const name of ['t-drawer', 't-button', 't-switch', 't-tag', 't-dialog']) app.component(name, slot)
+    const html = await renderToString(app)
+    for (const name of ['实时自检', '刷新最近记录', '视频 / 内容取证', '送达对账查询', '手动发送测试私信', '发送测试私信']) expect(html).toContain(name)
+    for (const name of ['视频热评', '视频弹幕', '关注关系查询', '私信回复复核']) expect(html.includes(name)).toBe(protocol === 'bilicat.v1')
   })
   it('按来源筛选见闻并显示平台和账号', () => {
     const v = (LifeFeedView as any).setup({}, { expose: vi.fn() })

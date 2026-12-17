@@ -365,7 +365,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		})
 		return runner
 	}
-	options.Gateway = &transport.GatewayAdmin{Store: channelDB, Hub: hub, BrowseNow: func(c context.Context, id string) (scheduler.GatewayBrowseSummary, error) {
+	options.Gateway = &transport.GatewayAdmin{VideoSummarizer: gateway, Store: channelDB, Hub: hub, BrowseNow: func(c context.Context, id string) (scheduler.GatewayBrowseSummary, error) {
 		ledger, err := options.Console.Ledger(c)
 		if err != nil {
 			return scheduler.GatewayBrowseSummary{}, errors.New("gateway life feed source unavailable")

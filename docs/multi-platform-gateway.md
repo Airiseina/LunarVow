@@ -215,6 +215,15 @@ flowchart LR
 | `/api/admin/gateway/platforms/:id/token` | `POST` | 轮换接入 Token（立刻踢掉旧连接） |
 | `/api/admin/gateway/platforms/:id/grants` | `PUT` | 管理员实授 `granted_capabilities`（与客户端 `advertised_capabilities` 取交集生效）及总启停 `enabled` |
 | `/api/admin/gateway/platforms/:id/settings` | `PUT` | 热更新该平台的私信开关、**刷视频/刷帖子频率、作息窗、单次条数与平台动态表单选项** |
+| `/api/admin/gateway/platforms/:id/recent` | `GET` | 最近各 10 条入站私信和出站操作，可回填测试参数 |
+| `/api/admin/gateway/platforms/:id/test/health` | `POST` | 实时查询客户端健康与自身信息，更新健康快照 |
+| `/api/admin/gateway/platforms/:id/test/inspect-video` | `POST` | 按 BV 号、av 号或 URL 取证，可选生成摘要 |
+| `/api/admin/gateway/platforms/:id/test/video-comments` | `POST` | 按 aid 与可选 cursor 读取热评 |
+| `/api/admin/gateway/platforms/:id/test/video-danmaku` | `POST` | 按 aid、cid 读取弹幕 |
+| `/api/admin/gateway/platforms/:id/test/relation` | `POST` | 按 peer_id 查询关注关系 |
+| `/api/admin/gateway/platforms/:id/test/verify-dm` | `POST` | 按 peer_id、seq、msg_key 和可选 occurred_at 复核回复 |
+| `/api/admin/gateway/platforms/:id/test/delivery` | `POST` | 按 action_id 和 idempotency_key 对账 |
+| `/api/admin/gateway/platforms/:id/test/send-dm` | `POST` | 真实发送测试私信，Sera 须附 reply_to 的 msg_key、seq 和 RFC3339 时间 occurred_at。用返回的操作 ID 和幂等键对账，HTTP 200 时仍须检查 result.outcome |
 | `/api/admin/gateway/platforms/:id/browse-now` | `POST` | 手动触发一次该平台刷视频/刷帖子（经信号通道即时唤醒，同 `surf-now`） |
 | `/api/admin/gateway/platforms/:id/circuit/reset` | `POST` | 通过聚合网关向客户端下发 `reset_circuit` 复位指定熔断桶 |
 | `/api/admin/gateway/platforms/:id` | `DELETE` | 停用并解绑接入凭证（保留历史审计与只读轨迹） |

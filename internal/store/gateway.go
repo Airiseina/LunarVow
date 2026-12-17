@@ -616,3 +616,62 @@ func (s *Store) UpdateChannelSendState(ctx context.Context, st ChannelSendState)
 		st.SourceID, st.PeerID, st.LastBlockSeq, st.LastConsumedSeq, st.PrivacyDenied, st.NotBefore, st.UnresolvedActionID)
 	return err
 }
+
+type GatewayRecentInbound struct {
+	EventID     string     `json:"event_id"`
+	PeerID      string     `json:"peer_id"`
+	SenderName  string     `json:"sender_name"`
+	MsgKey      string     `json:"msg_key"`
+	Seq         string     `json:"seq"`
+	MsgType     string     `json:"msg_type"`
+	TextPreview string     `json:"text_preview"`
+	PlatformAt  *time.Time `json:"platform_at"`
+	Revoked     bool       `json:"revoked"`
+	CreatedAt   time.Time  `json:"created_at"`
+}
+
+type GatewayRecentOutbound struct {
+	ActionID          string    `json:"action_id"`
+	IdempotencyKey    string    `json:"idempotency_key"`
+	PeerID            string    `json:"peer_id"`
+	Operation         string    `json:"operation"`
+	Status            string    `json:"status"`
+	OutcomeCode       string    `json:"outcome_code"`
+	PlatformMessageID string    `json:"platform_message_id"`
+	CreatedAt         time.Time `json:"created_at"`
+}
+
+type GatewayRecentActivity struct {
+	Inbound  []GatewayRecentInbound  `json:"inbound"`
+	Outbound []GatewayRecentOutbound `json:"outbound"`
+}
+
+const recentInboundSQL = `SELECT event_id::text, peer_id, sender_name, platform_message_id, seq, msg_type,
+ left(text_body,120), platform_at, revoked, created_at FROM channel_messages
+ WHERE source_id=$1 ORDER BY created_at DESC LIMIT $2`
+const recentOutboundSQL = `SELECT a.id::text, a.idempotency_key, a.destination, a.operation, a.status,
+ coalesce(o.outcome_code,''), coalesce(o.platform_message_id,''), a.created_at
+ FROM actions a LEFT JOIN outbox o ON o.action_id=a.id
+ WHERE a.source_id=$1 ORDER BY a.created_at DESC LIMIT $2`
+
+func (s *Store) ListGatewayRecentActivity(ctx context.Context, sourceID string, limit int) (GatewayRecentActivity, error) {
+	out := GatewayRecentActivity{Inbound: []GatewayRecentInbound{}, Outbound: []GatewayRecentOutbound{}}
+	if limit <= 0 {
+		limit = 10
+	}
+	limit = min(limit, 20)
+	rows, err := s.Pool.Query(ctx, recentInboundSQL, sourceID, limit)
+	if err != nil {
+		return out, err
+	}
+	out.Inbound, err = pgx.AppendRows(out.Inbound, rows, pgx.RowToStructByPos[GatewayRecentInbound])
+	if err != nil {
+		return out, err
+	}
+	rows, err = s.Pool.Query(ctx, recentOutboundSQL, sourceID, limit)
+	if err != nil {
+		return out, err
+	}
+	out.Outbound, err = pgx.AppendRows(out.Outbound, rows, pgx.RowToStructByPos[GatewayRecentOutbound])
+	return out, err
+}

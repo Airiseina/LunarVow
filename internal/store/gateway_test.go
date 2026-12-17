@@ -52,3 +52,14 @@ func TestGatewaySourceBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayRecentSQL(t *testing.T) {
+	for _, query := range []string{recentInboundSQL, recentOutboundSQL} {
+		if !strings.Contains(query, "source_id=$1 ORDER BY") || !strings.Contains(query, "created_at DESC LIMIT $2") {
+			t.Fatal(query)
+		}
+	}
+	if !strings.Contains(recentInboundSQL, "left(text_body,120)") || !strings.Contains(recentOutboundSQL, "LEFT JOIN outbox o ON o.action_id=a.id") {
+		t.Fatal("preview or missing outbox")
+	}
+}

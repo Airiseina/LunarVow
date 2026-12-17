@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
@@ -18,6 +20,7 @@ import (
 )
 
 type gatewayAdminStore interface {
+	ListGatewayRecentActivity(context.Context, string, int) (store.GatewayRecentActivity, error)
 	ListGatewayPlatforms(context.Context) ([]store.GatewayPlatform, error)
 	GetGatewayPlatformByID(context.Context, string) (store.GatewayPlatform, error)
 	CreateGatewayPlatform(context.Context, store.GatewayPlatform, string) (store.GatewayPlatform, error)
@@ -28,8 +31,18 @@ type gatewayAdminStore interface {
 }
 
 type GatewayAdmin struct {
-	Store gatewayAdminStore
-	Hub   interface {
+	Store           gatewayAdminStore
+	VideoSummarizer gateway.VideoSummarizer
+	Hub             interface {
+		GetHealth(context.Context, string) (json.RawMessage, error)
+		GetSelfInfo(context.Context, string) (json.RawMessage, error)
+		GetRelation(context.Context, string, string) (json.RawMessage, error)
+		VerifyDMReplied(context.Context, string, gateway.ReplyTarget) (json.RawMessage, error)
+		GetVideoComments(context.Context, string, string, string) (json.RawMessage, error)
+		GetVideoDanmaku(context.Context, string, string, string) (json.RawMessage, error)
+		InspectVideoBySource(context.Context, string, gateway.VideoRef) (gateway.InspectEvidence, error)
+		GetDelivery(context.Context, string, string, string) (gateway.OutboundResult, error)
+		SendDM(context.Context, string, gateway.OutboundRequest) (gateway.OutboundResult, error)
 		OnlineStatus(string) bool
 		Disconnect(string, string) error
 		RefreshGrants(context.Context, string) error
@@ -108,6 +121,26 @@ func registerGatewayAdmin(admin *gin.RouterGroup, a *GatewayAdmin) {
 			}
 			fn(c, ctx, p)
 		}
+	}
+	g.GET("/:id/recent", withPlatform(func(c *gin.Context, ctx context.Context, p store.GatewayPlatform) {
+		c.Header("Cache-Control", "no-store")
+		activity, err := a.Store.ListGatewayRecentActivity(ctx, p.SourceID, 10)
+		apiResult(c, activity, err)
+	}))
+	for _, op := range []string{"health", "inspect-video", "video-comments", "video-danmaku", "relation", "verify-dm", "delivery", "send-dm"} {
+		g.POST("/:id/test/"+op, withPlatform(func(c *gin.Context, ctx context.Context, p store.GatewayPlatform) {
+			start := time.Now()
+			result, err := a.testGateway(c, ctx, p, op)
+			if c.Writer.Written() {
+				return
+			}
+			if err != nil {
+				gatewayTestError(c, err)
+				return
+			}
+			result["duration_ms"] = time.Since(start).Milliseconds()
+			c.JSON(200, result)
+		}))
 	}
 	g.POST("/:id/token", withPlatform(func(c *gin.Context, ctx context.Context, p store.GatewayPlatform) {
 		token := newGatewayToken()

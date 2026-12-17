@@ -74,7 +74,43 @@ export interface GatewayPlatform extends GatewayRegistration {
 }
 const platforms = '/api/admin/gateway/platforms'
 const platformPath = (id: string) => platforms + '/' + encodeURIComponent(id)
+export interface GatewayReply { seq: string; msg_key: string; occurred_at?: string }
+export interface GatewayDelivery { action_id: string; idempotency_key: string }
+export interface GatewayRecentInbound {
+  event_id: string; peer_id: string; sender_name: string; msg_key: string; seq: string; msg_type: string
+  text_preview: string; platform_at: string | null; revoked: boolean; created_at: string
+}
+export interface GatewayRecentOutbound extends GatewayDelivery {
+  peer_id: string; operation: string; status: string; outcome_code: string; platform_message_id: string; created_at: string
+}
+export interface GatewayRecentActivity { inbound: GatewayRecentInbound[]; outbound: GatewayRecentOutbound[] }
+export interface GatewayTestResult { duration_ms: number; result?: unknown }
+export interface GatewayHealthResult extends GatewayTestResult {
+  online: boolean; platform: string; protocol: string; effective_capabilities: string[]
+  health?: GatewayPlatform['health_json']; self_info?: unknown
+}
+export interface GatewayInspectResult extends GatewayTestResult {
+  ref: Record<string, unknown>; evidence: { video: { aid?: string; cid?: string } }
+  summary: string; summary_fallback: boolean; summary_error: string
+}
+export interface GatewayDeliveryResult extends GatewayTestResult {
+  result: { action_id: string; outcome: string; code: string; retryable: boolean; retry_after_ms: number; platform_message_id: string }
+}
 export const gatewayAPI = {
+  recent: (id: string) => api<GatewayRecentActivity>(platformPath(id) + '/recent'),
+  testHealth: (id: string) => post<GatewayHealthResult>(platformPath(id) + '/test/health', {}),
+  testInspectVideo: (id: string, input: { input?: string; bvid?: string; aid?: string; url?: string; page?: number; summarize?: boolean }) =>
+    post<GatewayInspectResult>(platformPath(id) + '/test/inspect-video', input),
+  testVideoComments: (id: string, input: { aid: string; cursor?: string }) =>
+    post<GatewayTestResult>(platformPath(id) + '/test/video-comments', input),
+  testVideoDanmaku: (id: string, input: { aid: string; cid: string }) =>
+    post<GatewayTestResult>(platformPath(id) + '/test/video-danmaku', input),
+  testRelation: (id: string, input: { peer_id: string }) => post<GatewayTestResult>(platformPath(id) + '/test/relation', input),
+  testVerifyDM: (id: string, input: GatewayReply & { peer_id: string }) =>
+    post<GatewayTestResult>(platformPath(id) + '/test/verify-dm', input),
+  testDelivery: (id: string, input: GatewayDelivery) => post<GatewayDeliveryResult>(platformPath(id) + '/test/delivery', input),
+  testSendDM: (id: string, input: { peer_id: string; text: string; reply_to?: GatewayReply }) =>
+    post<GatewayDeliveryResult & GatewayDelivery>(platformPath(id) + '/test/send-dm', input),
   list: () => api<{ platforms: GatewayPlatform[] }>(platforms),
   create: (input: GatewayRegistration) => post<{ platform: GatewayPlatform; token: string }>(platforms, input),
   rotate: (id: string) => post<{ id: string; token: string }>(platformPath(id) + '/token', {}),

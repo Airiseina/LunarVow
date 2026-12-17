@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { MessagePlugin, Popconfirm as TPopconfirm, Alert as TAlert } from 'tdesign-vue-next'
 import { gatewayAPI, type GatewayCircuit, type GatewayPlatform, type GatewayRegistration } from '../api'
 import { optionLabel, optionValue } from '../components/pluginSchema'
+import GatewayTests from './GatewayTests.vue'
 
 const preset = ref('bilibili')
 const presets = ['bilibili', 'douyin', 'tieba'].map(value => ({ value, label: value }))
@@ -89,16 +90,23 @@ function create() {
     showToken(result.token, result.platform.protocol)
   })
 }
+function refreshTests(d: Draft) {
+  return run(d.p.id, () => refreshPlatform(d))
+}
+function updateHealth(d: Draft) {
+  return update(d, () => gatewayAPI.testHealth(d.p.id), '健康探测完成')
+}
+async function refreshPlatform(d: Draft, grants = false) {
+  const fresh = (await gatewayAPI.list()).platforms.find(p => p.id === d.p.id)
+  if (fresh) {
+    d.p = fresh
+    if (grants) { d.grants = [...fresh.granted_capabilities]; d.enabled = fresh.enabled }
+  }
+}
 function update(d: Draft, action: () => Promise<unknown>, message: string, grants = false) {
   return run(d.p.id, async () => {
     try { await action(); if (message) MessagePlugin.success(message) }
-    finally {
-      const fresh = (await gatewayAPI.list()).platforms.find(p => p.id === d.p.id)
-      if (fresh) {
-        d.p = fresh
-        if (grants) { d.grants = [...fresh.granted_capabilities]; d.enabled = fresh.enabled }
-      }
-    }
+    finally { await refreshPlatform(d, grants) }
   })
 }
 function save(d: Draft) {
@@ -118,7 +126,7 @@ function browse(d: Draft) {
 function rotate(d: Draft) {
   return update(d, async () => showToken((await gatewayAPI.rotate(d.p.id)).token, d.p.protocol), '')
 }
-const tabs = ['基础与配置', '能力授权', '健康与熔断', '连接凭据与管理']
+const tabs = ['基础与配置', '能力授权', '功能测试', '健康与熔断', '连接凭据与管理']
 const tab = ref(0), d = ref<Draft>()
 function manage(row: Draft) {
   d.value = row
@@ -213,7 +221,7 @@ onMounted(load)
         <button v-for="(title, i) in tabs" :key="title" :class="{ active: tab === i }" @click="tab = i">{{ title }}</button>
       </div>
       <fieldset :disabled="pending.has(d.p.id)">
-        <div v-if="tab === 0 || tab === 3" class="connection">
+        <div v-if="tab === 0 || tab === 4" class="connection">
           <div v-if="tab === 0" class="facts">
             <span>平台标识<br>{{ d.p.platform }}</span><span>账号 ID<br>{{ d.p.account_id }}</span><span>接入协议<br>{{ protocolLabel(d.p.protocol) }}</span>
           </div>
@@ -272,7 +280,10 @@ onMounted(load)
           </div>
           <div><t-button @click="saveGrants(d)">保存授权</t-button></div>
         </section>
-        <section v-else-if="tab === 2" class="stack">
+        <GatewayTests v-else-if="tab === 2" :key="d.p.id" :p="d.p" :can-browse="canBrowse(d.p)"
+          @copy="copy" @refresh="refreshTests(d)" />
+        <section v-else-if="tab === 3" class="stack">
+          <t-button :disabled="!d.p.online" @click="updateHealth(d)">立即探测健康</t-button>
           <div class="connection facts">
             <span v-for="(value, title) in {运行状态: d.p.health_json?.state, 登录认证: d.p.health_json?.auth, 历史基线: d.p.health_json?.baseline, 待转发事件: d.p.health_json?.pending_events, 待核实写入: d.p.health_json?.unknown_writes}" :key="title">{{ title }}<br>{{ value ?? '—' }}</span>
           </div>
@@ -329,7 +340,7 @@ onMounted(load)
 .facts, .line { display: flex; align-items: center; justify-content: space-between; gap: 12px }
 .facts, code { font-size: 13px }
 .grow { flex: 1 }
-.tabs { display: grid; grid-template-columns: repeat(4, 1fr); max-width: none; margin-bottom: 18px }
+.tabs { display: grid; grid-template-columns: repeat(5, 1fr); max-width: none; margin-bottom: 18px }
 .tabs button { padding: 8px 2px }
 fieldset { padding: 0; border: 0; margin: 0; min-width: 0 }
 .connection { padding: 16px; background: var(--bg); border-radius: 8px; margin-bottom: 16px }

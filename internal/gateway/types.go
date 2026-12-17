@@ -61,10 +61,13 @@ type OutboundRequest struct {
 }
 
 type OutboundResult struct {
-	ActionID, Outcome, PlatformMessageID, Code string
-	ReceiptJSON                                json.RawMessage
-	Retryable                                  bool
-	RetryAfterMS                               int64
+	ActionID          string          `json:"action_id"`
+	Outcome           string          `json:"outcome"`
+	PlatformMessageID string          `json:"platform_message_id"`
+	Code              string          `json:"code"`
+	ReceiptJSON       json.RawMessage `json:"receipt_json"`
+	Retryable         bool            `json:"retryable"`
+	RetryAfterMS      int64           `json:"retry_after_ms"`
 }
 
 type VideoRef struct {
@@ -76,30 +79,39 @@ type VideoRef struct {
 }
 
 type VideoMetadata struct {
-	AID, BVID, CID, Title, Description, Author, Visibility string
-	Page                                                   int64
-	AuthorID                                               string `json:"author_id"`
-	DurationMS                                             int64  `json:"duration_ms"`
+	AID         string `json:"aid"`
+	BVID        string `json:"bvid"`
+	CID         string `json:"cid"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	Author      string `json:"author"`
+	Visibility  string `json:"visibility"`
+	Page        int64  `json:"page"`
+	AuthorID    string `json:"author_id"`
+	DurationMS  int64  `json:"duration_ms"`
 }
 
 type Outline struct {
-	Title       string
-	Timestamp   int64
+	Title       string `json:"title"`
+	Timestamp   int64  `json:"timestamp"`
 	PartOutline []struct {
-		Timestamp int64
-		Content   string
+		Timestamp int64  `json:"timestamp"`
+		Content   string `json:"content"`
 	} `json:"part_outline"`
 }
 
 type SubtitleLine struct {
-	From, To float64
-	Content  string
+	From    float64 `json:"from"`
+	To      float64 `json:"to"`
+	Content string  `json:"content"`
 }
 
 type Comment struct {
-	ID, Text, Scope  string
-	Likes            int64
-	SummaryCandidate bool `json:"summary_candidate"`
+	ID               string `json:"id"`
+	Text             string `json:"text"`
+	Scope            string `json:"scope"`
+	Likes            int64  `json:"likes"`
+	SummaryCandidate bool   `json:"summary_candidate"`
 }
 
 type DanmakuCluster struct {
@@ -109,8 +121,10 @@ type DanmakuCluster struct {
 }
 
 type StageReport struct {
-	Stage, Status, Code string
-	Truncated           bool
+	Stage     string `json:"stage"`
+	Status    string `json:"status"`
+	Code      string `json:"code"`
+	Truncated bool   `json:"truncated"`
 }
 
 type InspectEvidence struct {
@@ -158,10 +172,12 @@ type CircuitStatus struct {
 }
 
 type HealthSnapshot struct {
-	State, Auth, Baseline string
-	Circuits              []CircuitStatus
-	PendingEvents         int64      `json:"pending_events"`
-	LastPollAt            *time.Time `json:"last_poll_at"`
+	State         string          `json:"state"`
+	Auth          string          `json:"auth"`
+	Baseline      string          `json:"baseline"`
+	Circuits      []CircuitStatus `json:"circuits"`
+	PendingEvents int64           `json:"pending_events"`
+	LastPollAt    *time.Time      `json:"last_poll_at"`
 }
 
 type PlatformAlert struct {

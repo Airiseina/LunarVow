@@ -1,5 +1,7 @@
 # 变更记录
 
+- 2026-12-17：多平台网关新增功能测试页、最近收发记录回填与实时健康探测，支持视频取证和摘要、热评、弹幕、关系查询、私信复核、测试发送与送达对账。无需新增迁移。
+
 - 2026-12-16：阶段五多平台聚合网关，升级须执行迁移 `00012_multi_platform_gateway.sql`。新增 `internal/gateway` Hub、`bilicat.v1` 与 `channel.v1`，支持同源私信收发、QQ OneBot `json` 卡片解析和经 `SubmitDigest` 调用 `SummarizeVideo`。各平台由 `gateway_browse` 独立巡航，见闻可按来源筛选。新增 `/api/admin/gateway/*` 与 `GatewayView.vue` 管理凭据、授权、频率及熔断。
 
 - 2026-12-15：外部插件协议 v2.4 解耦业务：新增通用 llm_digest 与纯标准库 SDK Digest；托管/容器插件自动取得 Scoped 回连凭据，托管 Token 轮换同步 Runner；定时配置复用 schedule_options 触发任意声明动作（HTTP/pull），删除主仓简报提示词、专属路由及条数/主题/去重表单，后台已重建；新增 LUNARVOW_PLUGIN_CALLBACK_URL（Compose 默认 http://bot:8080），无新增数据库迁移。

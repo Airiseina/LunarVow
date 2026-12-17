@@ -3,18 +3,23 @@ package transport
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"lunarvow/internal/app"
+	"lunarvow/internal/gateway"
 	"lunarvow/internal/scheduler"
 	"lunarvow/internal/store"
 )
 
 type gatewayFixture struct {
+	*gateway.Hub
 	p                              store.GatewayPlatform
 	disconnected, refreshed, reset string
 	revision                       int64
@@ -150,4 +155,143 @@ func TestGatewayAdmin(t *testing.T) {
 	if f.p.Enabled || f.disconnected != "source/disabled" {
 		t.Fatal("disable")
 	}
+}
+func (f *gatewayFixture) ListGatewayRecentActivity(_ context.Context, id string, n int) (store.GatewayRecentActivity, error) {
+	return store.GatewayRecentActivity{Inbound: []store.GatewayRecentInbound{{PeerID: id}}, Outbound: []store.GatewayRecentOutbound{}}, nil
+}
+
+type gatewayAdminSession struct {
+	gateway.PlatformSession
+	granted bool
+	sent    gateway.OutboundRequest
+	failure error
+}
+
+func (*gatewayAdminSession) SourceID() string            { return "source" }
+func (*gatewayAdminSession) Protocol() string            { return "bilicat.v1" }
+func (s *gatewayAdminSession) HasCapability(string) bool { return s.granted }
+func (s *gatewayAdminSession) GetHealthRaw(context.Context) (json.RawMessage, error) {
+	return json.RawMessage(`{"unknown_writes":4}`), s.failure
+}
+func (s *gatewayAdminSession) GetSelfInfo(context.Context) (json.RawMessage, error) {
+	return json.RawMessage(`{"uid":1}`), s.failure
+}
+func (s *gatewayAdminSession) GetRelation(context.Context, string) (json.RawMessage, error) {
+	return json.RawMessage(`{"following":true}`), s.failure
+}
+func (s *gatewayAdminSession) VerifyDMReplied(_ context.Context, r gateway.ReplyTarget) (json.RawMessage, error) {
+	return json.Marshal(r)
+}
+func (s *gatewayAdminSession) GetVideoComments(_ context.Context, a, c string) (json.RawMessage, error) {
+	return json.Marshal(a + c)
+}
+func (s *gatewayAdminSession) GetVideoDanmaku(_ context.Context, a, c string) (json.RawMessage, error) {
+	return json.Marshal(a + c)
+}
+func (s *gatewayAdminSession) InspectVideo(_ context.Context, r gateway.VideoRef, _ time.Duration) (gateway.InspectEvidence, error) {
+	return gateway.InspectEvidence{Video: gateway.VideoMetadata{Title: "title", AID: r.AID}}, nil
+}
+func (s *gatewayAdminSession) SendDM(ctx context.Context, r gateway.OutboundRequest) (gateway.OutboundResult, error) {
+	s.sent = r
+	if d, ok := ctx.Deadline(); !ok || time.Until(d) > 15*time.Second {
+		return gateway.OutboundResult{}, context.DeadlineExceeded
+	}
+	return gateway.OutboundResult{Outcome: "not_sent", Code: "RATE_LIMIT", Retryable: true, RetryAfterMS: 500}, errors.New("secret")
+}
+func (s *gatewayAdminSession) GetDelivery(_ context.Context, id, key string) (gateway.OutboundResult, error) {
+	return gateway.OutboundResult{ActionID: id, Outcome: "confirmed"}, nil
+}
+
+func TestGatewayDiagnosticsHTTP(t *testing.T) {
+	f := &gatewayFixture{p: store.GatewayPlatform{SourceID: "source", Platform: "bilibili", Protocol: "bilicat.v1", TokenHash: "secret", Settings: store.GatewayPlatformSettings{DMReplyMaxChars: 2}}}
+	hub := gateway.NewHub(nil)
+	h := NewHTTP(app.StatusService{}, "admin", "test-password", slog.Default(), Options{Gateway: &GatewayAdmin{Store: f, Hub: hub}})
+	const base = "/api/admin/gateway/platforms/registry/"
+	csrf := ""
+	request := func(method, path, body string, want int) string {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.SetBasicAuth("admin", "test-password")
+		req.Header.Set("X-CSRF-Token", csrf)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		raw := w.Body.String()
+		if w.Code != want || strings.Contains(raw, "secret") {
+			t.Fatalf("%s got %d want %d or secret exposed", path, w.Code, want)
+		}
+		return raw
+	}
+	post := func(op, body string, status int) string {
+		t.Helper()
+		return request("POST", base+"test/"+op, body, status)
+	}
+	var session struct {
+		Token string `json:"csrf_token"`
+	}
+	json.Unmarshal([]byte(request("GET", "/api/auth/session", "", 200)), &session)
+	if raw := request("GET", base+"recent", "", 200); !strings.Contains(raw, `"peer_id":"source"`) || !strings.Contains(raw, `"outbound":[]`) {
+		t.Fatal(raw)
+	}
+	tests := []struct{ op, body, match string }{
+		{"health", "{}", `"unknown_writes":4`},
+		{"inspect-video", `{"input":"av123","summarize":true}`, `"summary_fallback":true`},
+		{"video-comments", `{"aid":" 1 ","cursor":"x"}`, `"result":"1x"`},
+		{"video-danmaku", `{"aid":"1","cid":"2"}`, `"result":"12"`},
+		{"relation", `{"peer_id":"1"}`, `"following":true`},
+		{"verify-dm", `{"peer_id":"1","seq":"2","msg_key":"3"}`, `"msg_key":"3"`},
+		{"delivery", `{"action_id":"id","idempotency_key":"key"}`, `"outcome":"confirmed"`},
+		{"send-dm", `{"peer_id":"1","text":"你好","reply_to":{"seq":"2","msg_key":"3","occurred_at":"2026-12-16T01:02:03Z"}}`, `"retry_after_ms":500`},
+	}
+	for _, tc := range tests {
+		post(tc.op, tc.body, 403)
+	}
+	csrf = session.Token
+	for _, tc := range tests {
+		post(tc.op, tc.body, 409)
+	}
+	s := &gatewayAdminSession{}
+	if hub.Reserve(s) != nil || !hub.Activate(s) {
+		t.Fatal("activate")
+	}
+	for _, tc := range tests[1:] {
+		post(tc.op, tc.body, 409)
+		post(tc.op, "{}", 400)
+	}
+	s.granted = true
+	for _, tc := range tests {
+		raw := post(tc.op, tc.body, 200)
+		if !strings.Contains(raw, tc.match) || !strings.Contains(raw, "duration_ms") {
+			t.Fatal(tc.op, raw)
+		}
+	}
+	r := s.sent
+	if id, err := uuid.Parse(r.ActionID); err != nil || id.Version() != 4 || r.IdempotencyKey != "admin_test:"+r.ActionID || r.ReplyTo.PeerID != "1" || r.ReplyTo.Seq != "2" || time.Until(r.ExpiresAt) < 9*time.Minute {
+		t.Fatal(r)
+	}
+	for op, bodies := range map[string][]string{
+		"inspect-video":  {`{"input":"bad"}`, `{"aid":"1","url":"https://example.org"}`, `{"input":"av1","page":-1}`},
+		"video-comments": {`{"aid":"1x"}`}, "video-danmaku": {`{"aid":"1","cid":" "}`},
+		"verify-dm": {`{"peer_id":"1","seq":"2","msg_key":"3","occurred_at":"bad"}`},
+		"delivery":  {`{"action_id":"id"}`},
+		"send-dm":   {`{"peer_id":"1","text":"x"}`, strings.Replace(tests[7].body, "你好", "你好呀", 1), strings.Replace(tests[7].body, "2026", "bad", 1)},
+	} {
+		for _, body := range bodies {
+			post(op, body, 400)
+		}
+	}
+	for _, input := range []string{"BV1xx411c7mD", "https://www.bilibili.com/video/BV1xx411c7mD?p=2"} {
+		if !strings.Contains(post("inspect-video", `{"input":"`+input+`"}`, 200), `"bvid":"BV1xx411c7mD"`) {
+			t.Fatal(input)
+		}
+	}
+	s.failure = context.DeadlineExceeded
+	post("relation", tests[4].body, 504)
+	s.failure = errors.New("secret")
+	post("health", "{}", 502)
+	s.failure = gateway.ErrUnsupported
+	post("health", "{}", 200)
+	f.p.Protocol = "channel.v1"
+	f.p.Platform = "tieba"
+	post("inspect-video", `{"input":"http://example.org/post"}`, 200)
+	post("send-dm", `{"peer_id":"1","text":"x"}`, 200)
 }

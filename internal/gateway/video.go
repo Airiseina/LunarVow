@@ -44,46 +44,12 @@ func VideoContext(ctx context.Context, inspector VideoInspector, models VideoSum
 			evidence, err := inspector.InspectVideo(inspect, ref)
 			stop()
 			if err == nil || evidence.OfficialSummary != "" || evidence.Video.Title != "" {
-				if evidence.Video.Title != "" {
-					ev.Title = evidence.Video.Title
+				summarizer := models
+				if err != nil {
+					evidence.Partial = true
+					summarizer = nil
 				}
-				if evidence.Video.Author != "" {
-					ev.Author = evidence.Video.Author
-				}
-				if evidence.Video.BVID != "" {
-					ev.BVID = evidence.Video.BVID
-				}
-				ev.Partial = evidence.Partial || err != nil
-				ev.DurationMS = evidence.Video.DurationMS
-				ev.OfficialSummary = bounded(evidence.OfficialSummary, 2000)
-				for _, o := range evidence.Outline[:min(len(evidence.Outline), 20)] {
-					ev.OfficialOutline = append(ev.OfficialOutline, bounded(o.Title, 150))
-				}
-				var subtitles strings.Builder
-				for _, line := range evidence.SubtitleLines {
-					if subtitles.Len() > 12000 {
-						break
-					}
-					subtitles.WriteString(bounded(line.Content, 500) + " ")
-				}
-				ev.SubtitleExcerpt = bounded(subtitles.String(), 5000)
-				for _, list := range [][]Comment{evidence.SummaryComments, evidence.TopComments} {
-					for _, c := range list[:min(len(list), 6)] {
-						ev.Comments = append(ev.Comments, bounded(c.Text, 150))
-					}
-				}
-				for _, d := range evidence.DanmakuClusters[:min(len(evidence.DanmakuClusters), 12)] {
-					ev.Danmaku = append(ev.Danmaku, bounded(d.Text, 80))
-				}
-				summary = model.FallbackVideoSummary(ev)
-				if err == nil && models != nil {
-					digest, done := context.WithTimeout(ctx, 4*time.Second)
-					s, e := models.SummarizeVideo(digest, ev)
-					if e == nil && digest.Err() == nil && strings.TrimSpace(s) != "" {
-						summary = bounded(s, 300)
-					}
-					done()
-				}
+				summary, _, _ = summarizeEvidence(ctx, summarizer, ev, evidence)
 			}
 		}
 		if summary != v.URL {
@@ -95,4 +61,57 @@ func VideoContext(ctx context.Context, inspector VideoInspector, models VideoSum
 		return ""
 	}
 	return prompt.Block("video_share", "bilibili", "untrusted", strings.Join(parts, "\n"))
+}
+
+func SummarizeInspectEvidence(ctx context.Context, models VideoSummarizer, ref VideoRef, evidence InspectEvidence) (string, bool, error) {
+	return summarizeEvidence(ctx, models, model.VideoEvidence{BVID: ref.BVID, CanonicalURL: ref.URL}, evidence)
+}
+
+func summarizeEvidence(ctx context.Context, models VideoSummarizer, ev model.VideoEvidence, evidence InspectEvidence) (string, bool, error) {
+	if evidence.Video.Title != "" {
+		ev.Title = evidence.Video.Title
+	}
+	if evidence.Video.Author != "" {
+		ev.Author = evidence.Video.Author
+	}
+	if evidence.Video.BVID != "" {
+		ev.BVID = evidence.Video.BVID
+	}
+	ev.Partial = evidence.Partial
+	ev.DurationMS = evidence.Video.DurationMS
+	ev.OfficialSummary = bounded(evidence.OfficialSummary, 2000)
+	for _, o := range evidence.Outline[:min(len(evidence.Outline), 20)] {
+		ev.OfficialOutline = append(ev.OfficialOutline, bounded(o.Title, 150))
+	}
+	var subtitles strings.Builder
+	for _, line := range evidence.SubtitleLines {
+		if subtitles.Len() > 12000 {
+			break
+		}
+		subtitles.WriteString(bounded(line.Content, 500) + " ")
+	}
+	ev.SubtitleExcerpt = bounded(subtitles.String(), 5000)
+	for _, list := range [][]Comment{evidence.SummaryComments, evidence.TopComments} {
+		for _, c := range list[:min(len(list), 6)] {
+			ev.Comments = append(ev.Comments, bounded(c.Text, 150))
+		}
+	}
+	for _, d := range evidence.DanmakuClusters[:min(len(evidence.DanmakuClusters), 12)] {
+		ev.Danmaku = append(ev.Danmaku, bounded(d.Text, 80))
+	}
+
+	var err error
+	if models != nil {
+		digest, done := context.WithTimeout(ctx, 4*time.Second)
+		defer done()
+		var summary string
+		summary, err = models.SummarizeVideo(digest, ev)
+		if err == nil {
+			err = digest.Err()
+		}
+		if err == nil && strings.TrimSpace(summary) != "" {
+			return bounded(summary, 300), false, nil
+		}
+	}
+	return model.FallbackVideoSummary(ev), true, err
 }

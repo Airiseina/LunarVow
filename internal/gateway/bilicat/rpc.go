@@ -158,9 +158,13 @@ func (s *Session) GetSelfInfo(ctx context.Context) (json.RawMessage, error) {
 	return s.readAction(ctx, v1.GetSelfInfo, v1.GetSelfInfoParams{})
 }
 
+func (s *Session) GetHealthRaw(ctx context.Context) (json.RawMessage, error) {
+	return s.readAction(ctx, v1.GetHealth, v1.GetHealthParams{})
+}
+
 func (s *Session) GetHealth(ctx context.Context) (gateway.HealthSnapshot, error) {
 	var h gateway.HealthSnapshot
-	b, err := s.readAction(ctx, v1.GetHealth, v1.GetHealthParams{})
+	b, err := s.GetHealthRaw(ctx)
 	if err == nil {
 		err = json.Unmarshal(b, &h)
 	}
