@@ -1,5 +1,7 @@
 # 变更记录
 
+- 2026-12-18：同步 Sera 推荐、热门和详情独立熔断。视频取证失败仍保留列表信息，巡航记录部分成功和原因，管理台区分冷却与等待探测。先升级 LunarVow 再升级 Sera，无需迁移。
+
 - 2026-12-18：QQ 好友视频分享优先使用 NapCat 原生 B 站小程序卡片，生成失败或明确拒收时回退链接。同步后台提示与文档。卡片功能无需新增配置或迁移。迁移 `00015_video_feed_refs.sql` 为见闻保留视频标识。
 
 - 2026-12-18：`docker-compose.yml` 集成 Sera（`ghcr.io/airiseina/sera:latest`），仿照 NapCat 使用命名卷 `sera_data` 持久化配置与登录态并接入 `qq` 内网（WebUI 默认 `127.0.0.1:16100`，网关地址 `ws://bot:8080/bilicat/v1/ws`），同步更新 `.env.example` 新增 `LUNARVOW_SERA_SELF_ID`、`LUNARVOW_SERA_WEBUI_TOKEN`、`LUNARVOW_SERA_WEBUI_PORT` 与 `LUNARVOW_SERA_IMAGE`。

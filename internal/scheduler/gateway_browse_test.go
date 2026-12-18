@@ -197,3 +197,23 @@ func TestGatewayVideoSelection(t *testing.T) {
 		}
 	}
 }
+
+type failedInspector struct{}
+
+func (failedInspector) InspectVideo(context.Context, gateway.VideoRef) (gateway.InspectEvidence, error) {
+	return gateway.InspectEvidence{}, gateway.ActionError("RISK")
+}
+func TestBrowsePartialVideo(t *testing.T) {
+	r, f := browseRunner("bilibili")
+	r.Inspector = failedInspector{}
+	out, err := r.BrowseNow(t.Context(), "id")
+	if err != nil || out.Status != "partial" || out.Reason != "RISK" || f.status != "partial:RISK" || out.Added != 2 {
+		t.Fatal(out, f.status, err)
+	}
+}
+func TestBrowseCircuitIsolation(t *testing.T) {
+	raw := json.RawMessage(`{"circuits":[{"bucket":"video.recommend","state":"open"},{"bucket":"video.view","state":"open"}]}`)
+	if browseBlocked(raw, time.Now(), "video.popular") || !browseBlocked(raw, time.Now(), "video.recommend") {
+		t.Fatal("wrong feed blocked")
+	}
+}

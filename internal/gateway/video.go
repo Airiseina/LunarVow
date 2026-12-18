@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -11,6 +12,11 @@ import (
 	"lunarvow/internal/prompt"
 	"lunarvow/internal/qq"
 )
+
+// ActionError carries a wire error code, never the upstream response body.
+type ActionError string
+
+func (e ActionError) Error() string { return string(e) }
 
 type VideoInspector interface {
 	InspectVideo(context.Context, VideoRef) (InspectEvidence, error)
@@ -204,10 +210,10 @@ func extractSubtitleExcerpt(lines []SubtitleLine, maxRunes int) string {
 }
 
 // BuildVideoLifeFeed keeps the evidence sections separate from the short chat digest.
-func BuildVideoLifeFeed(ctx context.Context, inspector VideoInspector, _ VideoSummarizer, v qq.VideoCard) (string, []string) {
+func BuildVideoLifeFeed(ctx context.Context, inspector VideoInspector, _ VideoSummarizer, v qq.VideoCard) (string, []string, string) {
 	ref := videoSelector(v)
 	inspect, cancel := context.WithTimeout(ctx, 12*time.Second)
-	e, _ := inspector.InspectVideo(inspect, ref)
+	e, inspectErr := inspector.InspectVideo(inspect, ref)
 	cancel()
 	if e.Video.Title != "" {
 		v.Title = e.Video.Title
@@ -249,5 +255,36 @@ func BuildVideoLifeFeed(ctx context.Context, inspector VideoInspector, _ VideoSu
 			fmt.Fprintf(&b, "\n- %s（%d次）", bounded(d.Text, 60), d.Count)
 		}
 	}
-	return b.String(), CommentImages(e)
+	return b.String(), CommentImages(e), videoIssue(e, inspectErr)
+}
+
+// Preserve the feed title even if enrichment failed. An absent optional
+// summary or subtitle is normal and does not constitute a failed request.
+func videoIssue(e InspectEvidence, err error) string {
+	var action ActionError
+	switch {
+	case errors.As(err, &action):
+		return string(action)
+	case errors.Is(err, context.DeadlineExceeded):
+		return "TIMEOUT"
+	case errors.Is(err, ErrOffline):
+		return "OFFLINE"
+	case errors.Is(err, ErrUnsupported):
+		return "UNSUPPORTED"
+	case err != nil:
+		return "UPSTREAM"
+	}
+	for _, r := range e.Reports {
+		switch r.Status {
+		case "blocked", "failed", "timeout":
+			if r.Code != "" {
+				return r.Code
+			}
+			return "UPSTREAM"
+		}
+	}
+	if e.Partial {
+		return "INCOMPLETE"
+	}
+	return ""
 }

@@ -20,6 +20,13 @@ const platform = {
 function view() { return (GatewayView as any).setup({}, { expose: vi.fn() }) }
 
 describe('多平台网关', () => {
+  it('区分等待探测、半开与部分成功', () => {
+    const v = view()
+    expect(v.circuitStatus({ state: 'open', until: '2000-01-01T00:00:00Z' })).toBe('等待下次请求探测')
+    expect(v.circuitStatus({ state: 'open' })).toBe('已熔断')
+    expect(v.circuitStatus({ state: 'half_open' })).toBe('半开')
+    expect(v.browseStatus('partial:RISK')).toContain('部分成功')
+  })
   it('支持预授权，保留未知配置并解析动态列表', () => {
     expect(pages).toContainEqual(['gateway', '多平台网关'])
     const v = view(), d = v.draft(platform)

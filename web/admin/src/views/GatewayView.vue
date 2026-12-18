@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
 import { MessagePlugin, Popconfirm as TPopconfirm, Alert as TAlert } from 'tdesign-vue-next'
 import { gatewayAPI, type GatewayCircuit, type GatewayPlatform, type GatewayRegistration } from '../api'
 import { optionLabel, optionValue } from '../components/pluginSchema'
@@ -121,7 +121,9 @@ function save(d: Draft) {
 function browse(d: Draft) {
   return update(d, async () => {
     const result = await gatewayAPI.browse(d.p.id)
-    MessagePlugin.success('已抓取 ' + result.fetched + ' 条，新增见闻 ' + result.added + ' 条')
+    const summary = '已抓取 ' + result.fetched + ' 条，新增见闻 ' + result.added + ' 条'
+    if (result.status === 'partial') MessagePlugin.warning(summary + '，视频取证不完整（' + result.reason + '）')
+    else MessagePlugin.success(summary)
   }, '')
 }
 function rotate(d: Draft) {
@@ -169,10 +171,22 @@ capabilities['content.browse'] = capabilities.browse_feed
 capabilities['admin.reset_circuit'] = capabilities['admin.reset']
 const buckets: Record<string, string> = {
   auth: '登录认证', 'dm.read': '私信读取', 'dm.write': '私信发送', relation: '关系查询',
-  'video.view': '视频详情', conclusion: '视频总结', subtitle: '字幕读取', comment: '评论读取',
+  'video.view': '视频详情', 'video.recommend': '视频推荐流', 'video.popular': '热门视频', conclusion: '视频总结', subtitle: '字幕读取', comment: '评论读取',
   danmaku: '弹幕读取', 'dynamic.write': '动态发布', browse: '公开巡航', global: '全局',
 }
 const states: Record<string, string> = { open: '已熔断', half_open: '半开', closed: '正常' }
+const clock = ref(Date.now())
+let timer: ReturnType<typeof setInterval>
+onMounted(() => { timer = setInterval(() => { clock.value = Date.now() }, 1000) })
+onBeforeUnmount(() => clearInterval(timer))
+function circuitStatus(c: GatewayCircuit) {
+  if (c.state === 'open' && c.until && Date.parse(c.until) <= clock.value) return '等待下次请求探测'
+  return states[c.state] || c.state
+}
+function browseStatus(status?: string) {
+  if (status?.startsWith('partial:')) return '部分成功，视频取证不完整（' + status.slice(8) + '）'
+  return status || '暂无记录'
+}
 function saveGrants(d: Draft) {
   return update(d, () => gatewayAPI.grants(d.p.id, d.grants, d.enabled), '授权已保存', true)
 }
@@ -265,7 +279,7 @@ onMounted(load)
             <small>当前客户端未声明巡航表单项，保持 {} 即可。</small>
             <textarea v-model="d.json" aria-label="高级巡航参数" />
           </details>
-          <small>最近巡航 {{ date(d.p.settings.last_browse_at) }} · {{ d.p.settings.last_browse_status || '暂无记录' }} · 下次 {{ date(d.p.settings.next_browse_at) }}</small>
+          <small>最近巡航 {{ date(d.p.settings.last_browse_at) }} · {{ browseStatus(d.p.settings.last_browse_status) }} · 下次 {{ date(d.p.settings.next_browse_at) }}</small>
           <div class="actions">
             <t-button type="submit" :loading="pending.has(d.p.id)">保存配置</t-button>
             <t-button v-if="canBrowse(d.p)" type="button" variant="outline" :disabled="!d.p.online" @click="browse(d)">立即试刷</t-button>
@@ -296,8 +310,8 @@ onMounted(load)
           <small v-if="!d.p.health_json?.circuits?.length">客户端尚未上报熔断状态。</small>
           <div v-for="c in d.p.health_json?.circuits" :key="c.bucket" class="line">
             <div class="grow">{{ buckets[c.bucket] || capabilities[c.bucket]?.[0] || c.bucket }}
-              <span :class="['pill', tripped(c.state) ? 'bad' : 'good']">{{ states[c.state] || c.state }}</span>
-              <small>{{ c.bucket }} · {{ c.reason || '无异常说明' }} <span v-if="c.until">预计恢复 {{ date(c.until) }}</span></small>
+              <span :class="['pill', tripped(c.state) ? 'bad' : 'good']">{{ circuitStatus(c) }}</span>
+              <small>{{ c.bucket }} · {{ c.reason || '无异常说明' }} <span v-if="c.until">允许探测 {{ date(c.until) }}</span></small>
             </div>
             <t-button v-if="tripped(c.state)" variant="outline" @click="reset(d, c)">复位熔断</t-button>
           </div>

@@ -40,6 +40,7 @@ type GatewayBrowseRunner struct {
 	running          sync.Map
 }
 type GatewayBrowseSummary struct {
+	Reason  string `json:"reason,omitempty"`
 	Added   int    `json:"added"`
 	Fetched int    `json:"fetched"`
 	Status  string `json:"status"`
@@ -104,7 +105,7 @@ func (r *GatewayBrowseRunner) BrowseNow(ctx context.Context, id string) (Gateway
 	return r.run(ctx, p, time.Now(), true)
 }
 
-func browseBlocked(raw json.RawMessage, now time.Time) bool {
+func browseBlocked(raw json.RawMessage, now time.Time, feed string) bool {
 	var h gateway.HealthSnapshot
 	if json.Unmarshal(raw, &h) != nil {
 		return false
@@ -114,7 +115,7 @@ func browseBlocked(raw json.RawMessage, now time.Time) bool {
 	}
 	for _, c := range h.Circuits {
 		switch c.Bucket {
-		case "auth", "browse", "content.browse", "browse_feed", "global":
+		case "auth", "browse", "content.browse", "browse_feed", "global", feed:
 			if c.State == "open" && (c.Until == nil || c.Until.After(now)) {
 				return true
 			}
@@ -143,9 +144,20 @@ func (r *GatewayBrowseRunner) run(ctx context.Context, p store.GatewayPlatform, 
 		if start := activeBrowseTime(now, c); !manual && start.After(now) {
 			next = start
 		}
-		err = errors.Join(err, r.Store.RecordGatewayBrowseRun(db, p.SourceID, out.Status, next))
+		record := out.Status
+		if record == "partial" {
+			record += ":" + out.Reason
+		}
+		err = errors.Join(err, r.Store.RecordGatewayBrowseRun(db, p.SourceID, record, next))
 	}()
 	session := r.Hub.Session(p.SourceID)
+	feed := ""
+	if session != nil && p.Protocol == "bilicat.v1" {
+		feed = "video.popular"
+		if session.HasCapability("video.recommend") {
+			feed = "video.recommend"
+		}
+	}
 	switch {
 	case !manual && activeBrowseTime(now, c).After(now):
 		out.Status = "outside_window"
@@ -154,7 +166,7 @@ func (r *GatewayBrowseRunner) run(ctx context.Context, p store.GatewayPlatform, 
 	case p.Protocol == "bilicat.v1" && !session.HasCapability("video.recommend") && !session.HasCapability("video.popular"),
 		p.Protocol != "bilicat.v1" && !session.HasCapability("content.browse") && !session.HasCapability("browse_feed"):
 		out.Status = "skipped_ungranted"
-	case browseBlocked(p.HealthJSON, now):
+	case browseBlocked(p.HealthJSON, now, feed):
 		out.Status = "skipped_circuit"
 	default:
 		work, stop := context.WithTimeout(ctx, 90*time.Second)
@@ -193,7 +205,11 @@ func (r *GatewayBrowseRunner) run(ctx context.Context, p store.GatewayPlatform, 
 				if len(refs) > 0 {
 					refs[0].Title, refs[0].Author = item.Title, item.Author
 					item.URL = refs[0].URL
-					item.Text, item.Images = gateway.BuildVideoLifeFeed(work, r.Inspector, r.Summarizer, refs[0])
+					var issue string
+					item.Text, item.Images, issue = gateway.BuildVideoLifeFeed(work, r.Inspector, r.Summarizer, refs[0])
+					if out.Reason == "" {
+						out.Reason = issue
+					}
 				}
 			}
 			feed := gatewayLifeFeed(r.LifeFeedSourceID, p, item)
@@ -206,6 +222,9 @@ func (r *GatewayBrowseRunner) run(ctx context.Context, p store.GatewayPlatform, 
 			}
 		}
 		out.Status = "ok"
+		if out.Reason != "" {
+			out.Status = "partial"
+		}
 	}
 	return out, nil
 }

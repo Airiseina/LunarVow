@@ -21,7 +21,7 @@ func TestBuildVideoLifeFeed(t *testing.T) {
 		e.TopComments = append(e.TopComments, Comment{Likes: int64(i), Text: fmt.Sprintf("热评%d!", i), Pictures: []string{pic, pic}})
 		e.DanmakuClusters = append(e.DanmakuClusters, DanmakuCluster{Text: fmt.Sprintf("弹幕%d!", i), Count: i})
 	}
-	text, images := BuildVideoLifeFeed(t.Context(), feedInspector{e}, nil, qq.VideoCard{BVID: "BV1234567890", Title: "标题", Author: "作者"})
+	text, images, _ := BuildVideoLifeFeed(t.Context(), feedInspector{e}, nil, qq.VideoCard{BVID: "BV1234567890", Title: "标题", Author: "作者"})
 	for _, want := range []string{"标题", "作者", "章节", "课代表", "热评4!", "弹幕5!", e.OfficialSummary} {
 		if !strings.Contains(text, want) {
 			t.Fatal(text)
@@ -52,7 +52,7 @@ func TestVideoSubtitleExcerpt(t *testing.T) {
 	}
 	want := "开头 " + strings.Repeat("界", 997)
 	c := &captureVideoEvidence{}
-	text, images := BuildVideoLifeFeed(t.Context(), feedInspector{e}, c, qq.VideoCard{})
+	text, images, _ := BuildVideoLifeFeed(t.Context(), feedInspector{e}, c, qq.VideoCard{})
 	_, block, _ := strings.Cut(text, "\n\n视频字幕\n")
 	sub, rest, ok := strings.Cut(block, "\n\n评论区总结 Bot / 精选热评")
 	if !ok || sub != want || !strings.Contains(rest, "热评\n\n热门弹幕\n- 精彩（3次）") || strings.Join(images, ",") != "pic" || c.calls != 0 {
@@ -63,7 +63,7 @@ func TestVideoSubtitleExcerpt(t *testing.T) {
 		t.Fatal(err, c.ev)
 	}
 	e.SubtitleLines = nil
-	text, _ = BuildVideoLifeFeed(t.Context(), feedInspector{e}, c, qq.VideoCard{})
+	text, _, _ = BuildVideoLifeFeed(t.Context(), feedInspector{e}, c, qq.VideoCard{})
 	if !strings.Contains(text, "\n\n视频简介\n简介\n\n评论区") {
 		t.Fatal(text)
 	}

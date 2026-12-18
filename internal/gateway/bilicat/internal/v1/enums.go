@@ -21,16 +21,18 @@ const (
 type Bucket string
 
 const (
-	BucketAuth         Bucket = "auth"
-	BucketDMRead       Bucket = "dm.read"
-	BucketDMWrite      Bucket = "dm.write"
-	BucketRelation     Bucket = "relation"
-	BucketVideoView    Bucket = "video.view"
-	BucketConclusion   Bucket = "conclusion"
-	BucketSubtitle     Bucket = "subtitle"
-	BucketComment      Bucket = "comment"
-	BucketDanmaku      Bucket = "danmaku"
-	BucketDynamicWrite Bucket = "dynamic.write"
+	BucketAuth           Bucket = "auth"
+	BucketDMRead         Bucket = "dm.read"
+	BucketDMWrite        Bucket = "dm.write"
+	BucketRelation       Bucket = "relation"
+	BucketVideoView      Bucket = "video.view"
+	BucketVideoRecommend Bucket = "video.recommend"
+	BucketVideoPopular   Bucket = "video.popular"
+	BucketConclusion     Bucket = "conclusion"
+	BucketSubtitle       Bucket = "subtitle"
+	BucketComment        Bucket = "comment"
+	BucketDanmaku        Bucket = "danmaku"
+	BucketDynamicWrite   Bucket = "dynamic.write"
 )
 
 type ErrorCode string

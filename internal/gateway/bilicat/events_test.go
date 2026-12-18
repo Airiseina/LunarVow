@@ -161,6 +161,12 @@ func TestReliable(t *testing.T) {
 	if !<-c.db.presence || len(c.ready) > 0 {
 		t.Fatal("presence or duplicate callback")
 	}
+	for _, scope := range []string{"video.popular", "video.recommend"} {
+		c.send("status.changed", v1.StatusData{Scope: scope, Previous: "closed", Current: "open", Reason: "RISK"})
+		if (<-c.alerts).Scope != scope || !<-c.db.presence {
+			t.Fatal(scope)
+		}
+	}
 	c.send("status.changed", v1.StatusData{Scope: "dm.write", Previous: "closed", Current: "open", Reason: "risk"})
 	if (<-c.alerts).Current != "open" || !<-c.db.presence {
 		t.Fatal("status")

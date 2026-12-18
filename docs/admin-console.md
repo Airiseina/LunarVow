@@ -18,6 +18,8 @@
 
 ## 2. 18 个管理页面与核心接口
 
+巡航显示「部分成功」时，可查看原因码和 Sera 的 video 日志。推荐流、热门视频和视频详情独立保护。等待探测表示冷却已结束，下一次真实请求成功后才恢复。
+
 **视频转发测试会真实发送。** 在「多平台网关」选择 B 站平台、视频和已审核绑定的 ≥60 分 QQ 好友。界面调用 `POST /api/admin/gateway/platforms/:id/test/send-video`，选择 `channel=qq` 时返回 `queued` 仅表示进入 QQ 队列，`format=mini_app_ark` 和 `fallback=text` 表示计划的发送方式。请在接收端确认能打开对应视频。若收到链接，参阅[卡片排障](multi-platform-gateway.md#bilibili)。`channel=client` 走 B 站私信及其独立对账流程。
 
 | 路由 / 页面 | 主要接口与功能 |

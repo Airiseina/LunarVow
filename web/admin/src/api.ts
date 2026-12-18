@@ -129,7 +129,7 @@ export const gatewayAPI = {
     api<{ id: string }>(platformPath(id) + '/grants', { method: 'PUT', body: JSON.stringify({ granted_capabilities, enabled }) }),
   settings: (id: string, settings: GatewaySettings & { display_name?: string }) =>
     api<GatewayPlatform>(platformPath(id) + '/settings', { method: 'PUT', body: JSON.stringify(settings) }),
-  browse: (id: string) => post<{ status: string; fetched: number; added: number }>(platformPath(id) + '/browse-now', {}),
+  browse: (id: string) => post<{ status: string; fetched: number; added: number; reason?: string }>(platformPath(id) + '/browse-now', {}),
   reset: (id: string, circuit: GatewayCircuit) =>
     post<{ id: string }>(platformPath(id) + '/circuit/reset', { bucket: circuit.bucket, expected_revision: circuit.revision }),
   disable: (id: string) => api<{ id: string }>(platformPath(id), { method: 'DELETE' }),

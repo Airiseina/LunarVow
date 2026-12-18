@@ -108,7 +108,7 @@ type HeartbeatData struct {
 	LastPollAt    *UTC   `json:"last_poll_at"`
 }
 type StatusData struct {
-	Scope    string `json:"scope" enum:"auth,dm.read,dm.write,relation,video.view,conclusion,subtitle,comment,danmaku,dynamic.write,link,storage,discovery,peer"`
+	Scope    string `json:"scope" enum:"auth,dm.read,dm.write,relation,video.view,video.recommend,video.popular,conclusion,subtitle,comment,danmaku,dynamic.write,link,storage,discovery,peer"`
 	Previous string `json:"previous"`
 	Current  string `json:"current"`
 	Reason   string `json:"reason"`

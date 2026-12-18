@@ -3,7 +3,6 @@ package bilicat
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"strings"
 	"time"
 
@@ -63,7 +62,7 @@ func (s *Session) call(ctx context.Context, q request) (response, error) {
 			return response{Outcome: "unknown"}, errProtocol
 		}
 		if a.Status == "failed" && q.ActionID == "" {
-			return a, errors.New(a.Code)
+			return a, gateway.ActionError(a.Code)
 		}
 		return a, nil
 	case <-ctx.Done():
