@@ -510,7 +510,8 @@ const gatewayClaimSQL = `WITH candidate AS (
  WHERE st.source_id=a.source_id AND st.peer_id=a.destination AND NOT m.revoked AND NOT st.privacy_denied AND st.unresolved_action_id IS NULL
  AND (st.not_before IS NULL OR st.not_before<=now())
  AND (st.last_block_seq IS NULL OR (length(m.seq),m.seq)>(length(st.last_block_seq),st.last_block_seq))
- AND (st.last_consumed_seq IS NULL OR (length(m.seq),m.seq)>(length(st.last_consumed_seq),st.last_consumed_seq)))
+ AND (st.last_consumed_seq IS NULL OR (length(m.seq),m.seq)>(length(st.last_consumed_seq),st.last_consumed_seq)
+      OR (a.operation='send_dm_video' AND m.seq=st.last_consumed_seq AND o.payload @> '{"allow_replied":true}'::jsonb)))
  AND o.next_attempt_at <= now() AND o.expires_at > now()
  ORDER BY o.next_attempt_at, o.action_id
  LIMIT 1 FOR UPDATE OF o SKIP LOCKED

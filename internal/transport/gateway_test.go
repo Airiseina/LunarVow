@@ -273,7 +273,7 @@ func TestGatewayDiagnosticsHTTP(t *testing.T) {
 		}
 	}
 	r := s.sent
-	if id, err := uuid.Parse(r.ActionID); err != nil || id.Version() != 4 || r.IdempotencyKey != "admin_test:"+r.ActionID || r.ReplyTo.PeerID != "1" || r.ReplyTo.Seq != "2" || time.Until(r.ExpiresAt) < 9*time.Minute {
+	if id, err := uuid.Parse(r.ActionID); err != nil || id.Version() != 4 || r.IdempotencyKey != "admin_test:"+r.ActionID || !r.AllowReplied || r.ReplyTo.PeerID != "1" || r.ReplyTo.Seq != "2" || time.Until(r.ExpiresAt) < 9*time.Minute {
 		t.Fatal(r)
 	}
 	for op, bodies := range map[string][]string{
@@ -297,7 +297,7 @@ func TestGatewayDiagnosticsHTTP(t *testing.T) {
 	s.failure = errors.New("secret")
 	post("health", "{}", 502)
 	post("send-video", `{"channel":"client","video":{"aid":"42"},"peer_id":"1","reply_to":{"seq":"2","msg_key":"3","occurred_at":"2026-12-16T01:02:03Z"}}`, 200)
-	if s.sent.MediaRef == nil || s.sent.MediaRef.AID != "42" {
+	if !s.sent.AllowReplied || s.sent.MediaRef == nil || s.sent.MediaRef.AID != "42" {
 		t.Fatal(s.sent)
 	}
 	post("send-video", `{"channel":"client","video":{"aid":"42"},"peer_id":"1"}`, 400)

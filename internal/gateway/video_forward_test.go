@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"lunarvow/internal/model"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/router"
@@ -60,7 +61,7 @@ func TestForwardVideoPaths(t *testing.T) {
 	r, f, m := dmTest(t)
 	db := &videoFixture{dmFixture: f}
 	r.db = db
-	if ok, err := r.ForwardVideo(t.Context(), m); !ok || err != nil || f.action.Operation != "send_dm_video" || !strings.Contains(string(f.action.Payload), `"aid":"123"`) {
+	if ok, err := r.ForwardVideo(t.Context(), m); !ok || err != nil || f.action.Operation != "send_dm_video" || strings.Contains(string(f.action.Payload), "allow_replied") || !strings.Contains(string(f.action.Payload), `"aid":"123"`) {
 		t.Fatal(err, f.action)
 	}
 	m.Text = "发我QQ"
@@ -87,6 +88,11 @@ func (f *videoFixture) VideoBinding(context.Context, string, string, string) (*s
 	return f.b, nil
 }
 func (f *videoFixture) CanShareQQVideo(context.Context, string, string) bool { return true }
+func (f *videoFixture) VideoAnchor(context.Context, store.PlatformBinding) (store.ChannelInboxEvent, string, string, error) {
+	now := time.Now()
+	return store.ChannelInboxEvent{PlatformMessageID: "key", Seq: "42", PlatformAt: &now}, "event", "thread", nil
+}
+
 func TestQQVideoTurn(t *testing.T) {
 	r, f, _ := dmTest(t)
 	db := &videoFixture{dmFixture: f}
@@ -101,6 +107,18 @@ func TestQQVideoTurn(t *testing.T) {
 	if !strings.Contains(r.ForwardFromQQ(t.Context(), turn, nil, true), "BV1234567890") {
 		t.Fatal("bound")
 	}
+	db.b.VideoForwardTarget = "client"
+	db.b.ExternalUserID = "peer"
+	f.state.LastConsumedSeq = new("42")
+	got := r.ForwardFromQQ(t.Context(), turn, nil, true)
+	var payload dmPayload
+	if f.action.Operation != "send_dm_video" || json.Unmarshal(f.action.Payload, &payload) != nil || !payload.AllowReplied || payload.ReplyTo.Seq != "42" {
+		t.Fatal(got, string(f.action.Payload))
+	}
+	if err := r.send(t.Context(), "source"); err != nil || !f.sent.AllowReplied {
+		t.Fatal(err, f.sent)
+	}
+	db.b.VideoForwardTarget = "qq"
 	r.QQFriend = func(context.Context, string) bool { return false }
 	if strings.Contains(r.ForwardFromQQ(t.Context(), turn, nil, true), "BV1234567890") {
 		t.Fatal("removed friend")

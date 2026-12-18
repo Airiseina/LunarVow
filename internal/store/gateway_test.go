@@ -31,7 +31,7 @@ func TestGatewaySourceBoundaries(t *testing.T) {
 			t.Fatal(want)
 		}
 	}
-	for _, want := range []string{"NOT st.privacy_denied", "st.unresolved_action_id IS NULL", "st.last_block_seq", "st.last_consumed_seq", "NOT m.revoked"} {
+	for _, want := range []string{"NOT st.privacy_denied", "st.unresolved_action_id IS NULL", "st.last_block_seq", "st.last_consumed_seq", "a.operation='send_dm_video' AND m.seq=st.last_consumed_seq", `o.payload @> '{"allow_replied":true}'`, "NOT m.revoked"} {
 		if !strings.Contains(gatewayClaimSQL, want) {
 			t.Fatal(want)
 		}

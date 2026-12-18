@@ -59,6 +59,7 @@ type ReplyTarget struct {
 }
 
 type OutboundRequest struct {
+	AllowReplied                           bool
 	ActionID, IdempotencyKey, PeerID, Text string
 	ExpiresAt                              time.Time
 	ReplyTo                                ReplyTarget

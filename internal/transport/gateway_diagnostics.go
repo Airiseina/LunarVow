@@ -251,7 +251,7 @@ func (a *GatewayAdmin) testGateway(c *gin.Context, ctx context.Context, p store.
 			}
 		}
 		action := uuid.NewString()
-		req := gateway.OutboundRequest{MediaRef: media, ActionID: action, IdempotencyKey: "admin_test:" + action, PeerID: peer, Text: in.Text, ReplyTo: target, ExpiresAt: time.Now().UTC().Add(10 * time.Minute)}
+		req := gateway.OutboundRequest{AllowReplied: true, MediaRef: media, ActionID: action, IdempotencyKey: "admin_test:" + action, PeerID: peer, Text: in.Text, ReplyTo: target, ExpiresAt: time.Now().UTC().Add(10 * time.Minute)}
 		send, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		out, err := a.Hub.SendDM(send, id, req)

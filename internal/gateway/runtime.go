@@ -104,9 +104,10 @@ func blocked(st store.ChannelSendState, seq string) bool {
 }
 
 type dmPayload struct {
-	Video   *VideoRef   `json:"video,omitempty"`
-	Text    string      `json:"text"`
-	ReplyTo ReplyTarget `json:"reply_to"`
+	AllowReplied bool        `json:"allow_replied,omitempty"`
+	Video        *VideoRef   `json:"video,omitempty"`
+	Text         string      `json:"text"`
+	ReplyTo      ReplyTarget `json:"reply_to"`
 }
 
 func dmVideos(m InboundMessage) []qq.VideoCard {
@@ -244,26 +245,28 @@ func (r *Runtime) chat(ctx context.Context, m InboundMessage, video, search stri
 	if m.Platform == "bilibili" && model.VideoShareIntent(reply) {
 		m.selected, m.note = selectedVideo(reply, input, m.candidates)
 		if m.selected != nil && m.selected.BVID == "" {
-			return r.enqueueReply(ctx, m, p, "没找到那条视频，再告诉我一下吧。", nil)
+			return r.enqueueReply(ctx, m, p, dmPayload{Text: "没找到那条视频，再告诉我一下吧。"})
 		}
 		_, err = r.ForwardVideo(ctx, m)
 		return err
 	}
-	return r.enqueueReply(ctx, m, p, reply, nil)
+	return r.enqueueReply(ctx, m, p, dmPayload{Text: reply})
 }
 
-func (r *Runtime) enqueueReply(ctx context.Context, m InboundMessage, p store.GatewayPlatform, reply string, ref *VideoRef) error {
+func (r *Runtime) enqueueReply(ctx context.Context, m InboundMessage, p store.GatewayPlatform, dm dmPayload) error {
 	logger := slog.With("source_id", m.SourceID)
 	target := ReplyTarget{PeerID: m.PeerID, MsgKey: m.MsgKey, Seq: m.Seq}
 	if m.OccurredAt != nil {
 		target.OccurredAt = *m.OccurredAt
 	}
-	payload, err := json.Marshal(dmPayload{Video: ref, Text: bounded(reply, p.Settings.DMReplyMaxChars), ReplyTo: target})
+	dm.Text = bounded(dm.Text, p.Settings.DMReplyMaxChars)
+	dm.ReplyTo = target
+	payload, err := json.Marshal(dm)
 	if err != nil {
 		return err
 	}
 	op := "send_dm_text"
-	if ref != nil {
+	if dm.Video != nil {
 		op = "send_dm_video"
 	}
 	if p.Protocol == "channel.v1" {
@@ -327,7 +330,7 @@ func (r *Runtime) send(ctx context.Context, id string) error {
 		payload.Video = nil
 	}
 	call, stop := context.WithTimeout(ctx, 15*time.Second)
-	result, err := r.hub.SendDM(call, id, OutboundRequest{ActionID: a.ActionID, IdempotencyKey: a.IdempotencyKey, PeerID: a.PeerID, Text: payload.Text, MediaRef: payload.Video, ReplyTo: payload.ReplyTo, ExpiresAt: a.ExpiresAt})
+	result, err := r.hub.SendDM(call, id, OutboundRequest{ActionID: a.ActionID, IdempotencyKey: a.IdempotencyKey, PeerID: a.PeerID, Text: payload.Text, MediaRef: payload.Video, AllowReplied: payload.AllowReplied, ReplyTo: payload.ReplyTo, ExpiresAt: a.ExpiresAt})
 	stop()
 	if err != nil && result.Outcome != "not_sent" {
 		result.Outcome = "unknown"

@@ -89,7 +89,7 @@ func (r *Runtime) pickVideo(ctx context.Context, refs []qq.VideoCard) (VideoRef,
 	return ref, v.Title
 }
 
-func (r *Runtime) queueCard(ctx context.Context, m InboundMessage, p store.GatewayPlatform, v VideoRef) error {
+func (r *Runtime) queueCard(ctx context.Context, m InboundMessage, p store.GatewayPlatform, dm dmPayload) error {
 	if m.MsgKey == "" || m.Seq == "" || m.OccurredAt == nil || m.OccurredAt.IsZero() || p.Protocol != "bilicat.v1" {
 		return ErrUnsupported
 	}
@@ -97,10 +97,15 @@ func (r *Runtime) queueCard(ctx context.Context, m InboundMessage, p store.Gatew
 	if err != nil {
 		return err
 	}
+	// QQ 转发可复用刚回复过的私信，仍保留非互关限制和其他发送保护。
+	if dm.AllowReplied && st.LastConsumedSeq != nil && *st.LastConsumedSeq == m.Seq {
+		st.LastConsumedSeq = nil
+	}
 	if blocked(st, m.Seq) {
 		return ErrUnsupported
 	}
-	return r.enqueueReply(ctx, m, p, "看看这个～", &v)
+	dm.Text = "看看这个～"
+	return r.enqueueReply(ctx, m, p, dm)
 }
 
 func (r *Runtime) forwardVideo(ctx context.Context, m InboundMessage) (bool, error) {
@@ -120,7 +125,7 @@ func (r *Runtime) forwardVideo(ctx context.Context, m InboundMessage) (bool, err
 		if s == nil || !s.HasCapability("dm.text") {
 			return true, ErrUnsupported
 		}
-		return true, r.enqueueReply(ctx, m, p, text, nil)
+		return true, r.enqueueReply(ctx, m, p, dmPayload{Text: text})
 	}
 	b, err := r.db.ApprovedGatewayBinding(ctx, m.SourceID, m.PeerID)
 	if err != nil {
@@ -161,7 +166,7 @@ func (r *Runtime) forwardVideo(ctx context.Context, m InboundMessage) (bool, err
 		}
 		return feedback("已经安排发到你 QQ 啦。")
 	}
-	return true, r.queueCard(ctx, m, p, v)
+	return true, r.queueCard(ctx, m, p, dmPayload{Video: &v})
 }
 
 func (r *Runtime) sendBound(ctx context.Context, b store.PlatformBinding, v VideoRef, title, note, key string) error {
@@ -290,7 +295,7 @@ func (r *Runtime) ForwardFromQQ(ctx context.Context, t *store.Turn, input []mode
 		return "先在 B 站私信我一下吧，我得有条能回复的消息。"
 	}
 	msg := InboundMessage{SourceID: b.GatewaySourceID, PeerID: b.ExternalUserID, EventID: event, ThreadID: thread, WireEventID: "qq-video:" + t.ID, MsgKey: a.PlatformMessageID, Seq: a.Seq, OccurredAt: a.PlatformAt}
-	if r.queueCard(ctx, msg, p, v) != nil {
+	if r.queueCard(ctx, msg, p, dmPayload{Video: &v, AllowReplied: true}) != nil {
 		return "B 站这条私信暂时不能回复，重新私信我一下吧。"
 	}
 	return "已经安排发到 B 站啦。"

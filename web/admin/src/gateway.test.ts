@@ -190,7 +190,7 @@ describe('多平台网关', () => {
     await v.loadRecent()
     expect(v.share.actor).toBe('123')
   })
-  it('从最近记录与取证结果回填参数，发送后直接对账', async () => {
+  it('从最近记录与视频信息自动填写，发送后直接查询', async () => {
     const p = { ...platform, protocol: 'bilicat.v1' }
     const v = (GatewayTests as any).setup({ p }, { emit: vi.fn(), expose: vi.fn() })
     const inbound = { peer_id: '1', seq: '2', msg_key: '3', platform_at: '2026-12-17T01:02:03Z' }
@@ -214,6 +214,8 @@ describe('多平台网关', () => {
     await v.send()
     expect(JSON.parse(String(fetch.mock.calls.at(-1)![1].body))).toEqual({ peer_id: '1', text: '你好', reply_to: v.reply })
     expect(v.report.value.status).toContain('REPLIED')
+    expect(v.report.value.explanation).toContain('这条私信之前已经回复过')
+    expect(v.report.value.json).toContain('REPLIED')
     await v.reconcile(v.receipt.value)
     expect(JSON.parse(String(fetch.mock.calls.at(-1)![1].body))).toEqual(receipt)
     v.share.input = 'av42'
@@ -226,6 +228,16 @@ describe('多平台网关', () => {
     await v.sendVideo()
     expect(JSON.parse(String(fetch.mock.calls.at(-1)![1].body))).toEqual({ channel: 'qq', video: { bvid: 'BV1234567890' }, qq_actor_id: '88888', note: '' })
   })
+  it.each([
+    ['NON_MUTUAL_LIMIT', '只能发送 1 条'], ['SUPERSEDED', '最新一条'], ['RATE_LIMIT', '冷却保护'],
+    ['PEER_DENIED', '私信拒收'], ['UNCONFIRMED', '切勿盲目重发'], ['REJECTED', '已被撤回'],
+    ['confirmed', '平台已确认发送成功'], ['queued', '已加入发送队列'],
+  ])('解释发送结果 %s', async (key, hint) => {
+    const v = (GatewayTests as any).setup({ p: platform }, { emit: vi.fn(), expose: vi.fn() })
+    const result = key === key.toUpperCase() ? { outcome: 'not_sent', code: key } : { outcome: key }
+    await v.test('发送', async () => ({ result }))
+    expect(v.report.value.explanation).toContain(hint)
+  })
   it.each(['bilicat.v1', 'channel.v1'])('功能测试按协议展示 %s', async protocol => {
     const component = GatewayView as any
     const app = createSSRApp({ ...component, setup(props: any, ctx: any) {
@@ -237,8 +249,8 @@ describe('多平台网关', () => {
     const slot = { setup(_: any, { slots }: any) { return () => h('div', slots.default?.()) } }
     for (const name of ['t-drawer', 't-button', 't-switch', 't-tag', 't-dialog']) app.component(name, slot)
     const html = await renderToString(app)
-    for (const name of ['实时自检', '刷新最近记录', '视频 / 内容取证', '送达对账查询', '手动发送测试私信', '发送测试私信']) expect(html).toContain(name)
-    for (const name of ['视频热评', '视频弹幕', '关注关系查询', '私信回复复核']) expect(html.includes(name)).toBe(protocol === 'bilicat.v1')
+    for (const name of ['检查客户端状态', '立刻刷一次视频', '刷新最近记录', protocol === 'bilicat.v1' ? '读取视频内容（AI 总结 + 热评）' : '读取内容摘要', '读取内容', '查询消息是否发成功', '查询是否发成功', '防重编号 (idempotency_key)', '手动发送测试私信', '发送测试私信']) expect(html).toContain(name)
+    for (const name of ['视频热评', '视频弹幕', '查看是否互关 / 拉黑', '查看关系', '检查这条私信是否已回复', '检查是否已回复', '已互关好友可直接发送', '消息编号 (msg_key)']) expect(html.includes(name)).toBe(protocol === 'bilicat.v1')
   })
   it('按来源筛选见闻并显示平台和账号', () => {
     const v = (LifeFeedView as any).setup({}, { expose: vi.fn() })

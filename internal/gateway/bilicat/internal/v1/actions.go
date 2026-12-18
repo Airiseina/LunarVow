@@ -126,15 +126,17 @@ type GetVideoDanmakuParams struct {
 func (GetVideoDanmakuParams) isReadParams() {}
 
 type SendDMTextParams struct {
-	ReplyTo ReplyTarget `json:"reply_to"`
-	Text    string      `json:"text"`
+	AllowReplied bool        `json:"allow_replied,omitempty"`
+	ReplyTo      ReplyTarget `json:"reply_to"`
+	Text         string      `json:"text"`
 }
 
 func (SendDMTextParams) isWriteParams() {}
 
 type SendDMVideoParams struct {
-	ReplyTo ReplyTarget  `json:"reply_to"`
-	Video   SendVideoRef `json:"video"`
+	AllowReplied bool         `json:"allow_replied,omitempty"`
+	ReplyTo      ReplyTarget  `json:"reply_to"`
+	Video        SendVideoRef `json:"video"`
 }
 
 func (SendDMVideoParams) isWriteParams() {}

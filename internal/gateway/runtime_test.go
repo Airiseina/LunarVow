@@ -141,7 +141,7 @@ func TestDMDeliveryAndReconciliation(t *testing.T) {
 			if strings.Contains(f.chatText, "private_only") || f.action.Operation != "send_dm_text" || f.action.IdempotencyKey != "wire" || time.Until(f.action.ExpiresAt) < 9*time.Minute {
 				t.Fatal(f.chatText, f.action)
 			}
-			if e := r.send(t.Context(), "source"); e != nil || f.settled != tc.want || f.code != tc.code || f.sent.Text != "你好呀" || f.sent.PeerID != "peer" || f.sent.ReplyTo.MsgKey != "key" || f.sent.ReplyTo.Seq != "42" || !f.sent.ReplyTo.OccurredAt.Equal(*m.OccurredAt) {
+			if e := r.send(t.Context(), "source"); e != nil || f.settled != tc.want || f.code != tc.code || f.sent.AllowReplied || f.sent.Text != "你好呀" || f.sent.PeerID != "peer" || f.sent.ReplyTo.MsgKey != "key" || f.sent.ReplyTo.Seq != "42" || !f.sent.ReplyTo.OccurredAt.Equal(*m.OccurredAt) {
 				t.Fatal(e, f.settled, f.sent)
 			}
 			if f.settled == "unknown" {

@@ -29,11 +29,11 @@ func TestVideoRPC(t *testing.T) {
 	c.connect("resume")
 	results := make(chan gateway.OutboundResult, 1)
 	go func() {
-		out, _ := c.hub.SendDM(c.ctx, "source", gateway.OutboundRequest{PeerID: "2", ActionID: other, IdempotencyKey: "card", MediaRef: &gateway.VideoRef{AID: "123"}, ReplyTo: gateway.ReplyTarget{MsgKey: "3", Seq: "4", OccurredAt: time.Now()}, ExpiresAt: time.Now().Add(time.Minute)})
+		out, _ := c.hub.SendDM(c.ctx, "source", gateway.OutboundRequest{PeerID: "2", ActionID: other, IdempotencyKey: "card", AllowReplied: true, MediaRef: &gateway.VideoRef{AID: "123"}, ReplyTo: gateway.ReplyTarget{MsgKey: "3", Seq: "4", OccurredAt: time.Now()}, ExpiresAt: time.Now().Add(time.Minute)})
 		results <- out
 	}()
 	q := c.request()
-	if q.Action != v1.SendDMVideo || q.Key != "card" {
+	if q.Action != v1.SendDMVideo || q.Key != "card" || q.Params.(map[string]any)["allow_replied"] != true {
 		t.Fatal(q)
 	}
 	receipt := v1.Receipt{ActionID: other, PeerID: "2", MsgKey: "5", MsgType: 7, Format: "video_card", Evidence: "platform_ack", ConfirmedAt: utc(time.Now())}
@@ -61,10 +61,15 @@ func TestRPC(t *testing.T) {
 	results := make(chan gateway.OutboundResult, 1)
 	send := func() { out, _ := c.hub.SendDM(c.ctx, "source", r); results <- out }
 	for _, outcome := range []string{"confirmed", "not_sent", "unknown"} {
+		r.AllowReplied = outcome == "confirmed"
 		go send()
 		q := c.request()
 		if q.Action != v1.SendDMText || q.ActionID != other || q.Key != "key" {
 			t.Fatal(q)
+		}
+		allow, present := q.Params.(map[string]any)["allow_replied"]
+		if present != r.AllowReplied || present && allow != true {
+			t.Fatal(q.Params)
 		}
 		switch outcome {
 		case "confirmed":
