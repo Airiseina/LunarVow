@@ -43,7 +43,8 @@ flowchart LR
 
 | Worker | 代码位置 | 驱动方式 | 核心职责 | 上下文隔离与容错边界 |
 | --- | --- | --- | --- | --- |
-| **Ingress Router（入站状态图）** | `internal/router/`、`internal/workflow/` | 实时事件（OneBot WS） | 基于 `tRPC-Agent-Go` `StateGraph` 完成消息规范化、幂等去重、负分/红线准入与严格互斥分流（私聊/群 `@` 直通、低分群静默、高分群未 `@` 入 50 条有界队列） | 仅做确定性代码路由与短事务入库，零 LLM 调用 |
+| **Ingress Router（入站状态图）** | `internal/gateway/` | Sera 与通用平台接入、私信、视频取证和转发，QQ 消息仍由 NapCat 收发 |
+| `internal/router/`、`internal/workflow/` | 实时事件（OneBot WS） | 基于 `tRPC-Agent-Go` `StateGraph` 完成消息规范化、幂等去重、负分/红线准入与严格互斥分流（私聊/群 `@` 直通、低分群静默、高分群未 `@` 入 50 条有界队列） | 仅做确定性代码路由与短事务入库，零 LLM 调用 |
 | **Route Worker（联网分流）** | `internal/qqruntime/`（`routeLoop`）、`internal/store/routes.go` | 实时按需（`jobs: chat_lookup_route`） | 仅对含实时信息查询特征的消息调用轻量 `router` 模型，决定直走普通聊天或签发 `chat.lookup.v1` Ticket | 普通闲聊直接跳过（零多余路由 Token）；超时或失败自动平滑降级为普通聊天 |
 | **Search Worker（云端公开检索）** | `internal/worker/search/` | 实时异步（领取 `tickets`） | 基于 `StateGraph` 执行 Brave Search → OpenSERP `--raw` 自动降级检索，提取结构化标题、摘要与来源链接 | 与对话历史完全隔离；带租约续期、围栏校验与取消监听；完成后仅将精简摘录回交原 `Chat Turn` 统一作答，原始网页不污染主上下文 |
 | **Chat Worker（主对话生成）** | `internal/worker/chat/`、`internal/store/context.go` | 实时事件 + 主动/日程合成事件 | 负责单 `Thread` 串行回复生成：组装稳定人设 `system` + 真实历史 + 隔离标注的 `turn_context`（L0–L3 记忆、知识库、搜索摘录、图片视觉、当轮文本附件、动态状态栏），输出 1–3 条自然短气泡或纯表情 | 每 300ms 监听租约、记忆纪元与权限变化；主动发言可接入可选 RSI 在线快评并支持输出「保持沉默」 |
@@ -151,18 +152,26 @@ LunarVow 将长期记忆完全收口在单一 **PostgreSQL 17** 实例内（结�
 ### 7. RSI 回复质量评判与风格进化
 - 默认关闭，开启并绑定 `critic` 后于每日凌晨抽样评判过观察期的已送达回复，将个体习惯沉淀为 `procedural` 记忆，并将多源共性问题经去敏归纳为最多 5 条 / 300 字全局风格规则（支持版本发布、回滚与可选在线主动快评）。
 
-### 8. 外部容器插件平台 v2.2、插件商店与纯标准库 Go SDK
+### 8. 外部容器插件平台 v2.4、插件商店与纯标准库 Go SDK
 - 独立容器/进程通过 `pull`（30 秒反向心跳，本地 NAT 免 FRP）或 `http` 双模接入，内置插件商店与可选伴生 `plugin-runner` 云端托管运行；使用单插件 Scoped Bearer Token，数据库严格分离插件声明 `capabilities` 与管理员实授 `granted_capabilities`（`pull_read` / `push_forward` / `life_feed` / `profile_write` / `chat_tool`）。
 - 支持动态 Schema 表单（分组折叠、多选芯片组、排序与嵌套 `field_errors` 标红）、心跳上报 15 行脱敏日志、16 MiB 图文合并转发（按 3200 字符 / 9000 UTF-8 字节 / 14 节点 / 6 图自动分包且间隔 500ms，遇协议拒绝递归二分拆包至单节点才降级纯文本）；HTTP 插件支持主程序手动与每日最多 6 个北京时间定时自动拉取总结并合并转发；提供零第三方依赖的嵌套 Go 模块 [sdk/external](sdk/external/README.md) 供独立插件开发。
 
-### 9. 17 页单二进制 Vue 3 管理面板与管理员命令
-内置 Cookie/Basic Auth + CSRF 保护的 17 页管理台（`//go:embed all:dist`）：
+### B 站视频分享
+
+QQ 好友私聊优先发送 B 站原生小程序卡片。若 NapCat 无法生成卡片或明确拒收，改发文字链接。QQ 本人私聊分享要求是好感度 ≥60 的好友，从 B 站转到 QQ 或用后台测试还需已审核的账号绑定。普通聊天中的网址维持原样。
+
+Compose 中的 Sera 使用 `sera_data` 持久化配置与登录态，WebUI 默认监听宿主机 `127.0.0.1:16100`。
+
+当前数据库版本为 `00015`，已有部署请先执行迁移。详见[多平台网关](docs/multi-platform-gateway.md)和[卡片发送及排障](docs/multi-platform-gateway.md#bilibili)。
+
+### 9. 18 页单二进制 Vue 3 管理面板与管理员命令
+内置 Cookie/Basic Auth + CSRF 保护的 18 页管理台（`//go:embed all:dist`）：
 
 | 分类 | 页面 |
 | --- | --- |
-| **运维与模型** | 运行概览、模型配置（多 Provider / 8 角色热绑定 / 历史版本管理 / 模型与搜索源探测）、角色人设、用量统计 |
+| **运维与模型** | 运行概览、模型配置（多 Provider / 9 角色热绑定 / 历史版本管理 / 模型与搜索源探测）、角色人设、用量统计 |
 | **社交与记忆** | 群聊管理（双态曲线热调 / 静默 / 禁主动）、好友关系（好感度 / 主动私聊配置 / 疲劳重置）、记忆空间（L0–L3 检查 / 召回沙盒 / RAPTOR & Graph 热开关）、全局知识库 |
-| **生活与生态** | 表情收藏、星奈见闻、定时与日程、形象与空间、回复改进（RSI）、插件管理 |
+| **生活与生态** | 表情收藏、星奈见闻、定时与日程、形象与空间、回复改进（RSI）、插件管理、多平台网关 |
 | **监控与排障** | 后台任务、操作审计、链路日志（中文脱敏 SSE 实时流） |
 
 ---
@@ -172,11 +181,11 @@ LunarVow 将长期记忆完全收口在单一 **PostgreSQL 17** 实例内（结�
 | 层级 | 核心选型与组件 | 说明 |
 | --- | --- | --- |
 | **后端与编排** | **Go 1.26**、[tRPC-Agent-Go](https://github.com/trpc-group/trpc-agent-go)、Gin、`coder/websocket`、`pgx/v5`、`goose/v3`、`log/slog` | `StateGraph` 编排入站路由与隔离检索 Worker，原生 Go + PostgreSQL 短事务维护状态机、记忆与调度，无隐式 AutoMigrate |
-| **前端管理台** | **Vue 3**、TypeScript、Vite、Pinia、Vue Router、TDesign Vue Next、Lucide、ECharts、Vitest | 17 页单页管理控制台，经 `//go:embed all:dist` 编译内嵌至 Go 单二进制，运行期无需 Node |
+| **前端管理台** | **Vue 3**、TypeScript、Vite、Pinia、Vue Router、TDesign Vue Next、Lucide、ECharts、Vitest | 18 页单页管理控制台，经 `//go:embed all:dist` 编译内嵌至 Go 单二进制，运行期无需 Node |
 | **数据库与检索** | **PostgreSQL 17**、`pgvector`、`pg_jieba`、`pg_textsearch` | 统一承载事件账本、好感度、L0–L3 记忆、中文 BM25、向量 HNSW、RAPTOR 树与图谱边表 |
 | **对象存储与搜索** | **SeaweedFS 3.79**（可选）、Brave Search API、**OpenSERP `--raw`**（可选） | SeaweedFS 托管表情与插件图片（留空自动回退 PG）；搜索采用 Brave → OpenSERP 纯 HTTP 无浏览器降级链 |
 | **QQ 协议层** | **NapCatQQ v4.18.42**（OneBot 11） | 反向 WebSocket `/onebot/v11/ws` 优先（兼容正向 WS），并直连原生个人形象与 QQ 空间 Action |
-| **AI 模型策略** | 全远程 API Key 调用（OpenAI 兼容接口 + Cohere 兼容 `/rerank`） | 支持多 Provider 与 8 角色独立热绑定（`chat`/`router`/`summary`/`memory_extract`/`vision`/`critic` + `embedding`/`reranker`）；内置 `internal/jsonobject` 宽容结构化输出解析（兼容思考链、Markdown 围栏与标量偏差），云端零本地模型推理进程 |
+| **AI 模型策略** | 全远程 API Key 调用（OpenAI 兼容接口 + Cohere 兼容 `/rerank`） | 支持多 Provider 与 9 角色独立热绑定（`chat`/`router`/`summary`/`memory_extract`/`vision`/`critic`/`digest` + `embedding`/`reranker`）；内置 `internal/jsonobject` 宽容结构化输出解析（兼容思考链、Markdown 围栏与标量偏差），云端零本地模型推理进程 |
 | **外部插件 SDK** | `lunarvow/sdk/external`（纯 Go 标准库） | 独立嵌套 Go 模块、零第三方依赖，内置 `pull`/`http` 双模 Runner、脱敏环形日志与强类型客户端 |
 | **容器与交付** | Docker 多阶段构建（Node 22 → Go 1.26 → `scratch` 非 root 镜像）+ Docker Compose | 面向 4 核 4G 云服务器：Core Bot（≤ 512 MiB）+ PostgreSQL 17（≤ 1200 MiB）+ NapCat（≤ 1 GiB）+ 可选 SeaweedFS（256 MiB）+ 可选 OpenSERP（128 MiB） |
 
@@ -237,20 +246,20 @@ docker compose up -d
 | `cmd/bot/` | 程序入口（`serve` / `migrate` / `check-config` / `healthcheck` / `qq-inspect`）与优雅停机 |
 | `internal/config/`、`internal/trace/` | 配置与环境变量校验、中文北京时间脱敏日志与 SSE 环形缓冲 |
 | `internal/napcat/`、`internal/qq/`、`internal/qqruntime/` | OneBot 11 客户端与原生形象/空间封装、消息规范化、实时收发循环与协程编排 |
-| `internal/router/`、`internal/workflow/`、`internal/model/`、`internal/prompt/` | tRPC-Agent-Go 入站路由与状态图、8 角色模型网关与统一提示词边界隔离 |
+| `internal/router/`、`internal/workflow/`、`internal/model/`、`internal/prompt/` | tRPC-Agent-Go 入站路由与状态图、9 角色模型网关与统一提示词边界隔离 |
 | `internal/affinity/`、`internal/redline/`、`internal/calendar/` | 纯 Go 好感度状态机、红线词库钩子与 1900–2100 年公历/农历日历引擎 |
-| `internal/worker/` | 上下文隔离的执行单元：`chat/`、`search/`、`sticker/`、`surf/`、`profile/` |
+| `internal/worker/` | 上下文隔离的执行单元：`chat/`、`digest/`、`search/`、`sticker/`、`surf/`、`profile/` |
 | `internal/memory/`、`internal/rsi/`、`internal/storage/`、`internal/store/` | 四层记忆与压缩检索、RSI 回复评判、PG/SeaweedFS 对象存储与 PostgreSQL 持久层 |
 | `internal/scheduler/`、`internal/transport/`、`internal/pluginhost/` | 后台自驱调度器、HTTP API/探针/反连端点与内外置插件宿主 |
 | `sdk/`、`sdk/external/` | 内置编译期插件接口与零依赖纯标准库外部 Go 插件 SDK |
 | `web/`、`web/admin/` | Vue 3 管理面板源码与 `//go:embed all:dist` 静态资源嵌入包 |
-| `migrations/`、`deployment/` | `goose` 显式 SQL 迁移（当前版本 4：`00001_init.sql`–`00004_plugin_forward_schedule.sql`）与 PostgreSQL 17 扩展镜像构建文件 |
+| `migrations/`、`deployment/` | `goose` 显式 SQL 迁移（当前版本 15，`00001_init.sql`–`00015_video_feed_refs.sql`）与 PostgreSQL 17 扩展镜像构建文件 |
 
 ### 文档导航
 
 - [技术架构设计方案](docs/architecture.md) — SuperAgent 双驱动引擎、好感度与社交规则、四层记忆隔离、统一自驱唤醒、见闻池与外部插件协同架构
-- [管理面板与运维入口](docs/admin-console.md) — 17 个管理页面、认证与 CSRF、HTTP API 接口及管理员私聊 `/管理` 命令完整参考
-- [外部插件协议 v2.2 与纯 Go SDK 规范](docs/plugin-protocol.md) — `pull`/`http` 协议、插件商店与伴生 Runner、Scoped Token 权限、动态 Schema、主程序定时拉取转发与见闻上报接口
+- [管理面板与运维入口](docs/admin-console.md) — 18 个管理页面、认证与 CSRF、HTTP API 接口及管理员私聊 `/管理` 命令完整参考
+- [外部插件协议 v2.4 与纯 Go SDK 规范](docs/plugin-protocol.md) — `pull`/`http` 协议、插件商店与伴生 Runner、Scoped Token 权限、动态 Schema、主程序定时拉取转发与见闻上报接口
 - [Go 外部插件 SDK](sdk/external/README.md) — 零第三方依赖嵌套模块 `lunarvow/sdk/external` 使用指南
 - [RSI 回复质量与相处习惯](docs/rsi.md) — 夜间评判、个体习惯沉淀、全局风格归纳与在线主动快评机制
 - [分阶段实施计划](docs/implementation-plan.md) — 项目阶段总览、目录职责与验证底线

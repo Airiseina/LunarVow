@@ -1,22 +1,6 @@
 # 多平台聚合网关 v2 升级改造与双仓实施规范（Sera + LunarVow）
 
-> **文档用途**：面向下一开发窗口与 Codex Worker 的**单一权威实施规格书**。新对话启动后请先完整通读本文件与 `AGENTS.md`，严格遵守其中的架构边界、硬约束与防混淆红线，**禁止擅自推翻或遗漏要点**。
-> **制定时间**：2026-12-17
-
----
-
-## 0. 开工前双仓事实基线（避免重复造轮子）
-
-编码前务必确认两个仓库的当前真实状态：
-
-| 仓库 | 本地绝对路径 | 当前基线 | 说明与注意事项 |
-| :--- | :--- | :--- | :--- |
-| **LunarVow**（主大脑） | `C:\Users\MECHREVO\orca\workspaces\LunarVow\feat-Multi-platform-expansion` | 分支 `feat-Multi-platform-expansion`，`HEAD = 215727c`；另有已 `git add` 暂存的 17 个手动测试功能文件（待 GPG 签名提交） | 已完成 `00013_multi_platform_gateway.sql`、`bilicat.v1` & `channel.v1` 驱动、管理台 `GatewayView.vue` / `GatewayTests.vue`、`model.Gateway` 7 角色 5 并发、`digest` 64 容量 FIFO 队列。**下一迁移版本号必须为 `00014`**。 |
-| **Sera**（B 站无头客户端） | `E:\Document\Github\‌Sera` | `HEAD = 23fa644`；`docker-compose.yml` 已补充默认 `GOPROXY`（待提交） | **注意路径 `‌Sera` 前含零宽字符 `U+200C`，操作路径时务必精确复制，切勿手打导致找不到目录！** 已完成 M0–M3、WebUI、十桶熔断、WS 四步握手、`inspect_video`（含 B 站官方 AI 总结 `official` 与热评 `comments`）、`send_dm_text`。 |
-
-> **未提交改动提醒**：开始新功能前，请先确认暂存区状态，切勿覆盖或回滚 LunarVow 已暂存的手动测试代码（`diagnostics.go` / `GatewayTests.vue` 等）以及 Sera 的 `docker-compose.yml`。
-
----
+> 本文保留双仓设计与分批验收计划。主仓已实施 `00014` 绑定与队列、`00015` 见闻视频引用。下文批次和 Sera 改造项属于设计记录，部署现状见[网关指南](multi-platform-gateway.md)。
 
 ## 1. 绝对红线与防混淆清单（Next-Session Must-Read）
 
@@ -29,7 +13,7 @@
 2. **【视频转发双向化：能读也能发，通道可选】**
    * 不只是 Bot 读取用户转发的视频，**Bot 也可以转发视频给用户**，并且支持选择转发通道：
      * **B 站客户端转发**（经 Sera `send_dm_video`，`msg_type=7` 视频卡片，风控/接口受限时可降级文本链接）；
-     * **QQ 转发**（经 NapCat 发往 QQ 私聊，**严格限制仅限已审核绑定 QQ 且好感度 ≥ 60 的好友**）。
+     * **QQ 转发**。QQ 私聊本人须为 ≥60 分好友，跨平台与后台测试另需审核通过的绑定。优先发送 B 站小程序卡片。
 3. **【记忆分层铁律：未绑定严格仅 L0 瞬时，已绑定 ≥60 共享 L0–L3】**
    * **未绑定 QQ**（或待审核/已解绑/QQ 好感度 < 60）的 B 站/抖音/贴吧等外部平台账号：**只保留同源 L0 瞬时对话滑窗（供当前短对话连贯）+ 只读 `bot_self` 公开见闻，绝不触发 `a5_extract`，绝不进入 L1 / L2 / L3，绝不参与夜间记忆压缩**。
    * **已绑定 QQ（管理员面板审核通过）且 QQ 好感度 ≥ 60** 的外部账号：汇入该 QQ 好友统一身份域，**跨平台共享 L0–L3 完整上下文与长期记忆**（QQ + B 站 + 后续抖音/贴吧全共享）。
@@ -283,7 +267,7 @@
      * **渠道解析优先级**：用户本次显式指定（如“发我 QQ” / “B 站发我”） > 该绑定好友的 `video_forward_target` > 平台默认 `video_forward_target` > 当前会话来源（`auto`）。
   2. **两条发送路径**：
      * **选 B 站客户端转发（`client`）**：校验 B 站会话在线 + `dm.video`（或降级 `dm.text`）已授予 + 对方 `reply_to` 锚点有效 → 写入网关 `outbox(operation='send_dm_video')` → 由 `Sender(bilibili)` 调 Sera `send_dm_video` 发出并走 `get_delivery` 对账。
-     * **选 QQ 转发（`qq`）**：**二次强校验** `platform_identity_bindings(status='approved')` + `qq_relations.score >= 60` + QQ 可发送策略 → 写入 QQ 原生 `outbox` 将视频标题 + 一句自然安利感想 + 规范 `https://www.bilibili.com/video/BV...` 链接发往该好友 QQ 私聊。
+     * **选 QQ 转发（`qq`）**。QQ 私聊本人校验好友关系与 ≥60 分，跨平台及管理台测试另校验已审核绑定。QQ outbox 保留文本与视频参数，发送时调用 `get_mini_app_ark` 生成原生卡片。生成失败或明确拒收才回退文本，未知回执不补发。详见[发送契约](multi-platform-gateway.md#bilibili)。
   3. **管理台手动测试接口与 UI**：
      * 新增 `POST /api/admin/gateway/platforms/:id/test/send-video`：入参 `{channel: "client"|"qq", video: {bvid|aid|url}, peer_id?, reply_to?, qq_actor_id?, note?}`；
      * 在 `web/admin/src/views/GatewayTests.vue` 增加「转发视频测试」卡片（支持选 B 站客户端卡片发送或 QQ 绑定好友转发，并支持用回执一键对账）。

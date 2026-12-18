@@ -419,7 +419,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 			friends, e := qqClient.FriendIDs(ctx)
 			return e == nil && slices.Contains(friends, id)
 		}
-		dm.SendQQ = func(ctx context.Context, b store.PlatformBinding, text, key string) error {
+		dm.SendQQ = func(ctx context.Context, b store.PlatformBinding, video qq.VideoShare, key string) error {
 			c, stop := context.WithTimeout(ctx, 10*time.Second)
 			defer stop()
 			ledger, err := options.Console.Ledger(c)
@@ -440,7 +440,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 			if !allowed || !slices.Contains(friends, b.QQActorID) {
 				return channels.ErrVideoBinding
 			}
-			return ledger.EnqueueBoundVideo(c, b, text, key)
+			return ledger.EnqueueBoundVideo(c, b, video, key)
 		}
 		if cfg.QQ.AdminID != "" {
 			dm.NotifyBinding = func(c context.Context, b store.PlatformBinding) error {

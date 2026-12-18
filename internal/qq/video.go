@@ -8,6 +8,48 @@ import (
 	"strings"
 )
 
+// VideoShare holds only data for a locally selected outbound video.
+// Text is also the readable history and fallback for clients without Ark.
+type VideoShare struct {
+	Title string `json:"title"`
+	Note  string `json:"note"`
+	URL   string `json:"url"`
+}
+
+func (v VideoShare) Text() string {
+	return strings.TrimSpace(v.Title + "\n" + v.Note + "\n" + v.URL)
+}
+
+// ArkParams uses the Bilibili mini-app route and a separate browser URL.
+func (v VideoShare) ArkParams() map[string]any {
+	refs := videoLinks(v.URL)
+	if len(refs) == 0 {
+		return nil
+	}
+	ref := refs[0]
+	path := "pages/video/video?"
+	switch {
+	case ref.BVID != "":
+		path += "bvid=" + ref.BVID
+	case ref.AID != "":
+		path += "aid=" + ref.AID
+	default:
+		return nil
+	}
+	if ref.Page > 1 {
+		path += "&p=" + strconv.FormatInt(ref.Page, 10)
+	}
+	title := v.Title
+	if title == "" {
+		title = "哔哩哔哩视频"
+	}
+	return map[string]any{
+		"type": "bili", "title": title, "desc": v.Note, "jumpUrl": path, "webUrl": ref.URL,
+		// Sera's video metadata does not include a thumbnail. Use the bili template icon.
+		"picUrl": "https://miniapp.gtimg.cn/public/appicon/51f90239b78a2e4994c11215f4c4ba15_200.jpg",
+	}
+}
+
 type VideoCard struct {
 	Platform, BVID, AID, URL, Title, Author string
 	Page                                    int64

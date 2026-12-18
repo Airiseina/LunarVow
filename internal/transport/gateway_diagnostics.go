@@ -231,7 +231,7 @@ func (a *GatewayAdmin) testGateway(c *gin.Context, ctx context.Context, p store.
 				if err := a.SendQQVideo(ctx, id, in.QQActorID, ref, in.Note, action); err != nil {
 					return nil, err
 				}
-				return gin.H{"request_id": action, "channel": "qq", "qq_actor_id": in.QQActorID, "result": gin.H{"outcome": "queued", "format": "text", "binding": "approved", "score_at_least": 60}}, nil
+				return gin.H{"request_id": action, "channel": "qq", "qq_actor_id": in.QQActorID, "result": gin.H{"outcome": "queued", "format": "mini_app_ark", "fallback": "text", "binding": "approved", "score_at_least": 60}}, nil
 			}
 			media = &ref
 			in.Text = in.Note

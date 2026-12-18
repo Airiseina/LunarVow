@@ -301,7 +301,10 @@ func TestGatewayDiagnosticsHTTP(t *testing.T) {
 		t.Fatal(s.sent)
 	}
 	post("send-video", `{"channel":"client","video":{"aid":"42"},"peer_id":"1"}`, 400)
-	post("send-video", `{"channel":"qq","video":{"aid":"42"},"qq_actor_id":"88888"}`, 200)
+	queued := post("send-video", `{"channel":"qq","video":{"aid":"42"},"qq_actor_id":"88888"}`, 200)
+	if !strings.Contains(queued, `"format":"mini_app_ark"`) || !strings.Contains(queued, `"fallback":"text"`) {
+		t.Fatal(queued)
+	}
 	post("send-video", `{"channel":"qq","video":{"aid":"42"},"qq_actor_id":"77777"}`, 400)
 	s.failure = gateway.ErrUnsupported
 	post("health", "{}", 200)

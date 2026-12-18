@@ -179,14 +179,14 @@ func TestGatewayBindingMemory(t *testing.T) {
 		t.Fatal("missing job")
 	}
 	for range 2 {
-		check(q.EnqueueBoundVideo(ctx, *b, "视频链接", "request"))
+		check(q.EnqueueBoundVideo(ctx, *b, qq.VideoShare{URL: "https://www.bilibili.com/video/av123", Title: "视频"}, "request"))
 	}
 	if batch2Count(t, q, "SELECT count(*) FROM events WHERE kind='qq_video_forward'") != 1 {
 		t.Fatal("duplicate video")
 	}
 	delivery, e := q.Claim(ctx, "video-test", qq.NewPolicy(q.Account, nil))
 	check(e)
-	if delivery == nil || delivery.VideoBindingID != b.ID || delivery.Owner != in.Actor {
+	if delivery == nil || !strings.Contains(string(delivery.Payload), "qq_video") || delivery.VideoBindingID != b.ID || delivery.Owner != in.Actor {
 		t.Fatal(delivery)
 	}
 	active, e := q.TaskDeliveryActive(ctx, delivery)

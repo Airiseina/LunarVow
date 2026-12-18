@@ -16,7 +16,9 @@
 
 ---
 
-## 2. 17 个管理页面与核心接口
+## 2. 18 个管理页面与核心接口
+
+**视频转发测试会真实发送。** 在「多平台网关」选择 B 站平台、视频和已审核绑定的 ≥60 分 QQ 好友。界面调用 `POST /api/admin/gateway/platforms/:id/test/send-video`，选择 `channel=qq` 时返回 `queued` 仅表示进入 QQ 队列，`format=mini_app_ark` 和 `fallback=text` 表示计划的发送方式。请在接收端确认能打开对应视频。若收到链接，参阅[卡片排障](multi-platform-gateway.md#bilibili)。`channel=client` 走 B 站私信及其独立对账流程。
 
 | 路由 / 页面 | 主要接口与功能 |
 | --- | --- |
@@ -32,6 +34,7 @@
 | `/#/rsi` 回复改进 | `GET/POST /api/admin/rsi`：启停总开关、评判记录、规则发布/回滚与快评覆写 |
 | `/#/tasks` 后台任务 | `GET /api/admin/tasks`、`/triggers`，`POST /api/admin/triggers`、`/tasks/:id/cancel` |
 | `/#/plugins` 插件管理 | `GET/POST /api/admin/plugins`、`GET /plugins/:id`、`/commands`、`/runs`、`PUT /plugins/:id/config`、`/capabilities`、`/schedule`、`POST /token`、`/actions/:actionId`、`POST/DELETE /recipients` 及插件商店 `/plugin-store/*` |
+| `/#/gateway` 多平台网关 | `/api/admin/gateway/platforms` 管理平台、能力授权与巡航，`/api/admin/gateway/bindings` 审核绑定。功能测试可取证、发私信或分享视频。 |
 | `/#/life-feeds` 星奈见闻 | `GET /api/admin/life-feeds`、`PUT /api/admin/life-feeds/config`、`POST /api/admin/life-feeds/summarize-now`、`POST /api/admin/life-feeds/:id/:action` |
 | `/#/schedules` 定时与日程 | `GET/POST /api/admin/schedules`、`POST /schedules/:id/:action`、`/schedules/config`、`/schedules/surf-now`、`POST /api/admin/groups/open-config` |
 | `/#/profile` 形象与空间 | `GET /api/admin/profile`、`PUT /profile/config`、`POST /profile/test`、`POST /profile/breakers/:module/reset`、`GET/POST /profile/assets`、`DELETE /profile/assets/:id`、`POST /profile/assets/cleanup`、`GET /profile/assets/:id/image` |

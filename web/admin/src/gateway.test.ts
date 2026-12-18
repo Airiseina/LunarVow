@@ -232,7 +232,7 @@ describe('多平台网关', () => {
     Object.assign(v.share, { channel: 'qq', actor: '88888', input: 'BV1234567890' })
     fetch.mockResolvedValueOnce(Response.json({ request_id: 'ok', channel: 'qq', result: { outcome: 'queued' } }))
     await v.sendVideo()
-    expect(v.report.value.explanation).toBe('已加入 QQ 发送队列（QQ 端发送视频标题 + 推荐语 + 规范链接）')
+    expect(v.report.value.explanation).toBe('已加入 QQ 发送队列，优先发送 B 站小程序卡片，生成失败或明确拒收时改发链接')
     expect(JSON.parse(String(fetch.mock.calls.at(-1)![1].body))).toEqual({ channel: 'qq', video: { bvid: 'BV1234567890' }, qq_actor_id: '88888', note: '' })
   })
   it.each([

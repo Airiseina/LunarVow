@@ -396,6 +396,13 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 
 func (s *QQStore) enqueue(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread, turn, text string, deadline *time.Time, replies ...taskReply) error {
 	operation, params := qq.TextReply(m, text)
+	// Persist the selection alongside the fallback so history and policy checks
+	// keep seeing plain text. The sender consumes this field before OneBot IO.
+	if len(replies) > 0 && replies[0].Video != nil {
+		if ark := replies[0].Video.ArkParams(); ark != nil {
+			params["qq_video"] = ark
+		}
+	}
 	var creator string
 	if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT b.creator_actor_id FROM bot_schedules b WHERE b.fired_event_id=$1 AND b.kind='reminder' AND b.target_kind='group'),'')`, event).Scan(&creator); err != nil {
 		return err

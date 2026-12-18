@@ -1,5 +1,7 @@
 # 变更记录
 
+- 2026-12-18：QQ 好友视频分享优先使用 NapCat 原生 B 站小程序卡片，生成失败或明确拒收时回退链接。同步后台提示与文档。卡片功能无需新增配置或迁移。迁移 `00015_video_feed_refs.sql` 为见闻保留视频标识。
+
 - 2026-12-18：`docker-compose.yml` 集成 Sera（`ghcr.io/airiseina/sera:latest`），仿照 NapCat 使用命名卷 `sera_data` 持久化配置与登录态并接入 `qq` 内网（WebUI 默认 `127.0.0.1:16100`，网关地址 `ws://bot:8080/bilicat/v1/ws`），同步更新 `.env.example` 新增 `LUNARVOW_SERA_SELF_ID`、`LUNARVOW_SERA_WEBUI_TOKEN`、`LUNARVOW_SERA_WEBUI_PORT` 与 `LUNARVOW_SERA_IMAGE`。
 
 - 网关私信新增持久队列、平台独立发送与绑定申请。迁移至 00014 后，消息路由可通过 LUNARVOW_ROUTER_PROVIDER 和 LUNARVOW_ROUTER_MODEL 独立配置，默认跟随摘要。

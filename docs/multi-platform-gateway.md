@@ -1,21 +1,31 @@
 # 多平台聚合网关（Multi-Platform Aggregation Gateway）架构与实施指南
 
-> **文档状态**：正式开发蓝图（2026-12-16 · 分支 `feat-Multi-platform-expansion`）
-> **用途**：供下一开发阶段（新对话）直接据此在 LunarVow 主仓实现多平台聚合网关、接入已完成的 B 站无头客户端 **Sera（BiliCat）**，并为后续 **抖音、百度贴吧** 等多平台无头客户端提供统一的动态发现、私信路由与“刷视频/刷帖子”独立频率调度能力。
+> **当前实现（2026-12-18）** 主仓已接入网关、账号绑定、视频分享和管理台。下文的迁移设计与开发步骤记录原始方案，独立客户端的能力以运行时握手和实授权限为准。
+> QQ 好友私聊的 B 站视频经 NapCat 生成原生小程序卡片，生成失败或明确拒收时改发链接。见[发送契约与排障](#bilibili)。
 
 ---
 
-## 1. 当前项目进度快照（开工前事实基线）
+<a id="bilibili"></a>
+## B 站原生视频分享
 
-新对话编码前请以以下真实基线为准，勿重复造轮子：
+QQ 好友私聊、跨平台绑定转发、后台测试和含视频的定时私聊共用这一流程。入站卡片仅供提取视频信息，绝不复用用户提交的 Ark。群聊与普通正文中的网址不自动转卡片。
+
+1. 发送器用 5 秒预算调用 [`get_mini_app_ark`](https://napcat.apifox.cn/227738594e0)。传入 `type=bili`、标题、推荐语、小程序页面 `jumpUrl` 和网页 `webUrl`。Sera 当前视频元数据没有封面，`picUrl` 使用 B 站小程序图标。
+2. [NapCat 4.18.42](https://github.com/NapNeko/NapCatQQ/blob/v4.18.42/packages/napcat-onebot/action/extends/GetMiniAppArk.ts) 默认返回可发送的 Ark 对象，也兼容文档中的 `data.data.ark` 字符串。发送器用 `send_private_msg` 单发一个 `json` 段，不混入引用、文字或表情。
+3. 无可用卡片时直接发送标题、推荐语与链接。平台明确拒绝卡片时，同一 action 再尝试一次链接。已提交但超时、异步响应或缺少有效回执时保留未知状态，避免收件人收到两份。已确认的卡片若在客户端显示异常，服务端无法感知。
+4. 收到链接时，在日志按 `action_id` 查找「视频卡片生成失败」或「视频卡片被拒收」。前者先检查 NapCat 的 Packet 服务与该扩展 Action 是否可用，后者检查账号和平台发送状态。后台入队成功后仍须等待 QQ 回执。
+
+## 1. 当前项目基线
+
+B 站私信与 QQ 发送分开结算。前者使用 Sera 的视频能力，只有文本能力时可发分享链接。后者始终走原生 QQ outbox。
 
 | 模块 / 仓库 | 当前状态 | 关键位置与事实 |
 | :--- | :---: | :--- |
-| **LunarVow 数据库基线** | ✅ 已至版本 `12` | `migrations/00001_init.sql` ～ `migrations/00012_group_mind_and_freshness.sql`（下一迁移编号为 **`00013`**） |
+| **LunarVow 数据库基线** | `00015` | `00013` 引入网关，`00014` 增加绑定与队列，`00015` 保留见闻视频 BV/av 引用。 |
 | **LLM 按角色 5 并发池** | ✅ 已完成 | [internal/model/gateway.go](../internal/model/gateway.go)：7 个 LLM 角色（`chat`/`router`/`summary`/`memory_extract`/`vision`/`critic`/`digest`）各自独立默认 **5 并发**（`LUNARVOW_MODEL_ROLE_CONCURRENCY` 1..32，0 默认 5），`profile`/`qzone`/`sticker` 保留独立单槽，`probe` 不占业务槽；`chatLoop` 同步扩容至 5 并发，PG 默认连接池调至 16 |
 | **独立 `digest` 解析队列** | ✅ 已完成 | [internal/worker/digest/worker.go](../internal/worker/digest/worker.go)：默认 5 按需消费者 + 64 容量 FIFO 背压队列 + 优雅 `Shutdown`；每日简报（`SummarizePluginMaterials`）与见闻总结（`SummarizeLifeFeed` + `RunLifeFeedConcurrent` 5 并发 PG `SKIP LOCKED` 排空）均已迁至 `Gateway.SubmitDigest`；`digest` 未单配时自动平滑回退当前版本 `summary` 绑定 |
-| **B 站无头客户端（Sera / BiliCat）** | ✅ 独立仓已完成 M0–M3 + WebUI | 独立仓库本地路径 `E:\Document\Github\‌Sera`（注意目录名前含零宽字符 `U+200C`，建议重命名去除）。纯 Go 单二进制、SQLite WAL、5 态续期、十桶熔断、嵌入式 Vue 3 WebUI、反向 WS 子协议 **`bilicat.v1`**（四步恢复握手）+ 11 个 Action（私信收发 + `inspect_video`/`get_video_comments`/`get_video_danmaku`）；**尚未包含**主动刷推荐流/分区的 `browse_feed` Action（见 §7） |
-| **LunarVow 多平台聚合网关** | 🧭 本蓝图待实施 | 保留 QQ 原生底座直连 NapCat 不动，新增 `internal/gateway/`（双层驱动：`bilicat.v1` + `channel.v1`）、`00013` 迁移、独立巡航调度器与管理台页面 |
+| **Sera / BiliCat** | 独立客户端 | Compose 服务使用 `sera_data` 持久化，通过 `/bilicat/v1/ws` 连接。 |
+| **LunarVow 多平台聚合网关** | 主仓已实现 | `internal/gateway/` 双驱动、独立巡航、私信队列、绑定与管理台功能测试。 |
 
 ---
 
@@ -164,7 +174,7 @@ flowchart LR
 
 ## 5. 数据库增量迁移设计（`migrations/00013_multi_platform_gateway.sql`）
 
-顺延自现有 `00012_group_mind_and_freshness.sql`（同步更新 `migrations/embed.go` 及迁移测试），严禁修改历史迁移文件：
+以下记录 `00013` 的初始设计。现行表结构还包括 [00014 绑定与队列](../migrations/00014_gateway_bindings_and_queues.sql) 和 [00015 视频引用](../migrations/00015_video_feed_refs.sql)。
 
 ### 5.1 新增与调整的数据表
 
@@ -206,7 +216,7 @@ flowchart LR
 
 ## 6. 管理后台与可观测性设计
 
-在现有 Vue 3 管理后台新增独立导航页 **「多平台网关」（`GatewayView.vue`）**，后端挂载于 `/api/admin/gateway/*`（沿用 Cookie/Basic + CSRF 鉴权）：
+Vue 3 管理后台提供独立导航页 **「多平台网关」（`GatewayView.vue`）**，后端挂载于 `/api/admin/gateway/*`（沿用 Cookie/Basic + CSRF 鉴权）：
 
 | 接口 | 方法 | 用途 |
 | :--- | :---: | :--- |
@@ -224,15 +234,17 @@ flowchart LR
 | `/api/admin/gateway/platforms/:id/test/verify-dm` | `POST` | 按 peer_id、seq、msg_key 和可选 occurred_at 复核回复 |
 | `/api/admin/gateway/platforms/:id/test/delivery` | `POST` | 按 action_id 和 idempotency_key 对账 |
 | `/api/admin/gateway/platforms/:id/test/send-dm` | `POST` | 真实发送测试私信，Sera 须附 reply_to 的 msg_key、seq 和 RFC3339 时间 occurred_at。用返回的操作 ID 和幂等键对账，HTTP 200 时仍须检查 result.outcome |
+| `/api/admin/gateway/platforms/:id/test/send-video` | `POST` | `channel=qq` 向已绑定好友投递小程序卡片，入队返回 `queued`。选 `client` 时使用 B 站私信，须提供有效回复锚点。 |
+| `/api/admin/gateway/bindings` | `GET`、`POST` | 列出或直接创建身份绑定，审核与解绑见 [v2 计划](multi-platform-gateway-v2-plan.md)。 |
 | `/api/admin/gateway/platforms/:id/browse-now` | `POST` | 手动触发一次该平台刷视频/刷帖子（经信号通道即时唤醒，同 `surf-now`） |
 | `/api/admin/gateway/platforms/:id/circuit/reset` | `POST` | 通过聚合网关向客户端下发 `reset_circuit` 复位指定熔断桶 |
 | `/api/admin/gateway/platforms/:id` | `DELETE` | 停用并解绑接入凭证（保留历史审计与只读轨迹） |
 
 ---
 
-## 7. 新对话分阶段编码清单（可直接照此开工）
+## 7. 原始分阶段实施与验收清单
 
-建议按以下 5 个可独立验证的里程碑顺序推进，每步均保持 `go test -mod=vendor -race -count=1 ./...` 与 `go vet -mod=vendor -tags=integration ./...` 全绿：
+以下为最初五个里程碑的验收依据。回归时保持 `go test -mod=vendor -race -count=1 ./...` 与 `go vet -mod=vendor -tags=integration ./...` 全绿：
 
 | 阶段 | 目标与交付物 | 核心验收标准 |
 | :--- | :--- | :--- |

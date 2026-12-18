@@ -11,6 +11,7 @@ import (
 )
 
 type taskReply struct {
+	Video            *qq.VideoShare
 	Ticket, Revision int64
 	Part             int
 	Kind             string

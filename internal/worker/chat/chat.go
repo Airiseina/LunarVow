@@ -191,6 +191,9 @@ func (w Worker) Run(ctx context.Context, ledger turnLedger, t *store.Turn) {
 		text = ""
 	}
 	if v := t.ScheduledVideo; v != nil && text != "" && code == "" {
+		if t.Message.Kind == "dm" {
+			t.VideoShare = &qq.VideoShare{Title: v.Title, Note: strings.TrimSpace(strings.ReplaceAll(text, v.URL, "")), URL: v.URL}
+		}
 		if !strings.Contains(text, v.Title) {
 			text = v.Title + "\n" + text
 		}

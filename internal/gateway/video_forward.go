@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -26,19 +27,25 @@ func (r *Runtime) InspectVideo(ctx context.Context, ref VideoRef) (InspectEviden
 }
 func VideoURL(v VideoRef) string {
 	const base = "https://www.bilibili.com/video/"
-	if v.BVID != "" {
-		return base + v.BVID
+	var link string
+	switch {
+	case v.BVID != "":
+		link = base + v.BVID
+	case v.AID != "":
+		link = base + "av" + v.AID
+	default:
+		return v.URL
 	}
-	if v.AID != "" {
-		return base + "av" + v.AID
+	if v.Page > 1 {
+		link += "?p=" + strconv.FormatInt(v.Page, 10)
 	}
-	return v.URL
+	return link
 }
-func VideoMessage(v VideoRef, title, note string) string {
+func videoShare(v VideoRef, title, note string) qq.VideoShare {
 	if note == "" {
 		note = "看看这个～"
 	}
-	return strings.TrimSpace(strings.TrimSpace(title) + "\n" + note + "\n" + VideoURL(v))
+	return qq.VideoShare{Title: strings.TrimSpace(title), Note: note, URL: VideoURL(v)}
 }
 
 func BilibiliShareMessage(v VideoRef, title, note string) string {
@@ -94,7 +101,7 @@ func (r *Runtime) pickVideo(ctx context.Context, refs []qq.VideoCard) (VideoRef,
 		return VideoRef{}, ""
 	}
 	v := refs[0]
-	ref := VideoRef{BVID: v.BVID}
+	ref := VideoRef{BVID: v.BVID, Page: v.Page}
 	if v.BVID == "" {
 		ref.AID = v.AID
 	}
@@ -212,7 +219,7 @@ func (r *Runtime) sendBound(ctx context.Context, b store.PlatformBinding, v Vide
 	if fresh == nil || fresh.ID != b.ID || fresh.Score < 60 || fresh.QQActorID != b.QQActorID {
 		return ErrVideoBinding
 	}
-	return r.SendQQ(ctx, *fresh, VideoMessage(v, title, note), key)
+	return r.SendQQ(ctx, *fresh, videoShare(v, title, note), key)
 }
 
 func (r *Runtime) TestQQVideo(ctx context.Context, source, actor string, v VideoRef, note, key string) error {
@@ -235,6 +242,7 @@ func (r *Runtime) TestQQVideo(ctx context.Context, source, actor string, v Video
 
 // QQ replies return through FinishTurn, retaining native policy and delivery accounting.
 func (r *Runtime) ForwardFromQQ(ctx context.Context, t *store.Turn, input []model.Message, decided bool) string {
+	t.VideoShare = nil
 	if !decided {
 		if !router.MayNeedVideoFeed(t.Message.Text) && !router.MayForwardVideo(t.Message.Text) {
 			return ""
@@ -307,7 +315,9 @@ func (r *Runtime) ForwardFromQQ(ctx context.Context, t *store.Turn, input []mode
 		if r.QQFriend == nil || !r.QQFriend(ctx, m.Actor) || !r.db.CanShareQQVideo(ctx, source, m.Actor) {
 			return "只能分享给好感度至少 60 的 QQ 好友。"
 		}
-		return VideoMessage(v, title, note)
+		share := videoShare(v, title, note)
+		t.VideoShare = &share
+		return share.Text()
 	}
 	if _, ok, e := r.platform(ctx, b.GatewaySourceID); e != nil || !ok {
 		return "B 站客户端离线或没有私信权限。"

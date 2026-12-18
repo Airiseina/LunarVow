@@ -67,7 +67,7 @@ func (s *Store) RecentQQVideo(ctx context.Context, source string, t *Turn) ([]qq
 
 // EnqueueBoundVideo creates a native QQ delivery without inventing an inbound
 // chat message or a turn. Retried gateway events share a delivery key.
-func (s *QQStore) EnqueueBoundVideo(ctx context.Context, b PlatformBinding, text, key string) error {
+func (s *QQStore) EnqueueBoundVideo(ctx context.Context, b PlatformBinding, video qq.VideoShare, key string) error {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -91,7 +91,7 @@ func (s *QQStore) EnqueueBoundVideo(ctx context.Context, b PlatformBinding, text
 	if err != nil {
 		return err
 	}
-	if err = s.enqueue(ctx, tx, qq.Message{Kind: "dm", Actor: b.QQActorID, ThreadKey: logical}, event, thread, "", text, nil); err != nil {
+	if err = s.enqueue(ctx, tx, qq.Message{Kind: "dm", Actor: b.QQActorID, ThreadKey: logical}, event, thread, "", video.Text(), nil, taskReply{Video: &video}); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

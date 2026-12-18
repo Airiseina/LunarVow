@@ -2,6 +2,7 @@ package qqruntime
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"maps"
 	"math/rand/v2"
@@ -24,6 +25,7 @@ func parseActionEcho(echo string) (id string, part, ok bool) {
 	if !strings.HasPrefix(echo, "action:") {
 		return "", false, false
 	}
+	echo = strings.TrimSuffix(echo, ":link")
 	id, suffix, part := strings.Cut(strings.TrimPrefix(echo, "action:"), ":part-")
 	if !validUUID(id) {
 		return "", false, false
@@ -94,6 +96,9 @@ func deliveryParts(d *store.QQDelivery, params map[string]any, media any, replyI
 // The burst has one ledger outcome. A confirmed earlier bubble is sufficient to
 // finish it, even when a later bubble fails, so recovery never replays that text.
 func sendDeliveryBubbles(ctx context.Context, d *store.QQDelivery, params map[string]any, media any, send sendCommand, wait func(context.Context, time.Duration) bool, markMedia func(bool) error, log *slog.Logger, replyIDs ...string) (state, code, receipt string, receipts []string) {
+	if video, ok := params["qq_video"].(map[string]any); ok {
+		return sendVideoShare(ctx, d, params, video, send, log)
+	}
 	parts := deliveryParts(d, params, media, replyIDs...)
 	state, code = "not_sent", "empty_reply"
 	confirmed := ""
@@ -158,4 +163,68 @@ func sendDeliveryBubbles(ctx context.Context, d *store.QQDelivery, params map[st
 		return state, code, receipt, receipts
 	}
 	return state, code, receipt, receipts
+}
+
+// The Ark is generated at delivery time. Never replay a user-supplied JSON segment.
+func sendVideoShare(ctx context.Context, d *store.QQDelivery, params, video map[string]any, send sendCommand, log *slog.Logger) (string, string, string, []string) {
+	payload := maps.Clone(params)
+	delete(payload, "qq_video")
+	echo := "action:" + d.ActionID
+	build, cancel := context.WithTimeout(ctx, 5*time.Second)
+	response, _, err := send(build, "get_mini_app_ark", video, "")
+	cancel()
+	ark := videoArk(response)
+	card := err == nil && ark != ""
+	if !card {
+		log.WarnContext(ctx, "视频卡片生成失败，改发链接", "action_id", d.ActionID)
+	}
+	for {
+		if card {
+			payload["message"] = []qq.Segment{{Type: "json", Data: map[string]string{"data": ark}}}
+		} else {
+			payload["message"] = params["message"]
+		}
+		result, attempted, err := send(ctx, d.Operation, payload, echo)
+		if err != nil {
+			if attempted {
+				return "unknown", "receipt_not_observed", "", nil
+			}
+			return "not_sent", "not_submitted", "", nil
+		}
+		state, code, id := result.Outcome()
+		if card && code == "platform_rejected" {
+			log.WarnContext(ctx, "视频卡片被拒收，改发链接", "action_id", d.ActionID)
+			card = false
+			echo += ":link"
+			continue
+		}
+		if state == "confirmed" {
+			return state, code, id, []string{id}
+		}
+		return state, code, id, nil
+	}
+}
+
+func videoArk(response napcat.Response) string {
+	if !response.OK() {
+		return ""
+	}
+	// NapCat 4.18.42 returns RawToSend under data. Some versions wrap
+	// the serialized card in data.ark instead.
+	var body struct{ Data json.RawMessage }
+	if json.Unmarshal(response.Data, &body) != nil {
+		return ""
+	}
+	var card struct{ App, Ark string }
+	if json.Unmarshal(body.Data, &card) != nil {
+		return ""
+	}
+	if card.App != "" {
+		return string(body.Data)
+	}
+	var nested struct{ App string }
+	if json.Unmarshal([]byte(card.Ark), &nested) != nil || nested.App == "" {
+		return ""
+	}
+	return card.Ark
 }

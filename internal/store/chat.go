@@ -21,6 +21,7 @@ import (
 )
 
 type Turn struct {
+	VideoShare                               *qq.VideoShare
 	VideoCandidates                          []qq.VideoCard
 	VideoFeed, VideoReply                    string
 	ScheduledVideo                           *qq.VideoCard
@@ -575,6 +576,9 @@ func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p 
 			return commit()
 		}
 		meta := taskReply{MemoryEpoch: t.MemoryEpoch}
+		if status == "completed" && t.Message.Kind == "dm" && t.VideoShare != nil && text != "" {
+			meta.Video = t.VideoShare
+		}
 		if t.ScheduleKind == "reminder" {
 			target := t.Message.Actor
 			if t.Message.Kind == "group" {
@@ -616,7 +620,7 @@ func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p 
 				return commit()
 			}
 		}
-		if p.SendMedia && status == "completed" && t.Message.Actor != "anonymous" {
+		if meta.Video == nil && p.SendMedia && status == "completed" && t.Message.Actor != "anonymous" {
 			if err = pgx.BeginFunc(ctx, tx, func(choice pgx.Tx) error {
 				var pickErr error
 				meta.MediaID, meta.MediaVersion, pickErr = s.chooseStickerByQuery(ctx, choice, t, stickerQuery, text == "" && stickerQuery != "", t.UserSentSticker || stickerCount(t.Message.Segments) > 0)

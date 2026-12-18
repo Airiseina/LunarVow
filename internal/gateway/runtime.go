@@ -58,7 +58,7 @@ type Runtime struct {
 	NotifyBinding func(context.Context, store.PlatformBinding) error
 
 	QQFriend func(context.Context, string) bool
-	SendQQ   func(context.Context, store.PlatformBinding, string, string) error
+	SendQQ   func(context.Context, store.PlatformBinding, qq.VideoShare, string) error
 	// ForwardVideo may be installed by the delivery policy layer.
 	ForwardVideo func(context.Context, InboundMessage) (bool, error)
 	videos       videoCache

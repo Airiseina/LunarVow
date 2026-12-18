@@ -56,7 +56,7 @@ func TestBilibiliShareMessage(t *testing.T) {
 	if got := BilibiliShareMessage(VideoRef{}, "标题", "推荐"); got != "" {
 		t.Fatal(got)
 	}
-	if got := VideoMessage(v, "标题", ""); got != "标题\n看看这个～\n"+url {
+	if got := videoShare(v, "标题", "").Text(); got != "标题\n看看这个～\n"+url {
 		t.Fatal(got)
 	}
 }
@@ -90,7 +90,8 @@ func TestForwardVideoPaths(t *testing.T) {
 	}
 	m.Text = "发我QQ"
 	sent := 0
-	r.SendQQ = func(ctx context.Context, b store.PlatformBinding, text, key string) error {
+	r.SendQQ = func(ctx context.Context, b store.PlatformBinding, video qq.VideoShare, key string) error {
+		text := video.Text()
 		if !strings.Contains(text, "https://www.bilibili.com/video/av123") {
 			t.Fatal(text)
 		}
@@ -124,7 +125,7 @@ func TestQQVideoTurn(t *testing.T) {
 	r.QQSource = func(context.Context) (string, error) { return "qq", nil }
 	r.QQFriend = func(context.Context, string) bool { return true }
 	turn := &store.Turn{Message: qq.Message{Kind: "dm", Actor: "12345", Text: "https://www.bilibili.com/video/BV1234567890"}}
-	if !strings.Contains(r.ForwardFromQQ(t.Context(), turn, nil, true), "BV1234567890") {
+	if !strings.Contains(r.ForwardFromQQ(t.Context(), turn, nil, true), "BV1234567890") || turn.VideoShare == nil {
 		t.Fatal("unbound")
 	}
 	db.b = &store.PlatformBinding{Score: 60, QQActorID: "12345", GatewaySourceID: "source", VideoForwardTarget: "qq"}

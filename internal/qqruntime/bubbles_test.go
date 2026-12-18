@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"lunarvow/internal/napcat"
+	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
 )
 
@@ -184,5 +185,64 @@ func TestReminderAtSurvivesBubbleSplitting(t *testing.T) {
 	raw, _ := json.Marshal(parts[0].message)
 	if !strings.Contains(string(raw), "12345") || !strings.Contains(string(raw), `"type":"at"`) {
 		t.Fatal(string(raw))
+	}
+}
+
+func TestVideoShareDelivery(t *testing.T) {
+	v := qq.VideoShare{Title: "视频", Note: "看看", URL: "https://www.bilibili.com/video/BV1234567890?p=2"}
+	d := &store.QQDelivery{ActionID: "01234567-0123-0123-0123-012345678901", Operation: "send_private_msg", Text: v.Text()}
+	_, params := qq.TextReply(qq.Message{Kind: "dm", Actor: "123"}, v.Text())
+	params["qq_video"] = v.ArkParams()
+	for _, tc := range []struct{ name, messages, state string }{
+		{"native", "json", "confirmed"}, {"wrapped", "json", "confirmed"}, {"invalid", "text", "confirmed"}, {"rejected", "jsontext", "confirmed"}, {"timeout", "json", "unknown"}, {"async", "json", "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var messages string
+			zero, failed := 0, 1
+			send := func(ctx context.Context, op string, p map[string]any, echo string) (napcat.Response, bool, error) {
+				if op == "get_mini_app_ark" {
+					if echo != "" || p["jumpUrl"] != "pages/video/video?bvid=BV1234567890&p=2" || p["webUrl"] != v.URL || p["type"] != "bili" {
+						t.Fatal(p)
+					}
+					data := `{"data":{"app":"com.tencent.miniapp_01","meta":{}}}`
+					if tc.name == "wrapped" {
+						data = `{"data":{"ark":"{\"app\":\"com.tencent.miniapp_01\"}"}}`
+					}
+					if tc.name == "invalid" {
+						data = `{"data":{}}`
+					}
+					return napcat.Response{Status: "ok", Retcode: &zero, Data: json.RawMessage(data)}, true, nil
+				}
+				if id, part, ok := parseActionEcho(echo); !ok || part || id != d.ActionID || p["qq_video"] != nil || op != d.Operation {
+					t.Fatal(echo, p)
+				}
+				segs := p["message"].([]qq.Segment)
+				if len(segs) != 1 {
+					t.Fatal(segs)
+				}
+				seg := segs[0]
+				messages += seg.Type
+				if seg.Type == "json" {
+					if !strings.Contains(seg.Data["data"], "com.tencent.miniapp_01") {
+						t.Fatal(seg)
+					}
+					switch tc.name {
+					case "rejected":
+						return napcat.Response{Status: "failed", Retcode: &failed}, true, nil
+					case "timeout":
+						return napcat.Response{}, true, context.DeadlineExceeded
+					case "async":
+						return napcat.Response{Status: "async"}, true, nil
+					}
+				} else if seg.Data["text"] != v.Text() {
+					t.Fatal(seg)
+				}
+				return napcat.Response{Status: "ok", Retcode: &zero, Data: json.RawMessage(`{"message_id":123}`)}, true, nil
+			}
+			state, _, _, ids := sendDeliveryBubbles(t.Context(), d, params, nil, send, nil, nil, slog.Default(), "123")
+			if state != tc.state || messages != tc.messages || (state == "confirmed") != (len(ids) == 1) {
+				t.Fatal(state, messages, ids)
+			}
+		})
 	}
 }
