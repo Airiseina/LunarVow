@@ -293,14 +293,6 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		Executions:       observability.Projector,
 		Console:          &store.Console{Pool: pool, Account: cfg.QQ.AccountID, AdminID: cfg.QQ.AdminID, RSI: rsiService, Memory: mem, Blobs: blobs},
 	}
-	options.HarvestFeedImages = func(c context.Context, feedID int64) (store.SurfImageHarvestReport, error) {
-		ledger, err := options.Console.Ledger(c)
-		if err != nil {
-			return store.SurfImageHarvestReport{}, err
-		}
-		ledger.Blobs = blobs
-		return ledger.HarvestLifeFeedImages(c, feedID, gateway.StickerTag, gateway.ReviewProfileAvatar)
-	}
 	options.TestSurfURL = func(c context.Context, rawURL string) (store.SurfURLTestReport, error) {
 		ledger, err := options.Console.Ledger(c)
 		if err != nil {
@@ -361,6 +353,19 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	}
 	var once sync.Once
 	dm := channels.NewRuntime(hub, channelDB, gateway)
+	options.HarvestFeedImages = func(c context.Context, feedID int64) (store.SurfImageHarvestReport, error) {
+		ledger, err := options.Console.Ledger(c)
+		if err != nil {
+			return store.SurfImageHarvestReport{}, err
+		}
+		ledger.Blobs = blobs
+		return ledger.HarvestLifeFeedImages(c, feedID, gateway.StickerTag, gateway.ReviewProfileAvatar, func(ctx context.Context, bvid string) ([]string, error) {
+			ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			defer cancel()
+			e, err := dm.InspectVideo(ctx, channels.VideoRef{Platform: "bilibili", BVID: bvid})
+			return channels.CommentImages(e), err
+		})
+	}
 	dm.SetCommentImageCollector(channels.NewCommentImageCollector(func(ctx context.Context, raw []byte, source string) error {
 		ledger, err := options.Console.Ledger(ctx)
 		if err != nil {

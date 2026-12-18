@@ -118,7 +118,7 @@ type summaryStub struct {
 }
 
 func (s summaryStub) SummarizeVideo(ctx context.Context, ev model.VideoEvidence) (string, error) {
-	if d, ok := ctx.Deadline(); !ok || time.Until(d) > 4*time.Second || ev.Title != "title" || ev.BVID != "BV" || len(ev.Comments) != 1 {
+	if d, ok := ctx.Deadline(); !ok || time.Until(d) > 4*time.Second || ev.Title != "title" || ev.BVID != "BV" || len(ev.Comments) != 1 || len(ev.Danmaku) != 1 {
 		return "", context.Canceled
 	}
 	return s.text, s.err
@@ -131,8 +131,8 @@ func TestSummarizeInspectEvidence(t *testing.T) {
 	}{
 		{nil, true, nil}, {summaryStub{" ", nil}, true, nil}, {summaryStub{"", context.DeadlineExceeded}, true, context.DeadlineExceeded}, {summaryStub{"digest", nil}, false, nil},
 	} {
-		summary, fallback, err := SummarizeInspectEvidence(t.Context(), tc.models, VideoRef{BVID: "BV"}, InspectEvidence{Video: VideoMetadata{Title: "title"}, TopComments: []Comment{{Text: "reply"}}})
-		if err != tc.err || fallback != tc.fallback || fallback && summary != "title 热评：reply" || !fallback && summary != "digest" {
+		summary, fallback, err := SummarizeInspectEvidence(t.Context(), tc.models, VideoRef{BVID: "BV"}, InspectEvidence{Video: VideoMetadata{Title: "title"}, TopComments: []Comment{{Text: "reply"}}, DanmakuClusters: []DanmakuCluster{{Text: "wow", Count: 8}}})
+		if err != tc.err || fallback != tc.fallback || fallback && summary != "title 评论区：匿名（0赞）：reply 热门弹幕：wow（8次）" || !fallback && summary != "digest" {
 			t.Fatal(summary, fallback, err)
 		}
 	}

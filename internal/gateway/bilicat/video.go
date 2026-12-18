@@ -23,12 +23,14 @@ func (s *Session) InspectVideo(ctx context.Context, r gateway.VideoRef, timeout 
 	if s.HasCapability("video.comments") {
 		p.Include = append(p.Include, "comments")
 	}
+	if s.HasCapability("video.danmaku") {
+		p.Include = append(p.Include, "danmaku")
+	}
 	out, err := s.inspectRound(ctx, p)
 	if err != nil {
 		return out, err
 	}
 	out.SubtitleLines = nil
-	out.DanmakuClusters = nil
 	for _, report := range out.Reports {
 		if report.Stage == "official" && report.Status != "ok" {
 			out.OfficialSummary = ""
@@ -39,16 +41,24 @@ func (s *Session) InspectVideo(ctx context.Context, r gateway.VideoRef, timeout 
 	}
 	out.OfficialSummary = ""
 	p.Include = []string{"subtitle"}
-	if s.HasCapability("video.danmaku") {
-		p.Include = append(p.Include, "danmaku")
-	}
 	extra, err := s.inspectRound(ctx, p)
 	out.Partial = out.Partial || extra.Partial || err != nil
 	out.Reports = append(out.Reports, extra.Reports...)
 	out.SubtitleLines = extra.SubtitleLines
-	out.DanmakuClusters = extra.DanmakuClusters
 	return out, nil
 }
+func summaryComment(c gateway.Comment) bool {
+	if c.SummaryCandidate || strings.Contains(c.Author, "视频小助理") || strings.Contains(strings.ToUpper(c.Author), "AI助手") {
+		return true
+	}
+	for _, word := range []string{"总结", "课代表", "省流"} {
+		if strings.Contains(c.Author, word) || strings.Contains(c.Text, word) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Session) inspectRound(ctx context.Context, p v1.InspectVideoParams) (gateway.InspectEvidence, error) {
 	b, err := s.readAction(ctx, v1.InspectVideo, p)
 	if err != nil {
@@ -92,7 +102,7 @@ func (s *Session) inspectRound(ctx context.Context, p v1.InspectVideoParams) (ga
 	if s.HasCapability("video.comments") {
 		out.TopComments = d.Comments.Items
 		for _, c := range out.TopComments {
-			if c.SummaryCandidate {
+			if summaryComment(c) {
 				out.SummaryComments = append(out.SummaryComments, c)
 			}
 		}

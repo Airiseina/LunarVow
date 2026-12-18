@@ -3,6 +3,7 @@
 package store
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
@@ -140,6 +141,34 @@ func TestGatewayWindowAndConcurrentClaim(t *testing.T) {
 	wg.Wait()
 	if got := batch2Count(t, q, "SELECT count(*) FROM gateway_turns WHERE status='routing'"); got != 1 {
 		t.Fatal(got)
+	}
+}
+
+func TestLifeFeedVideoHarvest(t *testing.T) {
+	q := profileAssetDB(t)
+	ctx := t.Context()
+	s := Store{Pool: q.Pool}
+	v := LifeFeed{Kind: "video", VideoBVID: "BV1234567890", URL: "https://www.bilibili.com/video/BV1234567890", Images: []string{"invalid://stored"}}
+	id, _, err := s.EnqueueGatewayLifeFeed(ctx, q.SourceID, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	inspect := func(_ context.Context, bvid string) ([]string, error) {
+		if bvid != v.VideoBVID {
+			t.Fatal(bvid)
+		}
+		calls++
+		return []string{"invalid://comment"}, nil
+	}
+	for i, want := range []string{"invalid://stored", "invalid://comment", "invalid://comment"} {
+		if i == 1 {
+			batch2Exec(t, q, "UPDATE bot_life_feeds SET images='[]' WHERE id=$1", id)
+		}
+		r, err := q.HarvestLifeFeedImages(ctx, id, nil, nil, inspect)
+		if err != nil || len(r.Items) != 1 || r.Items[0].URL != want || calls != min(i, 1) {
+			t.Fatal(r, err, calls)
+		}
 	}
 }
 

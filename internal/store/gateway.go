@@ -207,8 +207,8 @@ func (s *Store) EnqueueGatewayLifeFeed(ctx context.Context, source string, f Lif
 	}
 	var id int64
 	err := s.Pool.QueryRow(ctx, `INSERT INTO bot_life_feeds(source_id,origin,idempotency_key,kind,title,url,raw_text,raw_meta,images,occurred_at,canonical_url,video_bvid,video_aid,trigger_event)
-VALUES($1,'gateway',$2,$3,$4,$5,$6,coalesce($7,'{}'::jsonb),'[]',$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING RETURNING id`,
-		f.SourceID, key, f.Kind, f.Title, f.URL, f.Text, f.Meta, f.OccurredAt, canonical, f.VideoBVID, f.VideoAID, f.TriggerEvent).Scan(&id)
+VALUES($1,'gateway',$2,$3,$4,$5,$6,coalesce($7,'{}'::jsonb),$13,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING RETURNING id`,
+		f.SourceID, key, f.Kind, f.Title, f.URL, f.Text, f.Meta, f.OccurredAt, canonical, f.VideoBVID, f.VideoAID, f.TriggerEvent, surfImages(f.Images)).Scan(&id)
 	duplicate := errors.Is(err, pgx.ErrNoRows)
 	if duplicate {
 		err = s.Pool.QueryRow(ctx, `SELECT id FROM bot_life_feeds WHERE source_id=$1 AND

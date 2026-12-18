@@ -191,9 +191,9 @@ func (r *GatewayBrowseRunner) run(ctx context.Context, p store.GatewayPlatform, 
 					refs = qq.ExtractBilibiliVideoRefs(qq.Message{Text: "https://www.bilibili.com/video/" + item.ExternalID})
 				}
 				if len(refs) > 0 {
-					refs[0].Title = item.Title
+					refs[0].Title, refs[0].Author = item.Title, item.Author
 					item.URL = refs[0].URL
-					item.Text = gateway.VideoContext(work, r.Inspector, r.Summarizer, refs)
+					item.Text, item.Images = gateway.BuildVideoLifeFeed(work, r.Inspector, r.Summarizer, refs[0])
 				}
 			}
 			feed := gatewayLifeFeed(r.LifeFeedSourceID, p, item)
@@ -224,7 +224,7 @@ func gatewayLifeFeed(source string, p store.GatewayPlatform, item gateway.Browse
 	if len(text) > 16384 {
 		text = strings.ToValidUTF8(text[:16384], "")
 	}
-	f := store.LifeFeed{SourceID: source, Origin: "gateway", Kind: kind, Title: item.Title, URL: item.URL, Text: text, Meta: meta, IdempotencyKey: fmt.Sprintf("gateway:%s:%s", p.Platform, item.ExternalID)}
+	f := store.LifeFeed{SourceID: source, Origin: "gateway", Kind: kind, Title: item.Title, URL: item.URL, Text: text, Images: item.Images, Meta: meta, IdempotencyKey: fmt.Sprintf("gateway:%s:%s", p.Platform, item.ExternalID)}
 	if p.Protocol == "bilicat.v1" && kind == "video" {
 		f.VideoBVID, f.VideoAID, f.TriggerEvent = item.ExternalID, item.AID, true
 	}

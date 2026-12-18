@@ -299,18 +299,34 @@ RETURNING id`, s.SourceID, assetKey, blob.sha, blob.pgSHA, blob.backend, blob.ke
 	return id, nil
 }
 
-// HarvestLifeFeedImages lets an admin explicitly test harvesting images from a specific life_feed row.
-func (s *QQStore) HarvestLifeFeedImages(ctx context.Context, feedID int64, tagger stickerTagger, reviewAvatar AvatarReviewer) (SurfImageHarvestReport, error) {
-	var pageURL string
+type InspectCommentImages func(context.Context, string) ([]string, error)
+
+// HarvestLifeFeedImages uses stored candidates first and backfills legacy video comments on demand.
+func (s *QQStore) HarvestLifeFeedImages(ctx context.Context, feedID int64, tagger stickerTagger, reviewAvatar AvatarReviewer, inspect InspectCommentImages) (SurfImageHarvestReport, error) {
+	var pageURL, kind, bvid string
 	var images []string
-	err := s.Pool.QueryRow(ctx, `SELECT url,images FROM bot_life_feeds WHERE source_id=$1 AND id=$2`, s.SourceID, feedID).Scan(&pageURL, &images)
+	err := s.Pool.QueryRow(ctx, `SELECT url,images,kind,video_bvid FROM bot_life_feeds WHERE source_id=$1 AND id=$2`, s.SourceID, feedID).Scan(&pageURL, &images, &kind, &bvid)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return SurfImageHarvestReport{}, InputError("见闻不存在")
 	}
 	if err != nil {
 		return SurfImageHarvestReport{}, err
 	}
-	if len(images) == 0 && strings.TrimSpace(pageURL) != "" {
+	if len(images) == 0 && kind == "video" {
+		// Video HTML contains covers, never use it as a source for sticker candidates.
+		if bvid != "" && inspect != nil {
+			images, err = inspect(ctx, bvid)
+			if err != nil {
+				return SurfImageHarvestReport{}, err
+			}
+			if len(images) > 0 {
+				_, err = s.Pool.Exec(ctx, "UPDATE bot_life_feeds SET images=$3 WHERE source_id=$1 AND id=$2", s.SourceID, feedID, surfImages(images))
+				if err != nil {
+					return SurfImageHarvestReport{}, err
+				}
+			}
+		}
+	} else if len(images) == 0 && strings.TrimSpace(pageURL) != "" {
 		if page, pErr := surf.FetchPage(ctx, pageURL); pErr == nil && len(page.Images) > 0 {
 			images = page.Images
 			_, _ = s.Pool.Exec(ctx, `UPDATE bot_life_feeds SET images=$3 WHERE source_id=$1 AND id=$2`, s.SourceID, feedID, surfImages(images))

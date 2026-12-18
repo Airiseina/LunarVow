@@ -45,7 +45,7 @@ func TestVideoRPC(t *testing.T) {
 
 func TestRPC(t *testing.T) {
 	c := setup(t, "resume")
-	c.db.p.GrantedCapabilities = append(c.db.p.GrantedCapabilities, "video.comments")
+	c.db.p.GrantedCapabilities = append(c.db.p.GrantedCapabilities, "video.comments", "video.danmaku")
 	c.connect("resume")
 	r := gateway.OutboundRequest{
 		PeerID:         "2",
@@ -95,11 +95,11 @@ func TestRPC(t *testing.T) {
 	video := make(chan gateway.InspectEvidence, 1)
 	go func() { v, _ := c.hub.InspectVideo(c.ctx, gateway.VideoRef{AID: "7"}); video <- v }()
 	q = c.request()
-	if q.Action != v1.InspectVideo || !reflect.DeepEqual(q.Params.(map[string]any)["include"], []any{"official", "comments"}) {
+	if q.Action != v1.InspectVideo || !reflect.DeepEqual(q.Params.(map[string]any)["include"], []any{"official", "comments", "danmaku"}) {
 		t.Fatal(q)
 	}
-	c.send("action.response", v1.ReadOrAdminResponse[any]{Echo: q.Echo, Action: q.Action, Status: "ok", Result: json.RawMessage(`{"video":{"title":"clip"},"official":{"summary":"story"},"comments":{"items":[{"text":"test","pictures":["pic"]}]},"stages":[{"stage":"subtitle","status":"timeout"}]}`)})
-	if v := <-video; len(v.TopComments) != 1 || v.TopComments[0].Pictures[0] != "pic" || v.Video.Title != "clip" || v.OfficialSummary != "story" || !v.Partial {
+	c.send("action.response", v1.ReadOrAdminResponse[any]{Echo: q.Echo, Action: q.Action, Status: "ok", Result: json.RawMessage(`{"video":{"title":"clip"},"official":{"summary":"story"},"comments":{"items":[{"author":"视频小助理","text":"test","pictures":["pic"]}]},"danmaku":{"items":[{"text":"wow"}]},"stages":[{"stage":"subtitle","status":"timeout"}]}`)})
+	if v := <-video; len(v.TopComments) != 1 || v.TopComments[0].Pictures[0] != "pic" || len(v.SummaryComments) != 1 || len(v.DanmakuClusters) != 1 || v.Video.Title != "clip" || v.OfficialSummary != "story" || !v.Partial {
 		t.Fatal(v)
 	}
 	done := make(chan error, 1)
@@ -131,14 +131,14 @@ func TestVideoFallbackStages(t *testing.T) {
 			c.connect("resume")
 			result := make(chan gateway.InspectEvidence, 1)
 			go func() { v, _ := c.hub.InspectVideo(c.ctx, gateway.VideoRef{AID: "7"}); result <- v }()
-			for i, stages := range [][]any{{"official", "comments"}, {"subtitle", "danmaku"}} {
+			for i, stages := range [][]any{{"official", "comments", "danmaku"}, {"subtitle"}} {
 				q := c.request()
 				if !reflect.DeepEqual(q.Params.(map[string]any)["include"], stages) {
 					t.Fatal(q)
 				}
-				raw := `{"comments":{"items":[{"text":"hot"}]},"stages":[{"stage":"official","status":"` + status + `"}]}`
+				raw := `{"danmaku":{"items":[{"text":"wow"}]},"comments":{"items":[{"text":"hot"}]},"stages":[{"stage":"official","status":"` + status + `"}]}`
 				if i == 1 {
-					raw = `{"subtitle":{"lines":[{"content":"story"}]},"danmaku":{"items":[{"text":"wow"}]}}`
+					raw = `{"subtitle":{"lines":[{"content":"story"}]}}`
 				}
 				c.send("action.response", v1.ReadOrAdminResponse[any]{Echo: q.Echo, Action: q.Action, Status: "ok", Result: json.RawMessage(raw)})
 			}

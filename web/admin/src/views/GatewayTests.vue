@@ -114,10 +114,16 @@ async function test(name: string, action: () => Promise<unknown>) {
   busy.value = true
   const start = Date.now()
   try {
-    const data = await action() as { duration_ms?: number; result?: { outcome?: string; code?: string; decision?: string }; summary?: string; status?: string }
+    const data = await action() as { channel?: string; format?: string; msg_type?: number; duration_ms?: number; result?: { outcome?: string; code?: string; decision?: string }; summary?: string; status?: string }
     const status = ['HTTP 200', data.status, data.result?.outcome, data.result?.code].filter(Boolean).join(' · ')
     const result = data.result
-    const explanation = explanations[result?.code || ''] ?? explanations[result?.outcome || result?.decision || '']
+    let explanation = explanations[result?.code || ''] ?? explanations[result?.outcome || result?.decision || '']
+    if (data.channel === 'qq' && result?.outcome === 'queued') {
+      explanation = '已加入 QQ 发送队列（QQ 端发送视频标题 + 推荐语 + 规范链接）'
+    } else if (data.channel === 'client' && result?.outcome === 'confirmed') {
+      if (data.format === 'video_card' || data.msg_type === 7) explanation = '已发送 B 站原生视频卡片（msg_type=7）'
+      else if (data.format === 'text' || data.msg_type === 1) explanation = 'B 站接口拒绝了视频卡片（已按 Sera 风控配置自动降级为视频网页链接，msg_type=1）'
+    }
     report.value = { name, status, explanation, ms: data.duration_ms ?? Date.now() - start, json: JSON.stringify(data, null, 2), summary: data.summary }
     const notify = data.result?.outcome && !['confirmed', 'queued'].includes(data.result.outcome) ? MessagePlugin.warning : MessagePlugin.success
     notify(name + ' · ' + status)

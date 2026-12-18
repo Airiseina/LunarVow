@@ -262,7 +262,16 @@ func (a *GatewayAdmin) testGateway(c *gin.Context, ctx context.Context, p store.
 		if media != nil {
 			response["channel"] = "client"
 			if receipt := out.DeliveryReceipt(); receipt != nil {
-				response["msg_key"], response["msg_type"], response["format"] = receipt.MsgKey, receipt.MsgType, receipt.Format
+				format := receipt.Format
+				if format == "" {
+					switch receipt.MsgType {
+					case 7:
+						format = "video_card"
+					case 1:
+						format = "text"
+					}
+				}
+				response["msg_key"], response["msg_type"], response["format"] = receipt.MsgKey, receipt.MsgType, format
 			}
 		}
 		return response, err

@@ -113,6 +113,7 @@ type SubtitleLine struct {
 }
 
 type Comment struct {
+	Author           string   `json:"author,omitempty"`
 	Pictures         []string `json:"pictures,omitempty"`
 	ID               string   `json:"id"`
 	Text             string   `json:"text"`
@@ -148,6 +149,7 @@ type InspectEvidence struct {
 }
 
 type BrowseItem struct {
+	Images      []string         `json:"-"`
 	AID         string           `json:"aid,omitempty"`
 	AuthorID    string           `json:"author_id,omitempty"`
 	Category    string           `json:"tname,omitempty"`

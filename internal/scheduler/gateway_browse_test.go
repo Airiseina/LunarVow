@@ -136,16 +136,16 @@ func (f *browseFake) InspectVideo(ctx context.Context, v gateway.VideoRef) (gate
 	if v.AID != "42" {
 		panic("wrong selector")
 	}
-	return gateway.InspectEvidence{OfficialSummary: "story", TopComments: []gateway.Comment{{Text: "hot"}}}, nil
+	return gateway.InspectEvidence{OfficialSummary: "story", TopComments: []gateway.Comment{{Text: "hot", Pictures: []string{"pic"}}}, DanmakuClusters: []gateway.DanmakuCluster{{Text: "wow", Count: 8}}}, nil
 }
-func TestGatewayVideoTextOnly(t *testing.T) {
+func TestGatewayVideoCommentImages(t *testing.T) {
 	r, f := browseRunner("bilibili")
 	r.Inspector = f
 	if _, err := r.BrowseNow(t.Context(), "id"); err != nil {
 		t.Fatal(err)
 	}
 	video := f.feeds[1]
-	if len(video.Images) != 0 || !strings.Contains(video.Text, "story") || !strings.Contains(video.Text, "hot") {
+	if len(video.Images) != 1 || video.Images[0] != "pic" || !strings.Contains(video.Text, "wow") || !strings.Contains(video.Text, "story") || !strings.Contains(video.Text, "hot") {
 		t.Fatal(video)
 	}
 }
