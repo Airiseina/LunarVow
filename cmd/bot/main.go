@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -11,8 +12,10 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -20,6 +23,9 @@ import (
 	"lunarvow/internal/config"
 	"lunarvow/internal/diagnostics"
 	"lunarvow/internal/fault"
+	channels "lunarvow/internal/gateway"
+	"lunarvow/internal/gateway/bilicat"
+	"lunarvow/internal/gateway/channel"
 	"lunarvow/internal/memory/retriever"
 	"lunarvow/internal/model"
 	"lunarvow/internal/napcat"
@@ -287,14 +293,6 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		Executions:       observability.Projector,
 		Console:          &store.Console{Pool: pool, Account: cfg.QQ.AccountID, AdminID: cfg.QQ.AdminID, RSI: rsiService, Memory: mem, Blobs: blobs},
 	}
-	options.HarvestFeedImages = func(c context.Context, feedID int64) (store.SurfImageHarvestReport, error) {
-		ledger, err := options.Console.Ledger(c)
-		if err != nil {
-			return store.SurfImageHarvestReport{}, err
-		}
-		ledger.Blobs = blobs
-		return ledger.HarvestLifeFeedImages(c, feedID, gateway.StickerTag, gateway.ReviewProfileAvatar)
-	}
 	options.TestSurfURL = func(c context.Context, rawURL string) (store.SurfURLTestReport, error) {
 		ledger, err := options.Console.Ledger(c)
 		if err != nil {
@@ -338,6 +336,72 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	if err != nil {
 		return fault.New(fault.HTTP, "cannot bind http.listen; check address and port availability")
 	}
+	channelDB := &store.Store{Pool: pool}
+	hub := channels.NewHub(channelDB)
+	hub.OnAlert = func(a channels.PlatformAlert) {
+		// Keep client-supplied reasons, peer IDs and arbitrary status text out of logs.
+		label := func(v string) string {
+			switch v {
+			case "auth", "storage", "link", "global", "browse", "dm", "read", "write",
+				"dm.read", "dm.write", "relation", "video.view", "conclusion", "subtitle", "comment", "danmaku", "dynamic.write",
+				"content.browse", "browse_feed", "degraded", "draining", "open", "half_open", "closed", "expired", "missing", "invalid", "ready", "reset", "offline", "online", "ok", "circuit_open":
+				return v
+			}
+			return "other"
+		}
+		log.Warn("gateway status changed", "source_id", a.SourceID, "scope", label(a.Scope), "state", label(a.Current), "revision", a.Revision, "until", a.Until)
+	}
+	var once sync.Once
+	dm := channels.NewRuntime(hub, channelDB, gateway)
+	options.HarvestFeedImages = func(c context.Context, feedID int64) (store.SurfImageHarvestReport, error) {
+		ledger, err := options.Console.Ledger(c)
+		if err != nil {
+			return store.SurfImageHarvestReport{}, err
+		}
+		ledger.Blobs = blobs
+		return ledger.HarvestLifeFeedImages(c, feedID, gateway.StickerTag, gateway.ReviewProfileAvatar, func(ctx context.Context, bvid string) ([]string, error) {
+			ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			defer cancel()
+			e, err := dm.InspectVideoFresh(ctx, channels.VideoRef{Platform: "bilibili", BVID: bvid})
+			return channels.CommentImages(e), err
+		})
+	}
+	dm.SetCommentImageCollector(channels.NewCommentImageCollector(func(ctx context.Context, raw []byte, source string) error {
+		ledger, err := options.Console.Ledger(ctx)
+		if err != nil {
+			return err
+		}
+		return ledger.EvaluateCommentImage(ctx, raw, source, gateway.ClassifyCommentImage)
+	}))
+	var runner *scheduler.GatewayBrowseRunner
+	browseRunner := func(source string) *scheduler.GatewayBrowseRunner {
+		once.Do(func() {
+			runner = &scheduler.GatewayBrowseRunner{Selector: gateway, Inspector: dm, Summarizer: gateway, Store: channelDB, Hub: hub, LifeFeedSourceID: source, WakeLifeFeed: options.WakeLifeFeed}
+		})
+		return runner
+	}
+	options.Gateway = &transport.GatewayAdmin{SendQQVideo: dm.TestQQVideo, VideoSummarizer: gateway, Store: channelDB, Hub: hub, BrowseNow: func(c context.Context, id string) (scheduler.GatewayBrowseSummary, error) {
+		ledger, err := options.Console.Ledger(c)
+		if err != nil {
+			return scheduler.GatewayBrowseSummary{}, errors.New("gateway life feed source unavailable")
+		}
+		return browseRunner(ledger.SourceID).BrowseNow(c, id)
+	}}
+	options.BiliCat = bilicat.NewHandler(hub)
+	options.Channel = channel.NewHandler(hub)
+	channelCtx, stopChannels := context.WithCancel(ctx)
+	channelDone := make(chan struct{})
+	if searches.Configured() {
+		dm.Lookup = searches
+	}
+	dm.Ledger = options.Console.Ledger
+	dm.QQSource = func(ctx context.Context) (string, error) {
+		ledger, err := options.Console.Ledger(ctx)
+		if err != nil {
+			return "", err
+		}
+		return ledger.SourceID, nil
+	}
 	if cfg.QQ.ReverseWS || cfg.QQ.WebSocketURL != "" {
 		background := qqruntime.NewBackgroundSignals()
 		options.WakeProfile = background.WakeProfile
@@ -350,6 +414,40 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		if cfg.QQ.ReverseWS {
 			qqClient = napcat.NewReverse(secrets.QQToken, cfg.QQ.AccountID, time.Duration(cfg.QQ.RequestTimeoutSeconds)*time.Second)
 			options.OneBot = qqClient
+		}
+		dm.QQFriend = func(ctx context.Context, id string) bool {
+			friends, e := qqClient.FriendIDs(ctx)
+			return e == nil && slices.Contains(friends, id)
+		}
+		dm.SendQQ = func(ctx context.Context, b store.PlatformBinding, text, key string) error {
+			c, stop := context.WithTimeout(ctx, 10*time.Second)
+			defer stop()
+			ledger, err := options.Console.Ledger(c)
+			if err != nil {
+				return err
+			}
+			if ledger.SourceID != b.QQSourceID {
+				return channels.ErrVideoBinding
+			}
+			friends, err := qqClient.FriendIDs(c)
+			if err != nil {
+				return err
+			}
+			allowed, err := ledger.PushTargetAllowed(c, "dm", b.QQActorID, policy, friends)
+			if err != nil {
+				return err
+			}
+			if !allowed || !slices.Contains(friends, b.QQActorID) {
+				return channels.ErrVideoBinding
+			}
+			return ledger.EnqueueBoundVideo(c, b, text, key)
+		}
+		if cfg.QQ.AdminID != "" {
+			dm.NotifyBinding = func(c context.Context, b store.PlatformBinding) error {
+				text := fmt.Sprintf("待审核的 QQ 绑定申请：%s 用户 %s（%s）申请绑定 QQ %s。", b.Platform, b.ExternalDisplayName, b.ExternalUserID, b.QQActorID)
+				_, _, err := qqClient.Send(c, "send_private_msg", map[string]any{"user_id": cfg.QQ.AdminID, "message": text, "auto_escape": true}, "binding:"+b.GatewaySourceID+":"+b.ExternalUserID)
+				return err
+			}
 		}
 		pusher := qqruntime.ForwardPush{Client: qqClient, Account: cfg.QQ.AccountID, AdminID: cfg.QQ.AdminID, Log: log, Blobs: blobs,
 			CheckTarget: func(c context.Context, kind, target string, friends []string) (bool, error) {
@@ -374,7 +472,9 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		qqDone := make(chan struct{})
 		go func() {
 			defer close(qqDone)
-			qqruntime.Runtime{WeatherCity: cfg.QQ.WeatherCity, RSSURLs: cfg.Surf.RSSURLs,
+			qqruntime.Runtime{RunGatewayBrowse: func(c context.Context, source string) {
+				scheduler.RunGatewayBrowse(c, browseRunner(source), log)
+			}, ForwardVideo: dm.ForwardFromQQ, VideoInspector: dm, WeatherCity: cfg.QQ.WeatherCity, RSSURLs: cfg.Surf.RSSURLs,
 				Client: qqClient, Pool: pool, Policy: policy, Log: log, Chat: gateway, Lookup: lookup, Memory: mem,
 				AdminID: cfg.QQ.AdminID, RSI: rsiService, Blobs: blobs, Signals: background, ExternalPlugins: options.ExternalPlugins,
 			}.Run(qqCtx)
@@ -410,6 +510,8 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		}()
 		defer func() { stop(); <-done }()
 	}
+	go func() { defer close(channelDone); dm.Run(channelCtx) }()
+	defer func() { stopChannels(); <-channelDone }()
 	srv.Handler = transport.NewHTTP(status, cfg.Admin.Username, secrets.AdminPassword, log, options)
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(listener) }()
@@ -458,6 +560,17 @@ func modelSettings(cfg config.Config, secrets config.ServiceSecrets) (map[string
 		providers[id] = p
 	}
 	bindings := model.Uniform(target)
+	bindings["router"] = model.Target{Provider: "disabled"}
+	if cfg.Model.RouterModel != "" && cfg.Model.RouterProvider != "disabled" {
+		source := cfg.Model.RouterProvider
+		if source == "" {
+			source = "default"
+		}
+		if _, ok := providers[source]; !ok && source != "mock" {
+			return nil, nil, fault.New(fault.Config, "router provider is not configured")
+		}
+		bindings["router"] = model.Target{Provider: source, Model: cfg.Model.RouterModel}
+	}
 	bindings["critic"] = model.Target{Provider: "disabled"}
 	if cfg.RSI.CriticModel != "" && cfg.RSI.CriticProvider != "disabled" {
 		source := cfg.RSI.CriticProvider

@@ -64,6 +64,8 @@ func renderSocial(body string, c socialContext, group bool) string {
 	var media, mentions []string
 	for _, seg := range c.Segments {
 		switch seg.Type {
+		case "bilibili_video":
+			media = append(media, "[分享了哔哩哔哩视频]")
 		case "poke":
 			media = append(media, "[戳了戳你]")
 		case "face":

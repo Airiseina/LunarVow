@@ -31,13 +31,14 @@
 | `internal/router/`、`internal/workflow/` | 基于 `tRPC-Agent-Go` 状态图的入站事件分流与工作流执行封装 |
 | `internal/qqruntime/` | QQ 实时收发循环、路由/检索任务协调与后台维护协程生命周期管理 |
 | `internal/affinity/`、`internal/redline/` | 纯 Go 好感度增减计算规则与 `RedlineChecker` 词库钩子（默认词库留空，通过配置注入） |
-| `internal/worker/` | 上下文强隔离的执行单元：`chat/`（聊天生成）、`search/`（云端公开网页检索）、`sticker/`（表情来源解析、双重去重与选图），`surf/`（M3.2 自主上网），以及 `profile/`（M3.4 纯 NapCat 形象与空间） |
+| `internal/worker/` | 上下文强隔离的执行单元：`chat/`（聊天生成）、`digest/`（64 容量 FIFO 内容解析防积压队列，服务每日简报/见闻总结/多平台视频与帖子摘要）、`search/`（云端公开网页检索）、`sticker/`（表情来源解析、双重去重与选图）、`surf/`（自主上网）以及 `profile/`（纯 NapCat 形象与空间） |
+| `internal/gateway/` | 多平台聚合网关（阶段五新增）：外层协议驱动（`bilicat.v1` 直连独立 B 站无头客户端 Sera + 通用 `channel.v1` 面向抖音/贴吧等动态发现接入）与内层统一聚合中枢，QQ 保留原生底座不经此网关 |
 | `internal/memory/` | 记忆文本归一化、四种笔记/卡片建模、`retriever/`（BM25/余弦/RRF 融合与远程 Embedding/Reranker 客户端）、`compression/`（四维显著性筛选、余弦聚类、RAPTOR 树与图谱抽取） |
 | `internal/store/` | PostgreSQL 统一持久层与短事务账本（会话 `Thread`/`Topic`、好感度流水、群有界队列、L0–L3 记忆与 `memory_episodes` 读写与夜间冷归档、表情素材库、外部插件平台与状态） |
 | `internal/scheduler/`、`internal/calendar/` | 后台定时自驱调度器（按类型并行消费管理触发队列、高分群到期巡检、主动私聊、凌晨 `03:00–05:00` RSI/记忆压缩/表情巡视；以及后续高分群主动开场与沉默复查、对话内日程唤醒、内置公历/农历节日与生日扫描、自主微定时与外部事件触发、自主上网与形象维护） |
 | `internal/transport/`、`web/` | HTTP 探针、反向 WS 端点、Cookie/Basic+CSRF 17 页管理后台、通用转发推送与 `/api/plugins/v1` 外部插件平台接口（`web/dist` 使用 `//go:embed all:dist` 内嵌） |
 | `internal/pluginhost/`、`sdk/` | 编译期受控内置插件宿主、外部容器插件平台 v2.1（`pull`/`http` + Scoped Token + 动态 Schema）与纯标准库插件契约（含 `sdk/external/` 独立纯标准库 Go 外部插件 SDK） |
-| `migrations/`、`deployment/` | `goose` 显式版本迁移 SQL（当前基线 `00001_init.sql`，版本 1，禁止业务启动时隐式 `AutoMigrate`）及 PostgreSQL 扩展镜像构建文件 |
+| `migrations/`、`deployment/` | `goose` 显式版本迁移 SQL（当前版本 `00001` ～ `00011`，下一版 `00012`，禁止业务启动时隐式 `AutoMigrate`）及 PostgreSQL 扩展镜像构建文件 |
 
 ---
 
@@ -90,9 +91,10 @@
 
 ---
 
-## 6. 外部 Go 插件、本地可选服务与风控熔断（迁移 34+ / 后续规划约束）
+## 6. 多平台聚合网关、外部 Go 插件与风控熔断
 
-* **外部插件协议与本地电脑可选服务（免 FRP、插件零模型 Key、离线即跳过）**：所有外部业务插件（含简报生产器、基于 `kukemc/bili-cli` 的本地刷 B 站插件 `bili-watcher` 与重度采集）一律通过独立仓库/进程按外部插件协议 v2（`pull` / `http` + Scoped Bearer Token）接入，规划统一基于纯标准库 Go SDK `sdk/external/` 开发。本地电脑 NAT 环境直接使用 `pull` 模式 30 秒反向心跳接入，无需部署 FRP 内网穿透，离线自然跳过零积压；插件仅采集原始素材上报 `life_feed`，由云端大脑复用面板已配模型总结，避免在插件重复配置 LLM API Key。鉴权时严格分离插件声明 `capabilities` 与管理员实授 `granted_capabilities`（`/register` 不可自提权）。
+* **QQ 原生底座 + 多平台聚合网关（详见 `docs/multi-platform-gateway.md`）**：QQ（`qq_onebot11`）始终保持原生底座直连 NapCat，不经聚合网关；B 站（独立仓库 `Sera` / BiliCat，`bilicat.v1`）、抖音、百度贴吧等外部社媒平台均通过独立无头客户端（零 LLM、零记忆、反向 WS 免 FRP）接入 `internal/gateway/`。接入鉴权严格分离客户端声明 `advertised_capabilities` 与管理员实授 `granted_capabilities`；各平台在 `sources` 独立隔离并带命名空间前缀（`bilibili_im:`/`douyin_im:`/`tieba_im:`），出站严格走 `outbox → actions → sources` 确定性回发，私信进 LLM 仅允许同源 L0 与 `bot_self` 公开记忆（严禁跨源泄露 QQ `private_only` 隐私，且不触发 QQ 群巡检/表情/空间/RSI 采样）；各平台独立配置的刷视频/刷帖子频率由 `internal/scheduler` 纯 Go 定时触发（绝不经 LLM 主 Router），公开素材入 `bot_life_feeds` 走 `digest` 队列晋升 `bot_self`，客户端离线或熔断自然跳过零积压。
+* **外部插件协议与本地可选服务（免 FRP、插件零模型 Key、离线即跳过）**：通用外部业务插件（如简报生产器、定向采集等）一律通过独立仓库/进程按外部插件协议 v2.4（`pull` / `http` + Scoped Bearer Token）接入，统一基于纯标准库 Go SDK `sdk/external/` 开发。本地电脑 NAT 环境直接使用 `pull` 模式 30 秒反向心跳接入，无需部署 FRP 内网穿透，离线自然跳过零积压；插件仅采集原始素材上报 `life_feed` 或调用 `llm_digest`（走 `digest` 队列），由云端大脑复用面板已配模型总结，避免在插件重复配置 LLM API Key。鉴权时严格分离插件声明 `capabilities` 与管理员实授 `granted_capabilities`（`/register` 不可自提权）。
 * **纯 NapCat 4.18.42 个人形象与 QQ 空间熔断**：换头像（`set_qq_avatar`）、改个签（`set_self_longnick`）、自定义在线状态（`set_diy_online_status`）、发 QQ 空间说说（`send_qzone_msg`）及逛 ≥60 分好友空间（`get_qzone_feeds` / `like_qzone` / `comment_qzone`）全部直连 NapCat 4.18.42 原生扩展 Action，**不引入 `onebot-qzone` 第三方桥接**。资料/头像与 QQ 空间设严格频率上限与**双独立风控熔断器**，遇风控错误立即停用对应子模块并私聊通知管理员，绝不波及主聊天链路；发说说与空间评论严禁泄露任何 `private_only` 隐私记忆。
 
 ---

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"lunarvow/internal/qq"
 	"lunarvow/internal/worker/sticker"
 	"lunarvow/internal/worker/surf"
 )
@@ -238,6 +239,10 @@ func (s *QQStore) HarvestSurfImages(ctx context.Context, source string, candidat
 }
 
 func (s *QQStore) saveSurfSticker(ctx context.Context, clean []byte, assetKey string, vision sticker.Vision, capacity int) (int64, error) {
+	return s.savePublicSticker(ctx, clean, assetKey, vision, capacity, false)
+}
+
+func (s *QQStore) savePublicSticker(ctx context.Context, clean []byte, assetKey string, vision sticker.Vision, capacity int, comment bool) (int64, error) {
 	blob, err := putSticker(ctx, (Library{Pool: s.Pool, Blobs: s.Blobs}).blobStore(), clean)
 	if err != nil {
 		return 0, err
@@ -255,6 +260,18 @@ func (s *QQStore) saveSurfSticker(ctx context.Context, clean []byte, assetKey st
 		return 0, err
 	}
 	defer tx.Rollback(ctx)
+	if comment {
+		if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,741))`, s.SourceID); err != nil {
+			return 0, err
+		}
+		if err = tx.QueryRow(ctx, `SELECT max_items,min_taste_score FROM sticker_global_config FOR UPDATE`).Scan(&capacity, &vision.TasteScore); err != nil {
+			return 0, err
+		}
+		var allowed bool
+		if err = tx.QueryRow(ctx, `SELECT `+commentStickerAllowed+` AND NOT `+knownCommentImage+` FROM sticker_global_config`, s.SourceID, blob.sha).Scan(&allowed); err != nil || !allowed {
+			return 0, err
+		}
+	}
 	tags := sticker.ParseTags(strings.Join(vision.Tags, " "))
 	tag := ""
 	if len(tags) > 0 {
@@ -283,18 +300,42 @@ RETURNING id`, s.SourceID, assetKey, blob.sha, blob.pgSHA, blob.backend, blob.ke
 	return id, nil
 }
 
-// HarvestLifeFeedImages lets an admin explicitly test harvesting images from a specific life_feed row.
-func (s *QQStore) HarvestLifeFeedImages(ctx context.Context, feedID int64, tagger stickerTagger, reviewAvatar AvatarReviewer) (SurfImageHarvestReport, error) {
-	var pageURL string
+type InspectCommentImages func(context.Context, string) ([]string, error)
+
+// HarvestLifeFeedImages uses stored candidates first and backfills legacy video comments on demand.
+func (s *QQStore) HarvestLifeFeedImages(ctx context.Context, feedID int64, tagger stickerTagger, reviewAvatar AvatarReviewer, inspect InspectCommentImages) (SurfImageHarvestReport, error) {
+	var pageURL, kind, bvid string
 	var images []string
-	err := s.Pool.QueryRow(ctx, `SELECT url,images FROM bot_life_feeds WHERE source_id=$1 AND id=$2`, s.SourceID, feedID).Scan(&pageURL, &images)
+	err := s.Pool.QueryRow(ctx, `SELECT url,images,kind,video_bvid FROM bot_life_feeds WHERE source_id=$1 AND id=$2`, s.SourceID, feedID).Scan(&pageURL, &images, &kind, &bvid)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return SurfImageHarvestReport{}, InputError("见闻不存在")
 	}
 	if err != nil {
 		return SurfImageHarvestReport{}, err
 	}
-	if len(images) == 0 && strings.TrimSpace(pageURL) != "" {
+	if len(images) == 0 && kind == "video" {
+		// Video HTML contains covers, never use it as a source for sticker candidates.
+		if bvid == "" {
+			for _, ref := range qq.ExtractBilibiliVideoRefs(qq.Message{Text: pageURL}) {
+				if ref.BVID != "" {
+					bvid = ref.BVID
+					break
+				}
+			}
+		}
+		if bvid != "" && inspect != nil {
+			images, err = inspect(ctx, bvid)
+			if err != nil {
+				return SurfImageHarvestReport{}, err
+			}
+			if len(images) > 0 {
+				_, err = s.Pool.Exec(ctx, "UPDATE bot_life_feeds SET images=$3 WHERE source_id=$1 AND id=$2", s.SourceID, feedID, surfImages(images))
+				if err != nil {
+					return SurfImageHarvestReport{}, err
+				}
+			}
+		}
+	} else if len(images) == 0 && strings.TrimSpace(pageURL) != "" {
 		if page, pErr := surf.FetchPage(ctx, pageURL); pErr == nil && len(page.Images) > 0 {
 			images = page.Images
 			_, _ = s.Pool.Exec(ctx, `UPDATE bot_life_feeds SET images=$3 WHERE source_id=$1 AND id=$2`, s.SourceID, feedID, surfImages(images))

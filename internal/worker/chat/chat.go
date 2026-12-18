@@ -23,15 +23,17 @@ import (
 )
 
 type Worker struct {
-	Gateway     *model.Gateway
-	Policy      qq.Policy
-	Friends     func(context.Context) ([]string, error)
-	Download    func(context.Context, qq.Segment) ([]byte, error)
-	ReadFile    readFile
-	ReadForward func(context.Context, string) ([]napcat.ForwardNode, error)
-	Log         *slog.Logger
-	RSI         *store.RSI
-	GroupNames  func(context.Context, string) map[string]string
+	ForwardVideo func(context.Context, *store.Turn, []model.Message, bool) string
+	VideoContext func(context.Context, qq.Message) string
+	Gateway      *model.Gateway
+	Policy       qq.Policy
+	Friends      func(context.Context) ([]string, error)
+	Download     func(context.Context, qq.Segment) ([]byte, error)
+	ReadFile     readFile
+	ReadForward  func(context.Context, string) ([]napcat.ForwardNode, error)
+	Log          *slog.Logger
+	RSI          *store.RSI
+	GroupNames   func(context.Context, string) map[string]string
 }
 
 type turnLedger interface {
@@ -140,8 +142,37 @@ func (w Worker) Run(ctx context.Context, ledger turnLedger, t *store.Turn) {
 	case len(input) == 0:
 		code = "empty_input"
 	default:
-		input = w.withImages(run, ledger, t, input, active)
+		canShare := w.ForwardVideo != nil && !t.Proactive && t.Message.Kind == "dm"
+		if canShare && active(run) {
+			if input[0].Context != nil {
+				input[0].Context.CanShareVideo = true
+			}
+			text = w.ForwardVideo(run, t, input, false)
+			if t.VideoFeed != "" {
+				input = append(input, model.Message{Role: "user", Kind: "context", Text: t.VideoFeed})
+			}
+			if text != "" {
+				break
+			}
+		}
+		videoTurn := t.VideoFeed != ""
+		if w.VideoContext != nil && (!t.Proactive || t.EventKind == "qq_message") {
+			if video := w.VideoContext(run, t.Message); video != "" {
+				videoTurn = true
+				input = append(input, model.Message{Role: "user", Kind: "context", Text: video})
+			}
+		}
+		if !videoTurn {
+			input = w.withImages(run, ledger, t, input, active)
+		}
 		text, err = w.Gateway.Chat(run, t.ID, input, active)
+		if canShare && err == nil && model.VideoShareIntent(text) {
+			t.VideoReply = text
+			text = ""
+			if active(run) {
+				text = w.ForwardVideo(run, t, input, true)
+			}
+		}
 		code = model.Code(err)
 		if err == nil && text != "" && t.Proactive && t.ScheduleKind != "reminder" && w.RSI.ProactiveGate(run) {
 			// Preserve enough of the turn's deadline to send the existing draft
@@ -158,6 +189,14 @@ func (w Worker) Run(ctx context.Context, ledger turnLedger, t *store.Turn) {
 	}
 	if t.Proactive && (code != "" || text == qq.FixedReply || strings.TrimSpace(text) == "保持沉默") {
 		text = ""
+	}
+	if v := t.ScheduledVideo; v != nil && text != "" && code == "" {
+		if !strings.Contains(text, v.Title) {
+			text = v.Title + "\n" + text
+		}
+		if !strings.Contains(text, v.URL) {
+			text += "\n" + v.URL
+		}
 	}
 	if !t.Proactive && code != "" && code != "cancelled" && code != "disabled" && code != "policy_revoked" && run.Err() == nil {
 		text = "刚刚有点走神，你再说一遍？"

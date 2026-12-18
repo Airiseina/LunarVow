@@ -39,8 +39,12 @@ describe('通用插件动态配置', () => {
  })
  it('Token 轮换警告保留一次性 Token 并展示 Runner 更新失败', async () => {
   vi.stubGlobal('fetch',vi.fn(async()=>new Response(JSON.stringify({plugin_token:'new-scoped',warning:'Runner 回连更新失败'}))))
-  const page=(PluginsView as any).setup({}, {expose:vi.fn()});page.selected.value={plugin_id:'demo'}
+  const page=(PluginsView as any).setup({}, {expose:vi.fn()});page.selected.value={plugin_id:'demo',managed_by_runner:true}
   await page.rotate();expect(page.token.value).toBe('new-scoped');expect(MessagePlugin.warning).toHaveBeenCalledWith('Runner 回连更新失败')
+  vi.stubGlobal('fetch',vi.fn(async()=>new Response(JSON.stringify({plugin_token:'synced-token'}))))
+  await page.rotate();expect(MessagePlugin.success).toHaveBeenCalledWith(expect.stringContaining('自动同步至 plugin-runner'))
+  const html=await render(PluginsView,{},p=>{const plugin={plugin_id:'managed',name:'Managed',mode:'http',managed_by_runner:true,capabilities:['pull_read'],granted_capabilities:['pull_read'],config_schema:{},actions:[],recipients:[]};p.external.value=[plugin];p.selected.value=plugin})
+  expect(html).toContain('生成并自动同步新 Token');expect(html).not.toContain('支持主程序图文推送')
  })
  it('对象数组增删发出新值，保留原始配置', () => {
   const emit=vi.fn(), values={ sources:[{name:'原信源',enabled:false}] }

@@ -154,6 +154,9 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 			groups := map[probeKey][]string{}
 			for _, role := range model.BindingRoles {
 				t := in.Bindings[role]
+				if role == "router" {
+					t = model.RouterTarget(in.Bindings)
+				}
 				if in.Role != "" && in.Role != role || t.Provider == "disabled" || (t.Model == "" && role != "embedding" && role != "reranker") {
 					continue
 				}
@@ -203,11 +206,12 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 		})
 	}
 	if a := o.Console; a != nil {
+		registerGatewayBindings(admin.Group("/gateway/bindings"), a, actor)
 		admin.GET("/threads", func(c *gin.Context) { v, err := a.Threads(c.Request.Context()); apiResult(c, v, err) })
 		admin.GET("/audit", func(c *gin.Context) { v, err := a.Audit(c.Request.Context()); apiResult(c, v, err) })
 		admin.GET("/usage", func(c *gin.Context) { v, err := a.Usage(c.Request.Context()); apiResult(c, v, err) })
 		admin.GET("/memories", func(c *gin.Context) {
-			v, err := a.Memories(c.Request.Context(), c.DefaultQuery("layer", "L1"), c.Query("subject"))
+			v, err := a.SourceMemories(c.Request.Context(), c.DefaultQuery("layer", "L1"), c.Query("subject"), c.Query("source_id"), c.Query("platform"))
 			apiResult(c, v, err)
 		})
 		admin.GET("/memories/config", func(c *gin.Context) { v, err := a.MemoryIndexSettings(c.Request.Context()); apiResult(c, v, err) })

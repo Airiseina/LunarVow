@@ -28,7 +28,9 @@ const eligibleMemoryEvent = `EXISTS(SELECT 1 FROM qq_messages admitted
 const admittedMemoryFact = `(m.admin_curated OR m.visibility='BOT_PUBLIC' OR m.visibility IN ('PRIVATE','GROUP_ONLY') AND EXISTS(
     SELECT FROM events origin JOIN qq_messages q ON q.event_id=origin.id
     WHERE origin.id=m.source_event_id AND origin.source_id=m.source_id AND origin.actor_id=m.subject
-      AND q.memory_eligible AND q.sender_is_friend AND NOT q.anonymous))`
+      AND q.memory_eligible AND q.sender_is_friend AND NOT q.anonymous)
+ OR m.visibility='PRIVATE' AND EXISTS(SELECT FROM channel_messages cm JOIN memory_evidence me ON me.event_id=cm.event_id
+ WHERE cm.event_id=m.source_event_id AND me.memory_id=m.id))`
 
 func (s *QQStore) memoryEligible(ctx context.Context, q taskQuery, event string) (bool, error) {
 	var ok bool

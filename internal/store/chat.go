@@ -7,6 +7,7 @@ import (
 	"lunarvow/internal/memory"
 	"lunarvow/internal/memory/retriever"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -20,6 +21,9 @@ import (
 )
 
 type Turn struct {
+	VideoCandidates                          []qq.VideoCard
+	VideoFeed, VideoReply                    string
+	ScheduledVideo                           *qq.VideoCard
 	ParticipationAction, ParticipationAngle  string
 	EventIDs                                 []string
 	ID, Thread, Event                        string
@@ -203,7 +207,7 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
         ) q ON true
         LEFT JOIN qq_topic_members tm ON tm.event_id=e.id
         WHERE e.source_id=$1 AND e.thread_id=$2 AND e.seq<=$3 AND $13::boolean IS NOT NULL AND (NOT e.qq_observed OR $4 OR e.id=$5)
-		AND (btrim(q.text_body,E' \t\r\n')<>'' OR q.segments @> '[{"type":"image"}]' OR q.segments @> '[{"type":"mface"}]' OR q.segments @> '[{"type":"forward"}]' OR q.segments @> '[{"type":"face"}]' OR q.segments @> '[{"type":"poke"}]')
+		AND (btrim(q.text_body,E' \t\r\n')<>'' OR q.segments @> '[{"type":"image"}]' OR q.segments @> '[{"type":"mface"}]' OR q.segments @> '[{"type":"forward"}]' OR q.segments @> '[{"type":"face"}]' OR q.segments @> '[{"type":"bilibili_video"}]' OR q.segments @> '[{"type":"poke"}]')
         AND NOT EXISTS(SELECT 1 FROM memory_hidden_events mh WHERE mh.event_id=e.id)
         AND (NOT EXISTS(SELECT 1 FROM event_assignments a WHERE a.event_id=e.id AND a.handler<>'chat')
           OR EXISTS(SELECT 1 FROM tickets k JOIN actions a ON a.ticket_id=k.id JOIN outbox o ON o.action_id=a.id
@@ -322,6 +326,11 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 		if c.m.Role == "user" {
 			if t.Message.Kind == "group" {
 				c.m.Speaker = meta.Speaker
+			}
+			// A DM may coalesce a share and a later question. Keep only
+			// references from this turn, before sticker context replaces Segments.
+			if coldBefore == 0 && (c.trigger || slices.Contains(t.EventIDs, c.m.EventID)) {
+				t.Message.VideoCards = qq.ExtractBilibiliVideoRefs(qq.Message{VideoCards: t.Message.VideoCards, Text: c.m.Text, Segments: meta.Segments})
 			}
 			c.m.Text = renderSocial(c.m.Text, meta, t.Message.Kind == "group")
 			if c.trigger {

@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"lunarvow/internal/app"
+	"lunarvow/internal/gateway/channel"
 	"lunarvow/internal/pluginhost"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/store"
@@ -23,6 +24,7 @@ import (
 )
 
 type Options struct {
+	Gateway           *GatewayAdmin
 	WakeProfile       func(string)
 	WakeLifeFeed      func()
 	WakeSurf          func()
@@ -30,6 +32,8 @@ type Options struct {
 	TestSurfURL       func(context.Context, string) (store.SurfURLTestReport, error)
 	SendMediaEnabled  bool
 	OneBot            http.Handler
+	BiliCat           http.Handler
+	Channel           http.Handler
 	QQSummary         func(context.Context) (qq.Summary, error)
 	Models            *ModelAdmin
 	Tasks             *store.Tasks
@@ -80,6 +84,10 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 		if strings.HasPrefix(c.Request.URL.Path, "/api/admin/plugins/") && strings.HasSuffix(c.Request.URL.Path, "/push") {
 			timeout = 55 * time.Second
 		}
+		if c.FullPath() == "/api/admin/gateway/platforms/:id/browse-now" {
+			timeout = 35 * time.Second
+			_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(timeout))
+		}
 		if c.Request.URL.Path == "/api/admin/library/upload" {
 			timeout = 28 * time.Second
 		}
@@ -109,6 +117,7 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 			registerScopedPluginAPI(router, options[0].ExternalPlugins, options[0].WakeLifeFeed)
 		}
 		registerConsoleAPI(api, options[0], username)
+		registerGatewayAdmin(api, options[0].Gateway)
 		registerPluginStoreAPI(api, options[0].PluginStore, username)
 		registerForwardPush(api, options[0].Push)
 	} else {
@@ -117,6 +126,12 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 	router.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"state": "alive"})
 	})
+	if len(options) > 0 && options[0].Channel != nil {
+		router.GET(channel.Path, gin.WrapH(options[0].Channel))
+	}
+	if len(options) > 0 && options[0].BiliCat != nil {
+		router.GET("/bilicat/v1/ws", gin.WrapH(options[0].BiliCat))
+	}
 	if len(options) > 0 && options[0].OneBot != nil {
 		router.GET("/onebot/v11/ws", gin.WrapH(options[0].OneBot))
 	}

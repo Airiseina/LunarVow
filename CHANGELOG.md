@@ -1,6 +1,14 @@
 # 变更记录
 
+- 2026-12-18：`docker-compose.yml` 集成 Sera（`ghcr.io/airiseina/sera:latest`），仿照 NapCat 使用命名卷 `sera_data` 持久化配置与登录态并接入 `qq` 内网（WebUI 默认 `127.0.0.1:16100`，网关地址 `ws://bot:8080/bilicat/v1/ws`），同步更新 `.env.example` 新增 `LUNARVOW_SERA_SELF_ID`、`LUNARVOW_SERA_WEBUI_TOKEN`、`LUNARVOW_SERA_WEBUI_PORT` 与 `LUNARVOW_SERA_IMAGE`。
+
+- 网关私信新增持久队列、平台独立发送与绑定申请。迁移至 00014 后，消息路由可通过 LUNARVOW_ROUTER_PROVIDER 和 LUNARVOW_ROUTER_MODEL 独立配置，默认跟随摘要。
+
+- 2026-12-17：多平台网关新增功能测试页、最近收发记录回填与实时健康探测，支持视频取证和摘要、热评、弹幕、关系查询、私信复核、测试发送与送达对账。无需新增迁移。
+
 - 2026-12-17 群聊巡检支持多模态接话判断、动态防抖、连续冷场降权和发送前复查。群聊管理页可热调判断模式与最长等待时间。主动开场按新鲜素材选择话题，私聊和情景记忆减少旧话题回流。升级须执行迁移 `00012_group_mind_and_freshness.sql`，无新增环境变量。
+
+- 2026-12-16：阶段五多平台聚合网关，升级须执行迁移 `00013_multi_platform_gateway.sql`。新增 `internal/gateway` Hub、`bilicat.v1` 与 `channel.v1`，支持同源私信收发、QQ OneBot `json` 卡片解析和经 `SubmitDigest` 调用 `SummarizeVideo`。各平台由 `gateway_browse` 独立巡航，见闻可按来源筛选。新增 `/api/admin/gateway/*` 与 `GatewayView.vue` 管理凭据、授权、频率及熔断。
 
 - 2026-12-15：外部插件协议 v2.4 解耦业务：新增通用 llm_digest 与纯标准库 SDK Digest；托管/容器插件自动取得 Scoped 回连凭据，托管 Token 轮换同步 Runner；定时配置复用 schedule_options 触发任意声明动作（HTTP/pull），删除主仓简报提示词、专属路由及条数/主题/去重表单，后台已重建；新增 LUNARVOW_PLUGIN_CALLBACK_URL（Compose 默认 http://bot:8080），无新增数据库迁移。
 

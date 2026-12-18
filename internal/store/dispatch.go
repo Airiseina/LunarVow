@@ -39,7 +39,7 @@ func (s *QQStore) dispatch(ctx context.Context, tx pgx.Tx, m qq.Message, event, 
 	text := strings.TrimSpace(m.Text)
 	if text == "" {
 		for _, seg := range m.Segments {
-			if seg.Type == "poke" || seg.Type == "image" || seg.Type == "mface" || seg.Type == "face" || seg.Type == "forward" && seg.Data["id"] != "" {
+			if seg.Type == "bilibili_video" || seg.Type == "poke" || seg.Type == "image" || seg.Type == "mface" || seg.Type == "face" || seg.Type == "forward" && seg.Data["id"] != "" {
 				if err := s.assignTopic(ctx, tx, m, event, thread); err != nil {
 					return err
 				}
@@ -66,7 +66,7 @@ func (s *QQStore) dispatch(ctx context.Context, tx pgx.Tx, m qq.Message, event, 
 		return err
 	}
 	slog.InfoContext(ctx, "对话分流与话题已确定", "event", event, "thread", thread, "lookup_enabled", in.LookupEnabled)
-	if !in.LookupEnabled || m.Anonymous || !task.MayNeedLookup(text) {
+	if m.Kind == "dm" && task.MayNeedVideoFeed(text) || !in.LookupEnabled || m.Anonymous || !task.MayNeedLookup(text) {
 		if err := assign(ctx, tx, event, m.Actor, "chat", 0); err != nil {
 			return err
 		}

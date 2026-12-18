@@ -29,12 +29,12 @@ const manageableMemoryEvent = `(` + eligibleMemoryEvent + ` OR EXISTS(
 func memoryInput(ctx context.Context, q memoryReader, a AccessScope, event, text string) (memory.Input, error) {
 	in := memory.Input{Text: text, Kind: a.Kind, Now: time.Now().In(beijing).Format(time.RFC3339)}
 	var received time.Time
-	if err := q.QueryRow(ctx, `SELECT received_at FROM events WHERE id=$1 AND source_id=$2`, event, a.Source).Scan(&received); err != nil {
+	if err := q.QueryRow(ctx, `SELECT received_at FROM events WHERE id=$1 AND (source_id=$2 OR (kind='gateway_dm' AND id=$3::uuid))`, event, a.Source, emptyUUID(a.Event)).Scan(&received); err != nil {
 		return in, err
 	}
 	in.Now = received.In(beijing).Format(time.RFC3339)
 	rows, err := q.Query(ctx, `SELECT e.id::text,c.role,left(c.text_body,800) FROM conversation_messages c JOIN events e ON e.id=c.event_id
-		WHERE e.source_id=$1 AND e.thread_id=$2 AND e.actor_id=$3 AND c.seq<(SELECT seq FROM events WHERE id=$4)
+		WHERE e.source_id=$1 AND e.thread_id=$2 AND e.actor_id=$3 AND CASE WHEN (SELECT kind FROM events WHERE id=$4)='gateway_dm' THEN e.received_at<(SELECT received_at FROM events WHERE id=$4) ELSE c.seq<(SELECT seq FROM events WHERE id=$4) END
 		AND `+eligibleMemoryEvent+` AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id)
 		ORDER BY c.seq DESC,(c.role='assistant') DESC LIMIT 8`, a.Source, a.Thread, a.Actor, event)
 	if err != nil {
@@ -238,12 +238,15 @@ func setMemoryVisibility(ctx context.Context, tx pgx.Tx, a AccessScope, id int64
 }
 
 func applyMemoryDecision(ctx context.Context, tx pgx.Tx, a AccessScope, event string, d memory.Decision, in memory.Input) error {
+	var ok bool
+	if err := tx.QueryRow(ctx, `SELECT `+eligibleMemoryEvent+` FROM events e WHERE e.id=$1`, event).Scan(&ok); err != nil {
+		return err
+	}
+	return applyAdmittedDecision(ctx, tx, a, event, d, in, ok)
+}
+func applyAdmittedDecision(ctx context.Context, tx pgx.Tx, a AccessScope, event string, d memory.Decision, in memory.Input, canAdd bool) error {
 	if d.Action == "none" {
 		return nil
-	}
-	var canAdd bool
-	if err := tx.QueryRow(ctx, `SELECT `+eligibleMemoryEvent+` FROM events e WHERE e.id=$1`, event).Scan(&canAdd); err != nil {
-		return err
 	}
 	if !canAdd && d.Action != "forget" && !(d.Action == "set_visibility" && d.Visibility == "private_only") {
 		return nil
@@ -283,7 +286,7 @@ func applyMemoryDecision(ctx context.Context, tx pgx.Tx, a AccessScope, event st
 	var superseded bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM jobs j JOIN events newer ON newer.id=j.owner_id
 		JOIN events original ON original.id=$4 WHERE newer.source_id=$1 AND newer.thread_id=$2 AND newer.actor_id=$3
-		AND newer.seq>original.seq AND j.kind='a5_extract' AND j.memory_key=$5 AND j.status='completed')`,
+		AND (CASE WHEN original.kind='gateway_dm' THEN newer.received_at>original.received_at ELSE newer.seq>original.seq END) AND j.kind='a5_extract' AND j.memory_key=$5 AND j.status='completed')`,
 		a.Source, a.Thread, a.Actor, event, d.Key).Scan(&superseded); err != nil {
 		return err
 	}

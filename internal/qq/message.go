@@ -53,6 +53,7 @@ type Message struct {
 	DisplayName                                                                string
 	OccurredAt                                                                 time.Time
 	Segments                                                                   []Segment
+	VideoCards                                                                 []VideoCard
 	Mentioned, Anonymous, Observed                                             bool
 }
 type Policy struct {
@@ -209,6 +210,14 @@ func (p Policy) Normalize(raw []byte) (m Message, reason string) {
 	}
 	var text strings.Builder
 	for _, s := range parts {
+		if s.Type == "json" {
+			v, ok := unpackVideoCard(s.Data["data"])
+			if !ok || len(m.VideoCards) >= 2 {
+				continue
+			}
+			m.VideoCards = append(m.VideoCards, v)
+			s = Segment{Type: "bilibili_video", Data: map[string]string{"url": v.URL, "title": v.Title, "author": v.Author}}
+		}
 		if s.Type == "text" {
 			text.WriteString(s.Data["text"])
 		}
@@ -326,9 +335,19 @@ func ParseSegments(raw json.RawMessage) ([]Segment, error) {
 	}
 	result := make([]Segment, 0, len(parts))
 	for _, part := range parts {
+		// Only Normalize may create this internal segment.
+		if part.Type == "bilibili_video" {
+			continue
+		}
 		s := Segment{Type: part.Type, Data: map[string]string{}}
 		// Keep only protocol fields needed for context and future media inspection.
-		for _, k := range SegmentKeys[part.Type] {
+		// JSON is accepted only at ingress. Forwarded nodes must not expose
+		// opaque card data through the shared segment whitelist.
+		keys := SegmentKeys[part.Type]
+		if part.Type == "json" {
+			keys = []string{"data"}
+		}
+		for _, k := range keys {
 			raw, ok := part.Data[k]
 			if !ok {
 				continue
@@ -340,6 +359,9 @@ func ParseSegments(raw json.RawMessage) ([]Segment, error) {
 					continue
 				}
 				value = n.String()
+			}
+			if part.Type == "json" && (len(value) > 32<<10 || !json.Valid([]byte(value))) {
+				continue
 			}
 			s.Data[k] = value
 		}

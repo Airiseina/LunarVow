@@ -38,21 +38,24 @@ import (
 )
 
 type Runtime struct {
-	WeatherCity     string
-	RSSURLs         []string
-	ExternalPlugins *pluginhost.ExternalService
-	Signals         *BackgroundSignals
-	Client          *napcat.Client
-	Pool            *pgxpool.Pool
-	Policy          qq.Policy
-	Log             *slog.Logger
-	Chat            *model.Gateway
-	Lookup          task.Lookup
-	AdminID         string
-	Memory          store.MemoryServices
-	Blobs           storage.BlobStore
-	RSI             *store.RSI
-	searchFlow      *search.Flow
+	RunGatewayBrowse func(context.Context, string)
+	ForwardVideo     func(context.Context, *store.Turn, []model.Message, bool) string
+	VideoInspector   VideoInspector
+	WeatherCity      string
+	RSSURLs          []string
+	ExternalPlugins  *pluginhost.ExternalService
+	Signals          *BackgroundSignals
+	Client           *napcat.Client
+	Pool             *pgxpool.Pool
+	Policy           qq.Policy
+	Log              *slog.Logger
+	Chat             *model.Gateway
+	Lookup           task.Lookup
+	AdminID          string
+	Memory           store.MemoryServices
+	Blobs            storage.BlobStore
+	RSI              *store.RSI
+	searchFlow       *search.Flow
 }
 
 func (r Runtime) Run(ctx context.Context) {
@@ -217,6 +220,11 @@ func (r Runtime) Run(ctx context.Context) {
 			}
 			scheduler.RunLifeFeedConcurrent(ctx, store.ExternalPlugins{Pool: r.Pool, SourceID: ledger.SourceID, AdminID: r.AdminID}, summarize, r.Log, r.Chat.RoleConcurrency(), r.Signals.LifeFeed)
 		}()
+		if r.RunGatewayBrowse != nil {
+			done := make(chan struct{})
+			chatDone = append(chatDone, done)
+			go func() { defer close(done); r.RunGatewayBrowse(ctx, ledger.SourceID) }()
+		}
 		participation := scheduler.Participation{Ledger: ledger, Policy: r.Policy, Client: r.Client, Log: r.Log, GroupWake: r.Signals.Groups}
 		for _, run := range []func(context.Context){participation.Schedules, participation.GroupOpen, participation.CalendarScan, func(c context.Context) {
 			var pullSources scheduler.SurfPlugins
@@ -360,7 +368,9 @@ func (r Runtime) extractLoop(ctx context.Context, ledger *store.QQStore) {
 		work, span := telemetry.Root(ctx, "scheduler.memory_extract", "memory", attribute.String("event_id", x.Event))
 		active := func(ctx context.Context) bool { return ledger.ExtractionActive(ctx, x) }
 		call, stop := context.WithTimeout(work, extractTimeout)
-		x.Decision, err = r.Chat.AnalyzeMemory(call, x.Event, x.Input, active)
+		if x.BindingID == "" || active(call) {
+			x.Decision, err = r.Chat.AnalyzeMemory(call, x.Event, x.Input, active)
+		}
 		stop()
 		if err != nil {
 			r.Log.WarnContext(work, "记忆提炼失败", "code", model.Code(err))
@@ -540,7 +550,7 @@ func (r Runtime) chatLoop(ctx context.Context, ledger *store.QQStore, allowProac
 	worker := "chat:" + rand.Text()
 	imageClient := &http.Client{Timeout: 20 * time.Second}
 	defer imageClient.CloseIdleConnections()
-	generator := chat.Worker{ReadForward: r.Client.ForwardMessages, ReadFile: r.Client.TextFile, Gateway: r.Chat, Policy: r.Policy, Friends: r.Client.FriendIDs, GroupNames: r.Client.GroupNames, Log: r.Log, RSI: r.RSI,
+	generator := chat.Worker{ForwardVideo: r.ForwardVideo, VideoContext: r.videoContext, ReadForward: r.Client.ForwardMessages, ReadFile: r.Client.TextFile, Gateway: r.Chat, Policy: r.Policy, Friends: r.Client.FriendIDs, GroupNames: r.Client.GroupNames, Log: r.Log, RSI: r.RSI,
 		Download: func(ctx context.Context, ref qq.Segment) ([]byte, error) {
 			return sticker.DownloadWithLimit(ctx, imageClient, ref, r.Client.ImageURL, sticker.MaxChatImageBytes)
 		}}
@@ -627,7 +637,7 @@ func (r Runtime) deliver(ctx context.Context, ledger deliveryLedger, delivery *s
 	}()
 	var receipts []string
 	friend := true
-	if delivery.Proactive == "dm" && delivery.ExpiresAt != nil && time.Now().Before(*delivery.ExpiresAt) {
+	if (delivery.Proactive == "dm" || delivery.VideoBindingID != "") && delivery.ExpiresAt != nil && time.Now().Before(*delivery.ExpiresAt) {
 		read, cancel := context.WithTimeout(ctx, 3*time.Second)
 		ids, err := r.Client.FriendIDs(read)
 		cancel()

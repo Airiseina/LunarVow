@@ -2,8 +2,38 @@ package qq
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
+
+func TestBilibiliShares(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{`{"meta":{"detail_1":{"qqdocurl":"https://www.bilibili.com/video/BV1xx411c7mD?token=x&p=2","desc":"视频标题"}}}`, "https://www.bilibili.com/video/BV1xx411c7mD?p=2"},
+		{`{"meta":{"news":{"jumpUrl":"https://b23.tv/Ab12?share_source=qq","title":"视频标题"}}}`, "https://b23.tv/Ab12"},
+	} {
+		seg := Segment{Type: "json", Data: map[string]string{"data": tc.raw}}
+		for _, text := range []string{"", "看看这个"} {
+			m, reason := NewPolicy("10001", nil).Normalize(fixture(t, map[string]any{"message": []Segment{seg, {Type: "text", Data: map[string]string{"text": text}}}}))
+			if reason != "" || m.Text != text || len(m.VideoCards) != 1 || m.VideoCards[0].URL != tc.want || m.VideoCards[0].Title != "视频标题" {
+				t.Fatal(m, reason)
+			}
+			m.VideoCards = nil
+			refs := ExtractBilibiliVideoRefs(m)
+			if len(refs) != 1 || refs[0].URL != tc.want || strings.Contains(m.Segments[0].Data["url"], "token") {
+				t.Fatal(refs)
+			}
+		}
+		seg.Data["data"] = strings.Repeat(" ", 32<<10) + tc.raw
+		m, _ := NewPolicy("10001", nil).Normalize(fixture(t, map[string]any{"message": []Segment{seg}}))
+		if len(m.VideoCards) > 0 || len(m.Segments) > 0 {
+			t.Fatal("oversize")
+		}
+	}
+	refs := ExtractBilibiliVideoRefs(Message{Text: "看https://m.bilibili.com/video/av42?p=2&token=x bilibili.com/video/av42?p=2 b23.tv/abc b23.tv/def"})
+	if len(refs) != 2 || refs[0].AID != "42" || refs[0].Page != 2 || refs[1].URL != "https://b23.tv/abc" {
+		t.Fatal(refs)
+	}
+}
 
 func TestNormalizeMentionIdentityAndDisplayFallback(t *testing.T) {
 	for _, tc := range []struct {

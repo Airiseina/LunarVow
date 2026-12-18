@@ -110,6 +110,8 @@ type QQ struct {
 	RequestTimeoutSeconds int      `json:"request_timeout_seconds"`
 }
 type Model struct {
+	RouterProvider                string  `json:"router_provider"`
+	RouterModel                   string  `json:"router_model"`
 	RoleConcurrency               int     `json:"role_concurrency"`
 	ChatTemperature               float64 `json:"chat_temperature"`
 	ChatPresencePenalty           float64 `json:"chat_presence_penalty"`
@@ -190,6 +192,7 @@ func Load(path string) (Config, error) {
 		"QQ_WEATHER_CITY": &c.QQ.WeatherCity,
 		"QQ_TRIAL_GROUP":  &c.QQ.TrialGroup,
 		"QQ_VISION_MODEL": &c.QQ.VisionModel, "QQ_VISION_PROVIDER": &c.QQ.VisionProvider,
+		"ROUTER_PROVIDER": &c.Model.RouterProvider, "ROUTER_MODEL": &c.Model.RouterModel,
 		"RSI_CRITIC_PROVIDER": &c.RSI.CriticProvider, "RSI_CRITIC_MODEL": &c.RSI.CriticModel,
 		"MODEL_MODE": &c.Model.Mode, "MODEL_MODELS_URL": &c.Model.ModelsURL, "MODEL_BASE_URL": &c.Model.BaseURL,
 		"MODEL_ID": &c.Model.ID, "MODEL_API_KEY_FILE": &c.Model.APIKeyFile,
@@ -296,6 +299,9 @@ func Load(path string) (Config, error) {
 	}
 	if c.RSI.CriticMaxTokens < 0 || c.RSI.CriticTimeoutSeconds < 0 {
 		return c, invalid("RSI critic budgets must be positive or zero for defaults")
+	}
+	if (c.Model.RouterProvider != "" && c.Model.RouterProvider != "disabled" && c.Model.RouterModel == "") || len(c.Model.RouterModel) > 128 {
+		return c, invalid("invalid router model")
 	}
 	if (c.RSI.CriticProvider != "" && c.RSI.CriticProvider != "disabled" && c.RSI.CriticModel == "") || len(c.RSI.CriticModel) > 128 {
 		return c, invalid("rsi.critic_model is required for a configured critic provider (maximum 128 bytes)")

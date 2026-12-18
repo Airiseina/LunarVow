@@ -83,6 +83,9 @@ func putSticker(ctx context.Context, store storage.BlobStore, raw []byte) (stick
 	if content == "image/jpeg" {
 		ext = "jpg"
 	}
+	if content == "image/webp" {
+		ext = "webp"
+	}
 	key, err := store.Put(ctx, b.sha, ext, raw, content)
 	if err != nil {
 		release()
