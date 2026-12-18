@@ -98,7 +98,7 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		}
 	}
 	query := t.Message.Text
-	if len(history) > 0 {
+	if !dmOpen && len(history) > 0 {
 		query = t.Message.Text
 		if query == "" {
 			query = history[len(history)-1].OriginalText
@@ -112,7 +112,7 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 	}
 	if t.Proactive && session.Group {
 		query = hot.triggerText
-		add("turn_state", "runtime", "system_data", fmt.Sprintf("本次候选群友：%s。参与分 %d（%s）。", hot.triggerSpeaker, t.ParticipationScore, t.ParticipationDetail))
+		add("turn_state", "runtime", "system_data", fmt.Sprintf("本次候选群友：%s。动作 %s，创作参考：%s。sticker_only 仅输出匹配的 [[sticker:标签]]，poke_and_reply 戳一下配短回复，chime_in_group 随口接话。仍可保持沉默。", hot.triggerSpeaker, t.ParticipationAction, t.ParticipationAngle))
 	}
 	session.FewShot = s.loadFewShotContext(ctx, session.Group, t.Thread, query)
 	session.Expressions = s.loadExpressionsContext(ctx, session.Group, t.Thread, query)
@@ -155,6 +155,8 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		}
 	}
 	var queryVector []float32
+	scope.current = query
+	scope.opener = dmOpen
 	recallQuery := contextualMemoryQuery(hot.messages, query)
 	if dmOpen {
 		recallQuery = followup
@@ -194,7 +196,7 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		var l2 strings.Builder
 		summary := ""
 		if !dmOpen {
-			summary = s.summarizeTopic(ctx, t, hot, recallQuery)
+			summary = s.summarizeTopic(ctx, t, hot, query)
 		}
 		if summary != "" {
 			l2.WriteString(appendBudget("较早的同话题摘录：\n" + summary))
@@ -402,13 +404,20 @@ func (s *QQStore) summarizeHistory(ctx context.Context, t *Turn, epoch int64) (s
 	if t.Watermark <= 16 {
 		return "", nil
 	}
+	if !explicitRecall(t.Message.Text) {
+		var active bool
+		err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM events e WHERE thread_id=$1 AND seq<(SELECT seq FROM events WHERE id=$2) AND kind='qq_message' AND received_at>=now()-interval '12 hours')`, t.Thread, t.Event).Scan(&active)
+		if err != nil || !active {
+			return "", err
+		}
+	}
 	cutoff := t.Watermark - 12
 	var body string
 	var version int64
 	_ = s.Pool.QueryRow(ctx, `SELECT revision FROM memory_summaries WHERE thread_id=$1`, t.Thread).Scan(&version)
 	var used int64
-	err := s.Pool.QueryRow(ctx, `SELECT body,covered_seq FROM memory_summaries WHERE thread_id=$1 AND epoch=$2 AND covered_seq<=$3
-	   AND topic_id IS NOT DISTINCT FROM NULLIF($4,'')::uuid`, t.Thread, epoch, cutoff, t.topic.topicID).Scan(&body, &used)
+	err := s.Pool.QueryRow(ctx, `SELECT body,covered_seq FROM memory_summaries WHERE thread_id=$1 AND epoch=$2 AND covered_seq<=$3 AND ($5 OR updated_at>=now()-interval '12 hours')
+	   AND topic_id IS NOT DISTINCT FROM NULLIF($4,'')::uuid`, t.Thread, epoch, cutoff, t.topic.topicID, explicitRecall(t.Message.Text)).Scan(&body, &used)
 	if err == nil && used >= cutoff-4 {
 		return body, nil
 	}
@@ -417,11 +426,11 @@ func (s *QQStore) summarizeHistory(ctx context.Context, t *Turn, epoch int64) (s
    FROM turns tr JOIN threads th ON th.id=tr.thread_id JOIN events e ON e.id=tr.input_event_id JOIN conversation_messages q ON q.event_id=e.id AND q.role='user'
    LEFT JOIN qq_topic_members tm ON tm.event_id=e.id
    JOIN actions a ON a.turn_id=tr.id JOIN outbox o ON o.action_id=a.id LEFT JOIN conversation_replies_cold c ON c.action_id=a.id
-   WHERE tr.thread_id=$1 AND e.source_id=$2 AND tr.input_watermark<=$3 AND $4::bigint IS NOT NULL AND $5::text IS NOT NULL AND tr.status='completed' AND q.memory_eligible
+   WHERE tr.thread_id=$1 AND e.source_id=$2 AND tr.input_watermark<=$3 AND ($6 OR e.received_at>=now()-interval '12 hours') AND $4::bigint IS NOT NULL AND $5::text IS NOT NULL AND tr.status='completed' AND q.memory_eligible
      AND o.status='confirmed' AND `+validMemoryReferences+`
    AND NOT EXISTS(SELECT 1 FROM events affected JOIN memory_hidden_events mh ON mh.event_id=affected.id
      WHERE affected.id=e.id)
-   ORDER BY tr.input_watermark DESC LIMIT 10`, t.Thread, s.SourceID, cutoff, epoch, t.topic.topicID)
+   ORDER BY tr.input_watermark DESC LIMIT 10`, t.Thread, s.SourceID, cutoff, epoch, t.topic.topicID, explicitRecall(t.Message.Text))
 	if err != nil {
 		return body, nil
 	}
@@ -496,29 +505,8 @@ func (s *QQStore) stickerHint(ctx context.Context, t *Turn) (string, error) {
 
 func chatClock(now time.Time) string {
 	now = now.In(beijing)
-	period := "凌晨"
-	switch h := now.Hour(); {
-	case h >= 23:
-		period = "深夜"
-	case h >= 19:
-		period = "晚上"
-	case h >= 17:
-		period = "傍晚"
-	case h >= 13:
-		period = "下午"
-	case h >= 11:
-		period = "中午"
-	case h >= 9:
-		period = "上午"
-	case h >= 5:
-		period = "早上"
-	}
 	days := []string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
-	dayType := "工作日"
-	if now.Weekday() == time.Saturday || now.Weekday() == time.Sunday {
-		dayType = "周末"
-	}
-	return fmt.Sprintf("时间：%s（%s）%s（%s · %s）", now.Format("2006-01-02"), days[now.Weekday()], now.Format("15:04"), period, dayType)
+	return "参考时间：" + now.Format("2006-01-02 15:04") + " " + days[now.Weekday()]
 }
 
 func contextualMemoryQuery(history []model.Message, current string) string {

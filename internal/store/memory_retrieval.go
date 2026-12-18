@@ -116,6 +116,10 @@ func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, e
 	}()
 	started := time.Now()
 
+	semanticQuery := query
+	if a.current != "" {
+		semanticQuery = a.current
+	}
 	args := scopeArgs(a, query)
 	var permitted, nativeBM, dense bool
 	err := s.Pool.QueryRow(ctx, authorizedFacts+`SELECT EXISTS(SELECT FROM permitted),
@@ -131,7 +135,7 @@ func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, e
 		var vector []float32
 		if s.Memory.Raptor && s.Memory.Encoder != nil && !memory.Greeting(query) {
 			call, stop := context.WithTimeout(ctx, 3500*time.Millisecond)
-			vectors, e := s.Memory.Encoder.Embed(call, []string{query})
+			vectors, e := s.Memory.Encoder.Embed(call, []string{semanticQuery})
 			stop()
 			if e == nil && len(vectors) == 1 && retriever.ValidVector(vectors[0]) {
 				vector = vectors[0]
@@ -207,7 +211,7 @@ func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, e
 	var vector []float32
 	var semantic []int64
 	if s.Memory.Encoder != nil {
-		vector, err = s.queryEmbedding(ctx, a, args, query, lex, epoch, diagnostic)
+		vector, err = s.queryEmbedding(ctx, a, args, semanticQuery, lex, epoch, diagnostic)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -252,6 +256,9 @@ func (s *QQStore) recallMode(ctx context.Context, a AccessScope, query string, e
 		}
 		for _, id := range ids {
 			if f, ok := byID[id]; ok {
+				if f.Kind == "episodic" && !episodeAllowed(a, query, f.ValidFrom, f.Key+" "+f.Body, retriever.Cosine(vector, f.Embedding)) {
+					continue
+				}
 				selected = append(selected, f)
 				input := f.Key + " " + f.Body
 				if a.Kind == "group" && f.SubjectName != "" && f.SubjectName != f.Subject {

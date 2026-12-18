@@ -10,6 +10,9 @@ import (
 )
 
 func (s *QQStore) ScheduleGroupOpen(ctx context.Context, p qq.Policy, now time.Time, manual bool, target string) (string, string, error) {
+	return s.scheduleOpening(ctx, p, now, manual, target, nil)
+}
+func (s *QQStore) scheduleOpening(ctx context.Context, p qq.Policy, now time.Time, manual bool, target string, weather *string) (string, string, error) {
 	c, err := readGroupOpenConfig(ctx, s.Pool)
 	if err != nil {
 		return "", "", err
@@ -78,15 +81,48 @@ func (s *QQStore) ScheduleGroupOpen(ctx context.Context, p qq.Policy, now time.T
 	if !p.CanSend("group", group) {
 		return skip("该群已禁用")
 	}
-	if !manual && rand.Float64() >= .04+float64(score-60)*.002 {
+	if weather == nil && !manual && rand.Float64() >= .04+float64(score-60)*.002 {
 		return skip("本轮概率心跳保持安静")
 	}
 	var feedID *int64
-	err = tx.QueryRow(ctx, `SELECT f.id FROM bot_life_feeds f WHERE f.source_id=$1 AND f.state='ready' AND f.interest_score>=7 AND f.summarized_at>=now()-interval '7 days' AND NOT EXISTS(SELECT FROM bot_feed_deliveries d WHERE d.source_id=f.source_id AND d.feed_id=f.id AND d.target_id=$2 AND d.channel_kind IN ('group_open','external_event')) ORDER BY f.interest_score DESC,f.summarized_at DESC LIMIT 1`, s.SourceID, group).Scan(&feedID)
+	err = tx.QueryRow(ctx, `SELECT f.id FROM bot_life_feeds f WHERE f.source_id=$1 AND f.state='ready' AND f.interest_score>=7 AND f.summarized_at>=now()-interval '24 hours' AND NOT EXISTS(SELECT FROM bot_feed_deliveries d WHERE d.source_id=f.source_id AND d.feed_id=f.id AND d.target_id=$2 AND d.channel_kind IN ('group_open','external_event')) ORDER BY f.interest_score DESC,f.summarized_at DESC LIMIT 1`, s.SourceID, group).Scan(&feedID)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return "", "", err
 	}
-	angle := chooseOpenAngle(lastAngle, feedID != nil, rand.IntN)
+	var memoryID *int64
+	err = tx.QueryRow(ctx, `SELECT m.id `+freshGroupCare+` ORDER BY m.valid_from DESC LIMIT 1`, s.SourceID, thread).Scan(&memoryID)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", "", err
+	}
+	var activity bool
+	var city string
+	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM bot_profile_actions WHERE source_id=$1 AND state='done' AND done_at>=now()-interval '24 hours' AND action IN ('set_qq_avatar','set_self_longnick','send_qzone_msg','like_qzone','comment_qzone')),coalesce(nullif(btrim(weather_city),''),$3) FROM qq_group_activity WHERE thread_id=$2`, s.SourceID, thread, s.WeatherCity).Scan(&activity, &city)
+	if err != nil {
+		return "", "", err
+	}
+	angle := chooseOpenAngle(lastAngle, feedID != nil, activity, memoryID != nil, weather != nil && *weather == city && city != "")
+	if angle == "" && weather == nil && city != "" {
+		// Release the scheduling lock before HTTP, then recheck eligibility for this group.
+		if err = tx.Rollback(ctx); err != nil {
+			return "", "", err
+		}
+		if s.Weather.Context(ctx, city, now) == "" {
+			city = ""
+		}
+		return s.scheduleOpening(ctx, p, now, manual, group, &city)
+	}
+	if angle == "" {
+		if !manual {
+			if _, err = tx.Exec(ctx, `UPDATE qq_group_activity SET next_open_after=now()+interval '15 minutes' WHERE thread_id=$1`, thread); err != nil {
+				return "", "", err
+			}
+			return skip("暂无新鲜话题")
+		}
+		angle = "mood_life"
+	}
+	if angle != "group_care" {
+		memoryID = nil
+	}
 	if angle != "life_feed" {
 		feedID = nil
 	}
@@ -94,7 +130,7 @@ func (s *QQStore) ScheduleGroupOpen(ctx context.Context, p qq.Policy, now time.T
 	if !manual {
 		expires = minTime(expires, end)
 	}
-	_, err = tx.Exec(ctx, `WITH position AS(UPDATE threads SET next_seq=next_seq+1 WHERE id=$2 RETURNING next_seq-1 seq) INSERT INTO events(source_id,thread_id,seq,actor_id,dedup_key,kind,occurred_at,received_at,chat_pending,proactive_until,proactive_manual,open_angle,open_feed_id) SELECT $1,$2,seq,$3,'qq-group-open:'||$2::text||':'||seq,'qq_group_open',$4,$4,true,$5,$6,$7,$8 FROM position`, s.SourceID, thread, s.Account, now, expires, manual, angle, feedID)
+	_, err = tx.Exec(ctx, `WITH position AS(UPDATE threads SET next_seq=next_seq+1 WHERE id=$2 RETURNING next_seq-1 seq) INSERT INTO events(source_id,thread_id,seq,actor_id,dedup_key,kind,occurred_at,received_at,chat_pending,proactive_until,proactive_manual,open_angle,open_feed_id,open_memory_id) SELECT $1,$2,seq,$3,'qq-group-open:'||$2::uuid::text||':'||seq,'qq_group_open',$4,$4,true,$5,$6,$7,$8,$9 FROM position`, s.SourceID, thread, s.Account, now, expires, manual, angle, feedID, memoryID)
 	if err != nil {
 		return "", "", err
 	}
@@ -109,17 +145,17 @@ func dayStart(now time.Time) time.Time {
 	return time.Date(n.Year(), n.Month(), n.Day(), 0, 0, 0, 0, beijing)
 }
 
-// Mildly prefer personal everyday openings; avoid the last delivered angle.
-func chooseOpenAngle(last string, hasFeed bool, pick func(int) int) string {
-	choices := []string{"mood_life", "mood_life", "group_care", "weather_time"}
-	if hasFeed {
-		choices = append(choices, "life_feed", "life_feed")
-	}
-	filtered := choices[:0]
-	for _, a := range choices {
-		if a != last {
-			filtered = append(filtered, a)
+func chooseOpenAngle(last string, feed, activity, care, weather bool) string {
+	fallback := ""
+	for i, ok := range []bool{feed, activity, care, weather} {
+		if !ok {
+			continue
 		}
+		a := []string{"life_feed", "mood_life", "group_care", "weather_time"}[i]
+		if a != last {
+			return a
+		}
+		fallback = a
 	}
-	return filtered[pick(len(filtered))]
+	return fallback
 }

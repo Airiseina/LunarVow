@@ -11,11 +11,11 @@
 
 | 模块 / 仓库 | 当前状态 | 关键位置与事实 |
 | :--- | :---: | :--- |
-| **LunarVow 数据库基线** | ✅ 已至版本 `11` | `migrations/00001_init.sql` ～ `migrations/00011_plugin_chat_tools.sql`（下一迁移编号为 **`00012`**） |
+| **LunarVow 数据库基线** | ✅ 已至版本 `12` | `migrations/00001_init.sql` ～ `migrations/00012_group_mind_and_freshness.sql`（下一迁移编号为 **`00013`**） |
 | **LLM 按角色 5 并发池** | ✅ 已完成 | [internal/model/gateway.go](../internal/model/gateway.go)：7 个 LLM 角色（`chat`/`router`/`summary`/`memory_extract`/`vision`/`critic`/`digest`）各自独立默认 **5 并发**（`LUNARVOW_MODEL_ROLE_CONCURRENCY` 1..32，0 默认 5），`profile`/`qzone`/`sticker` 保留独立单槽，`probe` 不占业务槽；`chatLoop` 同步扩容至 5 并发，PG 默认连接池调至 16 |
 | **独立 `digest` 解析队列** | ✅ 已完成 | [internal/worker/digest/worker.go](../internal/worker/digest/worker.go)：默认 5 按需消费者 + 64 容量 FIFO 背压队列 + 优雅 `Shutdown`；每日简报（`SummarizePluginMaterials`）与见闻总结（`SummarizeLifeFeed` + `RunLifeFeedConcurrent` 5 并发 PG `SKIP LOCKED` 排空）均已迁至 `Gateway.SubmitDigest`；`digest` 未单配时自动平滑回退当前版本 `summary` 绑定 |
 | **B 站无头客户端（Sera / BiliCat）** | ✅ 独立仓已完成 M0–M3 + WebUI | 独立仓库本地路径 `E:\Document\Github\‌Sera`（注意目录名前含零宽字符 `U+200C`，建议重命名去除）。纯 Go 单二进制、SQLite WAL、5 态续期、十桶熔断、嵌入式 Vue 3 WebUI、反向 WS 子协议 **`bilicat.v1`**（四步恢复握手）+ 11 个 Action（私信收发 + `inspect_video`/`get_video_comments`/`get_video_danmaku`）；**尚未包含**主动刷推荐流/分区的 `browse_feed` Action（见 §7） |
-| **LunarVow 多平台聚合网关** | 🧭 本蓝图待实施 | 保留 QQ 原生底座直连 NapCat 不动，新增 `internal/gateway/`（双层驱动：`bilicat.v1` + `channel.v1`）、`00012` 迁移、独立巡航调度器与管理台页面 |
+| **LunarVow 多平台聚合网关** | 🧭 本蓝图待实施 | 保留 QQ 原生底座直连 NapCat 不动，新增 `internal/gateway/`（双层驱动：`bilicat.v1` + `channel.v1`）、`00013` 迁移、独立巡航调度器与管理台页面 |
 
 ---
 
@@ -162,9 +162,9 @@ flowchart LR
 
 ---
 
-## 5. 数据库增量迁移设计（`migrations/00012_multi_platform_gateway.sql`）
+## 5. 数据库增量迁移设计（`migrations/00013_multi_platform_gateway.sql`）
 
-顺延自现有 `00011_plugin_chat_tools.sql`（同步更新 `migrations/embed.go` 及迁移测试），严禁修改历史迁移文件：
+顺延自现有 `00012_group_mind_and_freshness.sql`（同步更新 `migrations/embed.go` 及迁移测试），严禁修改历史迁移文件：
 
 ### 5.1 新增与调整的数据表
 
@@ -196,7 +196,7 @@ flowchart LR
    ```
    - 结算严格按 `(action_id, source_id, fence)` 条件更新：`confirmed` 写 `platform_message_id`/`platform_receipt`；`REPLIED`/`SUPERSEDED` 置 `outbox='cancelled'` + `actions='not_sent'`；`unconfirmed` 双方置 `unknown` 走 `get_delivery` 定期对账（绝不直接套用 QQ 的快速 `needs_attention` 逻辑）。
 2. **L0 历史读取分离**：现有 `conversation_messages` 视图硬连 `qq_messages` 与 OneBot 数组；聚合网关聊天 Turn 直接读取 `channel_messages` + `actions`/`outbox`（同 `source_id` + `thread_id`）的专属 L0 查询，**不动现有 QQ 视图与冷归档**。
-3. **RSI 触发器隔离**：核查 `migrations/00001_init.sql` 中的 `capture_rsi_delivery`，在 `00012` 中确保其仅针对 `sources.kind = 'qq_onebot11'` 生效，防止 B 站/抖音/贴吧私信污染 QQ 风格学习。
+3. **RSI 触发器隔离**：核查 `migrations/00001_init.sql` 中的 `capture_rsi_delivery`，在 `00013` 中确保其仅针对 `sources.kind = 'qq_onebot11'` 生效，防止 B 站/抖音/贴吧私信污染 QQ 风格学习。
 4. **QQ 分享卡片解析补齐**：在 `internal/qq/message.go` 的 `ParseSegments` 放行 OneBot `json` 段并做有界解包，提取脱敏后的规范视频引用（`BV`/`av`/`p`）与短标题（不把第三方标题混入红线检测 `m.Text`），供 QQ 聊天回合触发聚合网关的 `inspect_video`。
 5. **与 `digest` 队列联动预算**：
    - **QQ / B 站实时看懂视频**：在 `internal/model` 新增 `SummarizeVideo(ctx, evidence)` 走 `Gateway.SubmitDigest`（`role="digest"`、`DigestTarget`、`purpose="memory"`）；全链总预算 **10 秒**（`inspect_video` ≤ 6 秒 + `SubmitDigest` 子 `ctx` 含排队 ≤ 4 秒，服从更早 Turn 截止），超时使用已有元数据/官方摘要平滑降级，**绝不迟到补发第二条**；
@@ -236,7 +236,7 @@ flowchart LR
 
 | 阶段 | 目标与交付物 | 核心验收标准 |
 | :--- | :--- | :--- |
-| **Step 1：迁移与存储层** | `migrations/00012_multi_platform_gateway.sql`、`internal/store/gateway.go`、隔离 `capture_rsi_delivery`、放宽 `bot_life_feeds.origin` | 迁移正/逆向与 `embed_test` 通过；`outbox → actions → sources` 不领取 QQ 动作，QQ 既有单测/集成测试 100% 零回归 |
+| **Step 1：迁移与存储层** | `migrations/00013_multi_platform_gateway.sql`、`internal/store/gateway.go`、隔离 `capture_rsi_delivery`、放宽 `bot_life_feeds.origin` | 迁移正/逆向与 `embed_test` 通过；`outbox → actions → sources` 不领取 QQ 动作，QQ 既有单测/集成测试 100% 零回归 |
 | **Step 2：聚合网关 Hub + `bilicat.v1` 驱动** | `internal/gateway/{hub,types,registry}.go`、`internal/gateway/bilicat/`、`/bilicat/v1/ws` 端点与 Token 鉴权 | 使用 `Sera` 的真实协议用例完成四步恢复握手、心跳、断线重连、`dm.message`/`dm.ack`/`dm.window_end` 校验与 `get_delivery` 对账单测 |
 | **Step 3：Sera 私信入 LLM + QQ 看懂 B 站视频** | 聚合网关聊天循环（独立同源 L0 + `bot_self`）、`internal/model` 新增 `SummarizeVideo`（走 `SubmitDigest` ≤4s）、`internal/qq/message.go` 有界解包 OneBot `json` 卡片 | ① B 站私信通过 Sera → 聚合网关 → `chat` 5 并发生成 → 回发原 B 站会话，零泄露 QQ `private_only` 记忆；② QQ 转发 B 站卡片触发 Sera `inspect_video`(≤6s) + `digest`(≤4s) 10 秒内自然接话，超时降级不迟发 |
 | **Step 4：通用 `channel.v1` 驱动 + 平台独立巡航调度** | `internal/gateway/channel/`（`/gateway/v1/ws`）、`internal/scheduler/gateway_browse.go`（按平台频率/作息触发 `content.browse` → `bot_life_feeds`） | 模拟抖音/贴吧客户端连接即动态发现并上报 `browse_schema`；按平台独立频率巡航写入 `bot_life_feeds(origin='gateway')` 并由 `digest` 晋升 `bot_self`；离线/熔断跳过零积压 |

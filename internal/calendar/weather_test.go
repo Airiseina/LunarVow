@@ -28,7 +28,7 @@ func TestWeatherConfiguredCityCacheAndFallback(t *testing.T) {
 	defer server.Close()
 	now := time.Date(2026, 12, 13, 20, 0, 0, 0, Beijing)
 	weather := &Weather{Client: server.Client(), BaseURL: server.URL, GeoBaseURL: server.URL}
-	if got := weather.Context(t.Context(), "", now); calls.Load() != 0 || !strings.Contains(got, "大雪") || strings.Contains(got, "下雨") {
+	if got := weather.Context(t.Context(), "", now); calls.Load() != 0 || got != "" {
 		t.Fatal(got, calls.Load())
 	}
 	for range 3 {
@@ -44,7 +44,13 @@ func TestWeatherConfiguredCityCacheAndFallback(t *testing.T) {
 		t.Fatal("cache did not expire")
 	}
 	server.Close()
-	if got := weather.Context(t.Context(), "上海", now); strings.Contains(got, "°C") || !strings.Contains(got, "晚间") {
+	if got := weather.Context(t.Context(), "上海", now); got != "" {
 		t.Fatal("failure did not fall back", got)
+	}
+}
+
+func TestNotableWeather(t *testing.T) {
+	if notableWeather(3, 22) || notableWeather(0, 24) || !notableWeather(95, 21) || !notableWeather(0, 36) || !notableWeather(71, 0) {
+		t.Fatal("weather hook")
 	}
 }

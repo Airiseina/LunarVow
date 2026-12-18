@@ -8,7 +8,7 @@ import (
 )
 
 func TestMigrationsPreserveObservabilityAndUniqueVersions(t *testing.T) {
-	if Version != 14 {
+	if Version != 15 {
 		t.Fatal(Version)
 	}
 	seen := map[int]string{}
@@ -26,19 +26,19 @@ func TestMigrationsPreserveObservabilityAndUniqueVersions(t *testing.T) {
 		}
 		seen[n] = name
 	}
-	if seen[9] != "00009_model_call_observability.sql" || seen[10] != "00010_poke_and_chat_avatars.sql" || seen[11] != "00011_plugin_chat_tools.sql" {
+	if seen[12] != "00012_group_mind_and_freshness.sql" || seen[9] != "00009_model_call_observability.sql" || seen[10] != "00010_poke_and_chat_avatars.sql" || seen[11] != "00011_plugin_chat_tools.sql" {
 		t.Fatal(seen)
 	}
-	v14, err := FS.ReadFile(seen[14])
-	if err != nil || seen[14] != "00014_video_feed_refs.sql" || !strings.Contains(string(v14), "video_bvid") {
+	v15, err := FS.ReadFile(seen[15])
+	if err != nil || seen[15] != "00015_video_feed_refs.sql" || !strings.Contains(string(v15), "video_bvid") {
 		t.Fatal("missing video references")
 	}
-	v13, err := FS.ReadFile(seen[13])
-	if err != nil || seen[13] != "00013_gateway_bindings_and_queues.sql" {
+	v14, err := FS.ReadFile(seen[14])
+	if err != nil || seen[14] != "00014_gateway_bindings_and_queues.sql" {
 		t.Fatal(seen, err)
 	}
 	for _, name := range []string{"idx_platform_bindings_ext_active", "idx_platform_bindings_qq_active", "idx_platform_bindings_qq_lookup", "idx_gateway_turns_claim", "idx_gateway_turns_thread_active", "max_concurrent_turns BETWEEN 1 AND 8", "DROP TABLE gateway_turns;", "DROP TABLE platform_identity_bindings;"} {
-		if !strings.Contains(string(v13), name) {
+		if !strings.Contains(string(v14), name) {
 			t.Fatal(name)
 		}
 	}
@@ -55,7 +55,7 @@ func TestMigrationsPreserveObservabilityAndUniqueVersions(t *testing.T) {
 }
 
 func TestGatewayMigration(t *testing.T) {
-	raw, err := FS.ReadFile("00012_multi_platform_gateway.sql")
+	raw, err := FS.ReadFile("00013_multi_platform_gateway.sql")
 	if err != nil {
 		t.Fatal(err)
 	}

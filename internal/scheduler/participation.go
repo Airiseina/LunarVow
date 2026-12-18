@@ -44,8 +44,10 @@ func (p Participation) groups(ctx context.Context, ledger GroupParticipationStor
 				}
 			}
 		}
-		db, cancel := context.WithTimeout(ctx, 2*time.Second)
+		db, cancel := context.WithTimeout(ctx, 27*time.Second)
 		err := ledger.ScheduleParticipation(db, p.Policy)
+		cancel()
+		db, cancel = context.WithTimeout(ctx, 2*time.Second)
 		delay, readErr := ledger.NextGroupInspection(db, p.Policy)
 		if err != nil || readErr != nil {
 			delay = 10 * time.Second

@@ -8,16 +8,18 @@ import (
 )
 
 type GroupRhythm struct {
-	ActiveAt60Sec  int `json:"active_at_60_sec"`
-	ActiveAt100Sec int `json:"active_at_100_sec"`
-	PatrolAt60Sec  int `json:"patrol_at_60_sec"`
-	PatrolAt100Sec int `json:"patrol_at_100_sec"`
-	DebounceSec    int `json:"debounce_sec"`
-	ScoreThreshold int `json:"score_threshold"`
+	JudgeMode              string `json:"judge_mode"`
+	AdaptiveDebounceMaxSec int    `json:"adaptive_debounce_max_sec"`
+	ActiveAt60Sec          int    `json:"active_at_60_sec"`
+	ActiveAt100Sec         int    `json:"active_at_100_sec"`
+	PatrolAt60Sec          int    `json:"patrol_at_60_sec"`
+	PatrolAt100Sec         int    `json:"patrol_at_100_sec"`
+	DebounceSec            int    `json:"debounce_sec"`
+	ScoreThreshold         int    `json:"score_threshold"`
 }
 
 func (c GroupRhythm) Valid() bool {
-	return c.ActiveAt60Sec >= 10 && c.ActiveAt60Sec <= 7200 && c.ActiveAt100Sec >= 10 && c.ActiveAt100Sec <= 7200 && c.PatrolAt60Sec >= 10 && c.PatrolAt60Sec <= 7200 && c.PatrolAt100Sec >= 5 && c.PatrolAt100Sec <= 7200 && c.DebounceSec >= 1 && c.DebounceSec <= 30 && c.ScoreThreshold >= 10 && c.ScoreThreshold <= 100
+	return (c.JudgeMode == "llm_mind" || c.JudgeMode == "heuristic") && c.AdaptiveDebounceMaxSec >= 1 && c.AdaptiveDebounceMaxSec <= 60 && c.ActiveAt60Sec >= 10 && c.ActiveAt60Sec <= 7200 && c.ActiveAt100Sec >= 10 && c.ActiveAt100Sec <= 7200 && c.PatrolAt60Sec >= 10 && c.PatrolAt60Sec <= 7200 && c.PatrolAt100Sec >= 5 && c.PatrolAt100Sec <= 7200 && c.DebounceSec >= 1 && c.DebounceSec <= 30 && c.ScoreThreshold >= 10 && c.ScoreThreshold <= 100
 }
 func rhythmSeconds(score, a, b int) time.Duration {
 	t := float64(max(60, min(100, score))-60) / 40
@@ -31,7 +33,7 @@ func PatrolInterval(score int, c GroupRhythm) time.Duration {
 }
 
 type GroupCandidate struct {
-	BotFollowUp, CalledBot, Question                                                   bool
+	Visual, BotFollowUp, CalledBot, Question                                           bool
 	OtherReply, TwoPartyChatter                                                        bool
 	QuotedBot, SameTopic, Friend, Substantial, Interest, Water, OtherMention, Answered bool
 	FriendScore, RecentReplies                                                         int
@@ -59,8 +61,14 @@ func ScoreGroupCandidate(c GroupCandidate) (int, string) {
 	if c.Substantial {
 		add("实质内容", 12)
 	}
+	if c.Visual {
+		add("分享图片", 24)
+	}
+	if c.Substantial && c.Friend && c.FriendScore >= 60 && !c.SameTopic && !c.Question && !c.Visual && !c.Interest && !c.BotFollowUp && !c.CalledBot && !c.QuotedBot {
+		add("熟人分享", 9)
+	}
 	if c.Question {
-		add("实质提问", 20)
+		add("实质提问", 24)
 	}
 	if c.BotFollowUp {
 		add("紧接机器人续话", 20)
@@ -106,4 +114,9 @@ func TwoPartyChatter(actors []string) bool {
 		return false
 	}
 	return actors[2] == actors[0]
+}
+
+func EffectiveThreshold(base int, share float64, since time.Duration, ignored int) int {
+	pressure := 16*share*share + 14*math.Exp(-since.Seconds()/25) + 18*(1-math.Exp(-float64(ignored)/2))
+	return min(100, base+int(math.Round(pressure)))
 }

@@ -78,9 +78,9 @@ func (s *QQStore) buildStatusBar(ctx context.Context, t *Turn, session *model.Ch
 		}
 		scene = fmt.Sprintf("场景：群聊 · 近10分钟 %d 人 / %d 条 · %s\n当前发言人：%s（%s） · 指向：%s\n你的身份：%s", actors, messages, trigger, name, relation, socialDirection(c), botName(c.Names, s.Account))
 	}
-	lines := []string{chatClock(now), scene, fmt.Sprintf("节奏：今日已聊 %d 轮", rounds)}
+	lines := []string{scene, fmt.Sprintf("节奏：今日已聊 %d 轮", rounds), chatClock(now)}
 	if last != nil {
-		lines[2] += " · " + conversationGap(now.Sub(*last))
+		lines[1] += " · " + conversationGap(now.Sub(*last))
 	}
 	if moodLine := s.currentMoodLine(ctx, now); moodLine != "" {
 		lines = append(lines, moodLine)

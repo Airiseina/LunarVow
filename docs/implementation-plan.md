@@ -2,7 +2,7 @@
 
 本计划与 [技术架构设计方案](architecture.md)、[外部插件协议 v2.4 与纯 Go SDK 规范](plugin-protocol.md) 及 [多平台聚合网关架构与实施指南](multi-platform-gateway.md) 保持一致，面向 **4 核 4G 云服务器 + 本地/容器独立 Go 插件与外部多平台无头客户端（反向连接免 FRP）** 的部署目标。
 
-> **当前代码基线（2026-12-16 · `feat-Multi-platform-expansion`）**：数据库迁移当前版本为 **11**（`00001_init.sql` ～ `00011_plugin_chat_tools.sql`）。QQ 原生底座、四层记忆、外部插件平台 v2.4 与纯标准库 Go SDK、插件聊天工具、**LLM 按角色 5 并发池（9 角色含可选 `digest`）+ `internal/worker/digest` 64 容量防积压队列 + 见闻 5 并发排空 + `chatLoop` 5 并发扩容** 均已在主仓落地；首个外部平台无头客户端 **B 站无头客户端 Sera（BiliCat，`bilicat.v1` + SQLite WAL + 嵌入式 WebUI）** 已在独立仓库完成 M0–M3；下一阶段为在主仓落地 **多平台聚合网关（`00012`）**，直连 Sera 并面向抖音、百度贴吧开放 `channel.v1` 动态发现与独立频率巡航。
+> **当前代码基线（2026-12-16 · `feat-Multi-platform-expansion`）**：数据库迁移当前版本为 **12**（`00001_init.sql` ～ `00012_group_mind_and_freshness.sql`）。QQ 原生底座、四层记忆、外部插件平台 v2.4 与纯标准库 Go SDK、插件聊天工具、**LLM 按角色 5 并发池（9 角色含可选 `digest`）+ `internal/worker/digest` 64 容量防积压队列 + 见闻 5 并发排空 + `chatLoop` 5 并发扩容** 均已在主仓落地；首个外部平台无头客户端 **B 站无头客户端 Sera（BiliCat，`bilicat.v1` + SQLite WAL + 嵌入式 WebUI）** 已在独立仓库完成 M0–M3；下一阶段为在主仓落地 **多平台聚合网关（`00013`）**，直连 Sera 并面向抖音、百度贴吧开放 `channel.v1` 动态发现与独立频率巡航。
 
 ---
 
@@ -17,7 +17,7 @@
 | **阶段二：四层记忆与混合检索** | L0 热/冷表与跨期情景 `memory_episodes`、L1 四种笔记/卡片、L2 RAPTOR/图谱及面板热开关、L3 开局导航、pgvector + BM25 + Reranker 混合检索、凌晨压缩与日间增量维护、分层只读召回沙盒 | 4C4G 云服务器 | ✅ 已完成 |
 | **阶段三：运维台、质量进化与拟人化自主生活** | 表情先审后存/双重去重/SeaweedFS/低频巡视、17 页 Vue 3 单二进制管理台、多 Provider 与 9 角色热绑定、多套热切换人设（`sena-v3`）、管理员全局知识库、RSI 评判与风格进化、外部插件平台 v2.4（含 `chat_tool` 与纯标准库 Go SDK `sdk/external`）、统一见闻池 `bot_life_feeds`、定时自主上网、统一主动私聊/群开场/日程/节日/生日/外部事件唤醒、纯 NapCat 4.18.42 形象与 QQ 空间（双独立熔断） | 4C4G 云服务器 | ✅ 已完成 |
 | **阶段四：高并发解耦与独立无头客户端前置** | 主仓落地 LLM 按角色默认 5 并发池、`digest` 可选解析角色（回退 `summary`）、`internal/worker/digest` 64 容量 FIFO 防积压队列、每日简报与见闻总结路由迁移及 `RunLifeFeedConcurrent` 5 并发排空、`chatLoop` 扩容至 5；独立仓库完成 B 站无头客户端 **Sera（BiliCat，`bilicat.v1` + WebUI）** | 云端主仓 + 独立仓库 | ✅ 已完成 |
-| **阶段五：多平台聚合网关（QQ 原生 + 多平台扩展）** | 保留 QQ 原生底座直连 NapCat，新增 `00012` 迁移与 `internal/gateway/`（`bilicat.v1` 驱动零改动接 Sera + 通用 `channel.v1` 驱动动态发现抖音/贴吧等平台）、按平台独立配置私信开关与刷视频/刷帖子频率调度、QQ 卡片解析触发 Sera 取证进 `digest` 队列及管理台「多平台网关」页（详见 [multi-platform-gateway.md](multi-platform-gateway.md)） | 云端主仓 + 多平台客户端 | 🧭 下一阶段待编码 |
+| **阶段五：多平台聚合网关（QQ 原生 + 多平台扩展）** | 保留 QQ 原生底座直连 NapCat，新增 `00013` 迁移与 `internal/gateway/`（`bilicat.v1` 驱动零改动接 Sera + 通用 `channel.v1` 驱动动态发现抖音/贴吧等平台）、按平台独立配置私信开关与刷视频/刷帖子频率调度、QQ 卡片解析触发 Sera 取证进 `digest` 队列及管理台「多平台网关」页（详见 [multi-platform-gateway.md](multi-platform-gateway.md)） | 云端主仓 + 多平台客户端 | 🧭 下一阶段待编码 |
 
 ### 1.2 核心代码目录
 
@@ -31,7 +31,7 @@
 - `internal/memory/`、`internal/rsi/`、`internal/storage/`、`internal/store/`、`internal/scheduler/`：四层记忆与压缩、RSI 评判、PG/SeaweedFS 对象存储、PostgreSQL 持久层与按类型并行后台调度器（含 `RunLifeFeedConcurrent` 5 并发排空及阶段五平台巡航调度器）。
 - `internal/transport/`、`web/`、`web/admin/`：HTTP 探针、反向 WS 端点、Cookie/Basic+CSRF 管理接口、`/api/plugins/v1` 插件接口与 Vue 3 / TDesign 内嵌管理面板。
 - `internal/pluginhost/`、`sdk/`、`sdk/external/`：内置插件宿主、外部容器插件平台 v2.4 与零第三方依赖外部 Go 插件 SDK。
-- `migrations/`、`deployment/`：`goose` 显式版本迁移 SQL（`00001` ～ `00011`，下一版 `00012`）与 PostgreSQL 17 扩展镜像构建文件。
+- `migrations/`、`deployment/`：`goose` 显式版本迁移 SQL（`00001` ～ `00012`，下一版 `00013`）与 PostgreSQL 17 扩展镜像构建文件。
 
 ---
 
@@ -39,7 +39,7 @@
 
 完整表结构、协议契约（`bilicat.v1` 四步恢复握手 & 通用 `channel.v1` 动态发现）及 Step 1–Step 5 编码顺序见 **[多平台聚合网关架构与实施指南](multi-platform-gateway.md)**：
 
-1. **先在 LunarVow 主仓落地聚合网关（Step 1–Step 5）**：不改动 QQ 原生底座，新增 `00012_multi_platform_gateway.sql` 与 `internal/gateway/`，优先打通已完成的 **Sera（B 站）** 私信双向入 LLM 与 QQ 转发 B 站卡片自动取证进 `digest` 队列（10 秒总预算）。
+1. **先在 LunarVow 主仓落地聚合网关（Step 1–Step 5）**：不改动 QQ 原生底座，新增 `00013_multi_platform_gateway.sql` 与 `internal/gateway/`，优先打通已完成的 **Sera（B 站）** 私信双向入 LLM 与 QQ 转发 B 站卡片自动取证进 `digest` 队列（10 秒总预算）。
 2. **开放通用 `channel.v1` 动态发现与按平台刷内容频率**：客户端连接即上报平台能力与巡航配置 Schema，管理员在后台实授能力并按平台独立设置刷视频/刷帖子频率与作息，采集的公开内容进 `bot_life_feeds(origin='gateway')` 经 `digest` 晋升 `bot_self` 公开记忆反哺 QQ 聊天。
 3. **独立客户端增量演进**：后续按需为 `Sera` 补充只读 `browse_feed` Action，并按 `channel.v1` 契约开发独立的抖音、百度贴吧无头客户端，即插即用接入聚合网关。
 

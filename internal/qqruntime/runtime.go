@@ -88,6 +88,15 @@ func (r Runtime) Run(ctx context.Context) {
 				ledger.RSI = r.RSI
 				if r.Chat != nil {
 					ledger.StickerPatrol = r.Chat.PatrolStickers
+					ledger.JudgeGroup = r.Chat.GroupMind
+					imageClient := &http.Client{Timeout: 5 * time.Second}
+					ledger.GroupImage = func(c context.Context, ref qq.Segment) (string, error) {
+						raw, err := sticker.DownloadWithLimit(c, imageClient, ref, r.Client.ImageURL, sticker.MaxChatImageBytes)
+						if err != nil {
+							return "", err
+						}
+						return store.PrepareChatVisionImageSized(c, raw, 1280, 2<<20)
+					}
 				}
 				ledger.Memory.ClassifyConversations = r.Chat != nil
 				if err := ledger.ConfigurePrivateChat(attempt, r.Policy); err != nil {

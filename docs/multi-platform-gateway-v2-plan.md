@@ -11,7 +11,7 @@
 
 | 仓库 | 本地绝对路径 | 当前基线 | 说明与注意事项 |
 | :--- | :--- | :--- | :--- |
-| **LunarVow**（主大脑） | `C:\Users\MECHREVO\orca\workspaces\LunarVow\feat-Multi-platform-expansion` | 分支 `feat-Multi-platform-expansion`，`HEAD = 215727c`；另有已 `git add` 暂存的 17 个手动测试功能文件（待 GPG 签名提交） | 已完成 `00012_multi_platform_gateway.sql`、`bilicat.v1` & `channel.v1` 驱动、管理台 `GatewayView.vue` / `GatewayTests.vue`、`model.Gateway` 7 角色 5 并发、`digest` 64 容量 FIFO 队列。**下一迁移版本号必须为 `00013`**。 |
+| **LunarVow**（主大脑） | `C:\Users\MECHREVO\orca\workspaces\LunarVow\feat-Multi-platform-expansion` | 分支 `feat-Multi-platform-expansion`，`HEAD = 215727c`；另有已 `git add` 暂存的 17 个手动测试功能文件（待 GPG 签名提交） | 已完成 `00013_multi_platform_gateway.sql`、`bilicat.v1` & `channel.v1` 驱动、管理台 `GatewayView.vue` / `GatewayTests.vue`、`model.Gateway` 7 角色 5 并发、`digest` 64 容量 FIFO 队列。**下一迁移版本号必须为 `00014`**。 |
 | **Sera**（B 站无头客户端） | `E:\Document\Github\‌Sera` | `HEAD = 23fa644`；`docker-compose.yml` 已补充默认 `GOPROXY`（待提交） | **注意路径 `‌Sera` 前含零宽字符 `U+200C`，操作路径时务必精确复制，切勿手打导致找不到目录！** 已完成 M0–M3、WebUI、十桶熔断、WS 四步握手、`inspect_video`（含 B 站官方 AI 总结 `official` 与热评 `comments`）、`send_dm_text`。 |
 
 > **未提交改动提醒**：开始新功能前，请先确认暂存区状态，切勿覆盖或回滚 LunarVow 已暂存的手动测试代码（`diagnostics.go` / `GatewayTests.vue` 等）以及 Sera 的 `docker-compose.yml`。
@@ -99,9 +99,9 @@
 
 ---
 
-### 模块 B：LunarVow 数据库增量迁移（`migrations/00013_gateway_bindings_and_queues.sql`）
+### 模块 B：LunarVow 数据库增量迁移（`migrations/00014_gateway_bindings_and_queues.sql`）
 
-> 严禁修改 `00001`～`00012` 历史迁移；同步更新 `migrations/embed.go` 及迁移测试。
+> 严禁修改 `00001`～`00013` 历史迁移；同步更新 `migrations/embed.go` 及迁移测试。
 
 1. **通用跨平台身份绑定表 `platform_identity_bindings`**（B 站、抖音、贴吧及后续平台全部共用）：
    ```sql
@@ -297,7 +297,7 @@
 | 批次 | 目标仓库 | 核心交付内容 | 依赖关系 |
 | :---: | :---: | :--- | :---: |
 | **Batch 1** | **Sera** | 自定义 `risk_policy` 热更新 + `limits.Manager` 动态策略 + 解耦 `dm.write` 复位连坐 + 单 peer 解除接口 + `SendDMVideo`（`msg_type=7`）+ `CircuitsView.vue` 策略表单与解锁按钮 + 单测 & 重编 UI | 独立，可与 Batch 2 并行 |
-| **Batch 2** | **LunarVow** | 迁移 `00013`（`platform_identity_bindings` + `gateway_turns` + 平台设置字段）+ 多网关接入队列 `GatewayIngressQueue` + 复用 `internal/router` + 各 Worker 专属队列（`Chat` / `Video` / `Binding`）+ 每平台独立 `Outbox Sender` + `model.Gateway` `gateway_dm` 配额槽 + 修复 `router` 模型管理台/环境变量独立配置 | 独立，可与 Batch 1 并行 |
+| **Batch 2** | **LunarVow** | 迁移 `00014`（`platform_identity_bindings` + `gateway_turns` + 平台设置字段）+ 多网关接入队列 `GatewayIngressQueue` + 复用 `internal/router` + 各 Worker 专属队列（`Chat` / `Video` / `Binding`）+ 每平台独立 `Outbox Sender` + `model.Gateway` `gateway_dm` 配额槽 + 修复 `router` 模型管理台/环境变量独立配置 | 独立，可与 Batch 1 并行 |
 | **Batch 3** | **LunarVow** | 跨平台绑定申请/审核/解绑后端 API 与管理台 UI + 记忆分层（未绑定严格仅 L0，已绑定 ≥60 共享 L0–L3 与 `a5_extract`）+ 管理面板 L0–L3 多来源查询与展示修复 | 依赖 Batch 2 |
 | **Batch 4** | **LunarVow** | 视频取证升级（**官方 AI 总结 + 必拉热评**，无总结才回退字幕/弹幕，全链路禁入 `vision` + 5 分钟去重缓存）+ Bot 双向视频转发（可选 B 站客户端 `send_dm_video` 或 QQ 绑定 ≥60 好友转发）+ `test/send-video` 管理台测试 UI + 双端 Docker 联调 | 依赖 Batch 1 & Batch 3 |
 

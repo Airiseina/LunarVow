@@ -53,16 +53,16 @@ func TestScheduledGroupBackgroundSkipsEvictedEmptyMessages(t *testing.T) {
 	if err := s.Pool.QueryRow(t.Context(), `INSERT INTO threads(logical_key,kind,group_id) VALUES('scheduled-group-context','group','30001') RETURNING id::text`).Scan(&thread); err != nil {
 		t.Fatal(err)
 	}
-	for i, text := range []string{"", "今晚吃什么"} {
+	for i, text := range []string{"旧话题", "", "今晚吃什么"} {
 		var event string
-		if err := s.Pool.QueryRow(t.Context(), `INSERT INTO events(source_id,dedup_key,thread_id,seq,kind,actor_id,occurred_at,memory_order) VALUES($1,$2,$3,$4,'qq_message','20001',now(),$4) RETURNING id::text`, s.SourceID, fmt.Sprint(i), thread, i+1).Scan(&event); err != nil {
+		if err := s.Pool.QueryRow(t.Context(), `INSERT INTO events(source_id,dedup_key,thread_id,seq,kind,actor_id,occurred_at,received_at) VALUES($1,$2,$3,$4,'qq_message','20001',now(),now()-CASE WHEN $4::bigint=1 THEN interval '25 hours' ELSE interval '1 minute' END) RETURNING id::text`, s.SourceID, fmt.Sprint(i), thread, i+1).Scan(&event); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := s.Pool.Exec(t.Context(), `INSERT INTO qq_messages(event_id,platform_message_id,text_body,segments,sender_name) VALUES($1,$2,$3,'[]','张三')`, event, fmt.Sprint(i), text); err != nil {
 			t.Fatal(err)
 		}
 	}
-	background, err := s.scheduledGroupBackground(t.Context(), &Turn{Thread: thread, Watermark: 3})
+	background, err := s.scheduledGroupBackground(t.Context(), &Turn{Thread: thread, Watermark: 4})
 	if err != nil {
 		t.Fatal(err)
 	}

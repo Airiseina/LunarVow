@@ -67,7 +67,11 @@ func (s *QQStore) recallEpisodes(ctx context.Context, a AccessScope, query strin
 	}
 	if len(all) > 0 && len(vector) == 0 && s.Memory.Encoder != nil {
 		call, stop := context.WithTimeout(ctx, 8*time.Second)
-		v, e := s.Memory.Encoder.Embed(call, []string{query})
+		semanticQuery := query
+		if a.current != "" {
+			semanticQuery = a.current
+		}
+		v, e := s.Memory.Encoder.Embed(call, []string{semanticQuery})
 		stop()
 		if e == nil && len(v) == 1 {
 			vector = v[0]
@@ -90,7 +94,13 @@ func (s *QQStore) recallEpisodes(ctx context.Context, a AccessScope, query strin
 			p.Score += .20
 		}
 	}
-	selected := selectEpisodes(all)
+	eligible := make([]Episode, 0, len(all))
+	for _, p := range all {
+		if episodeAllowed(a, query, p.ended, p.Summary, retriever.Cosine(vector, p.vector)) {
+			eligible = append(eligible, p)
+		}
+	}
+	selected := selectEpisodes(eligible)
 	if len(diagnostic) > 0 && diagnostic[0] != nil {
 		used := map[int64]bool{}
 		for _, p := range selected {
@@ -262,4 +272,25 @@ func (s *QQStore) RunEpisodeBatch(ctx context.Context) (advanced bool, batchErr 
  AND NOT EXISTS(SELECT FROM events e WHERE e.id=ANY($12::uuid[]) AND NOT (`+eligibleMemoryEvent+`))
  AND NOT EXISTS(SELECT FROM memory_episodes p WHERE p.source_id=$1 AND p.source_event_ids && $12::uuid[])`, s.SourceID, thread, topic, subject, visibility, level, participants, started, ended, summary, vector, ids)
 	return err == nil && tag.RowsAffected() > 0, err
+}
+
+func explicitRecall(q string) bool {
+	return hasPhrase(q, "上次", "之前", "前面", "当时", "那次", "还记得", "原话", "那时候", "那天")
+}
+func episodeAllowed(a AccessScope, query string, at time.Time, body string, sim float64) bool {
+	if time.Since(at) <= 48*time.Hour {
+		return true
+	}
+	if a.opener {
+		return false
+	}
+	current := a.current
+	if current == "" && a.Event == "" {
+		current = query
+	}
+	if explicitRecall(current) || current != "" && sim >= .62 {
+		return true
+	}
+	hits := retriever.KeywordScores(current, []memory.Fact{{Body: body}})
+	return len(hits) > 0 && hits[0].Score >= 1.5
 }
