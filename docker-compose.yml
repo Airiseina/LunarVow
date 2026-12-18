@@ -19,9 +19,10 @@ services:
       LUNARVOW_PLUGIN_CALLBACK_URL: "${LUNARVOW_PLUGIN_CALLBACK_URL:-http://bot:8080}"
       LUNARVOW_PLUGIN_RUNNER_URL: "${LUNARVOW_PLUGIN_RUNNER_URL:-http://plugin-runner:8099}"
       LUNARVOW_PLUGIN_RUNNER_TOKEN: "${LUNARVOW_PLUGIN_RUNNER_TOKEN:-}"
-      # 这两个值只给对应的服务使用。
+      # 这些值只给对应的服务使用。
       LUNARVOW_POSTGRES_ADMIN_PASSWORD: ""
       LUNARVOW_NAPCAT_WEBUI_TOKEN: ""
+      LUNARVOW_SERA_WEBUI_TOKEN: ""
     ports:
       - "127.0.0.1:${LUNARVOW_HTTP_PORT:-18080}:8080"
     networks: [database, qq]
@@ -129,6 +130,35 @@ services:
     restart: unless-stopped
     logging: *log
 
+  sera:
+    image: ${LUNARVOW_SERA_IMAGE:-ghcr.io/airiseina/sera:latest}
+    command: ["serve", "--config", "/var/lib/sera/sera.json"]
+    environment:
+      TZ: Asia/Shanghai
+      SERA_SELF_ID: "${LUNARVOW_SERA_SELF_ID:?Set it in .env}"
+      SERA_WEBUI_TOKEN: "${LUNARVOW_SERA_WEBUI_TOKEN:?Set it in .env}"
+    volumes:
+      - sera_data:/var/lib/sera
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    ports:
+      - "127.0.0.1:${LUNARVOW_SERA_WEBUI_PORT:-16100}:6099"
+    networks: [qq]
+    mem_limit: 256m
+    pids_limit: 128
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD", "/sera", "healthcheck", "--config", "/var/lib/sera/sera.json"]
+      interval: 15s
+      timeout: 3s
+      start_period: 5s
+      retries: 3
+    logging: *log
+
 networks:
   database:
     internal: true
@@ -141,4 +171,5 @@ volumes:
   napcat_qq:
   napcat_config:
   napcat_plugins:
+  sera_data:
 
