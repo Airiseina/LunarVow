@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"lunarvow/internal/qq"
 	"lunarvow/internal/worker/sticker"
 	"lunarvow/internal/worker/surf"
 )
@@ -314,6 +315,14 @@ func (s *QQStore) HarvestLifeFeedImages(ctx context.Context, feedID int64, tagge
 	}
 	if len(images) == 0 && kind == "video" {
 		// Video HTML contains covers, never use it as a source for sticker candidates.
+		if bvid == "" {
+			for _, ref := range qq.ExtractBilibiliVideoRefs(qq.Message{Text: pageURL}) {
+				if ref.BVID != "" {
+					bvid = ref.BVID
+					break
+				}
+			}
+		}
 		if bvid != "" && inspect != nil {
 			images, err = inspect(ctx, bvid)
 			if err != nil {

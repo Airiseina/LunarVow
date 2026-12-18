@@ -122,7 +122,7 @@ async function test(name: string, action: () => Promise<unknown>) {
       explanation = '已加入 QQ 发送队列（QQ 端发送视频标题 + 推荐语 + 规范链接）'
     } else if (data.channel === 'client' && result?.outcome === 'confirmed') {
       if (data.format === 'video_card' || data.msg_type === 7) explanation = '已发送 B 站原生视频卡片（msg_type=7）'
-      else if (data.format === 'text' || data.msg_type === 1) explanation = 'B 站接口拒绝了视频卡片（已按 Sera 风控配置自动降级为视频网页链接，msg_type=1）'
+      else if (data.format === 'text' || data.msg_type === 1) explanation = '已按 B 站客户端分享链接格式发送（【标题】+ 链接，msg_type=1）'
     }
     report.value = { name, status, explanation, ms: data.duration_ms ?? Date.now() - start, json: JSON.stringify(data, null, 2), summary: data.summary }
     const notify = data.result?.outcome && !['confirmed', 'queued'].includes(data.result.outcome) ? MessagePlugin.warning : MessagePlugin.success
@@ -218,10 +218,10 @@ const sendCap = computed(() => bili.value ? 'dm.text' : 'im.send_text')
     <template v-if="bili">
       <section>
         <h4>转发视频测试</h4>
-        <small>选择 B 站会通过私信发送视频卡片，选择 QQ 会把视频链接发给已绑定的好友。两种方式都会真实发送。</small>
+        <small>选择 B 站会以 B 站客户端分享链接格式（【标题】+ 链接）发送私信（仅 B 站手机端支持视频卡片），选择 QQ 会保持 QQ 转发发给已绑定的好友。两种方式都会真实发送。</small>
         <div class="bar">
           <select v-model="share.channel" aria-label="转发通道">
-            <option value="client">B 站私信卡片</option>
+            <option value="client">B 站私信分享链接（【标题】+ 链接）</option>
             <option value="qq">QQ 绑定好友转发</option>
           </select>
           <input v-model="share.input" placeholder="BV 号 / av 号 / 视频链接">

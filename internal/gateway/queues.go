@@ -256,6 +256,14 @@ type videoCache struct {
 	entries   map[VideoRef]*videoEntry
 }
 
+func (c *videoCache) InspectVideoFresh(ctx context.Context, ref VideoRef) (InspectEvidence, error) {
+	e, err := c.inspector.InspectVideo(ctx, ref)
+	if err == nil && c.comments != nil && (ref.Platform == "" || ref.Platform == "bilibili") {
+		c.comments.Submit(e.Video.BVID, e.TopComments)
+	}
+	return e, err
+}
+
 func (c *videoCache) InspectVideo(ctx context.Context, ref VideoRef) (InspectEvidence, error) {
 	key := ref
 	if key.Platform == "" {
@@ -288,12 +296,16 @@ func (c *videoCache) InspectVideo(ctx context.Context, ref VideoRef) (InspectEvi
 	v := &videoEntry{ready: make(chan struct{})}
 	c.entries[key] = v
 	c.mu.Unlock()
-	v.evidence, v.err = c.inspector.InspectVideo(ctx, ref)
-	if v.err == nil && c.comments != nil && key.Platform == "bilibili" {
-		c.comments.Submit(v.evidence.Video.BVID, v.evidence.TopComments)
+	v.evidence, v.err = c.InspectVideoFresh(ctx, ref)
+	cacheable := v.err == nil
+	for _, report := range v.evidence.Reports {
+		if report.Stage == "comments" && report.Status != "ok" && report.Status != "absent" {
+			cacheable = false
+			break
+		}
 	}
 	c.mu.Lock()
-	if v.err != nil {
+	if !cacheable {
 		delete(c.entries, key)
 	} else {
 		v.until = time.Now().Add(5 * time.Minute)

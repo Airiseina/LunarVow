@@ -36,7 +36,7 @@ func TestVideoDigestTargetAndBudget(t *testing.T) {
 		}
 		g := New(l, rsiAdapter(func(ctx context.Context, target Target, in []Message, _ int) (Result, error) {
 			d, ok := ctx.Deadline()
-			if !ok || time.Until(d) > 4*time.Second || target.Model != name {
+			if !ok || time.Until(d) < 15*time.Second || time.Until(d) > 20*time.Second || target.Model != name {
 				t.Error(target, d)
 			}
 			for _, m := range in {
@@ -71,7 +71,7 @@ func TestVideoBudgetIncludesQueue(t *testing.T) {
 		start := time.Now()
 		s, e := g.SummarizeVideo(ctx, ev)
 		cancel()
-		if !errors.Is(e, context.DeadlineExceeded) || s != "" || time.Since(start) > min(timeout, 4*time.Second)+500*time.Millisecond {
+		if !errors.Is(e, context.DeadlineExceeded) || s != "" || time.Since(start) > timeout+500*time.Millisecond || time.Since(start) < timeout {
 			t.Fatal(s, e, time.Since(start))
 		}
 	}
@@ -85,6 +85,11 @@ func TestVideoSelectionAndLifeFeedTextOnly(t *testing.T) {
 	calls := 0
 	g := New(l, rsiAdapter(func(ctx context.Context, target Target, in []Message, budget int) (Result, error) {
 		calls++
+		if l.call.Operation == "video.select" {
+			if d, ok := ctx.Deadline(); !ok || time.Until(d) < 15*time.Second || time.Until(d) > 20*time.Second {
+				t.Error("selection deadline", d)
+			}
+		}
 		if l.call.Role != "digest" {
 			t.Errorf("unexpected role %s", l.call.Role)
 		}
@@ -102,5 +107,12 @@ func TestVideoSelectionAndLifeFeedTextOnly(t *testing.T) {
 	_, err = g.SummarizeLifeFeed(t.Context(), `{"kind":"video","title":"demo"}`, []string{"cover"})
 	if err != nil || calls != 2 {
 		t.Fatal(calls, err)
+	}
+}
+
+func TestFallbackVideoContentOnly(t *testing.T) {
+	ev := VideoEvidence{Title: "标题", Author: "作者", SubtitleExcerpt: "字幕", Comments: []string{"热评"}, Danmaku: []string{"弹幕"}}
+	if got := FallbackVideoSummary(ev); got != "标题（作者） 字幕" {
+		t.Fatal(got)
 	}
 }

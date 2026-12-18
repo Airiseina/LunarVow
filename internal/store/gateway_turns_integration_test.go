@@ -170,6 +170,11 @@ func TestLifeFeedVideoHarvest(t *testing.T) {
 			t.Fatal(r, err, calls)
 		}
 	}
+	batch2Exec(t, q, "UPDATE bot_life_feeds SET images='[]',video_bvid='' WHERE id=$1", id)
+	r, err := q.HarvestLifeFeedImages(ctx, id, nil, nil, inspect)
+	if err != nil || calls != 2 || len(r.Items) != 1 || r.Items[0].URL != "invalid://comment" {
+		t.Fatal(r, err, calls)
+	}
 }
 
 func TestGatewayVideoFeedPromotion(t *testing.T) {

@@ -176,7 +176,7 @@ func (h *Hub) InspectVideo(ctx context.Context, r VideoRef) (InspectEvidence, er
 	}
 	for _, c := range []string{"video.inspect", "content.inspect"} {
 		if s := h.FindOnlineByPlatformAndCapability(r.Platform, c); s != nil {
-			ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 			defer cancel()
 			deadline, _ := ctx.Deadline()
 			return s.InspectVideo(ctx, r, time.Until(deadline))
@@ -220,7 +220,20 @@ func (h *Hub) SendDM(ctx context.Context, id string, r OutboundRequest) (Outboun
 			capability = "dm.video"
 		} else if !s.HasCapability(capability) && s.HasCapability("dm.text") {
 			capability = "dm.text"
-			r.Text = VideoMessage(*r.MediaRef, "", r.Text)
+			ref := *r.MediaRef
+			var title string
+			if s.HasCapability("video.inspect") {
+				inspect, cancel := context.WithTimeout(ctx, 3*time.Second)
+				ev, err := s.InspectVideo(inspect, ref, 3*time.Second)
+				cancel()
+				if err == nil {
+					title = ev.Video.Title
+					if ev.Video.BVID != "" {
+						ref.BVID = ev.Video.BVID
+					}
+				}
+			}
+			r.Text = BilibiliShareMessage(ref, title, r.Text)
 			r.MediaRef = nil
 		}
 	}

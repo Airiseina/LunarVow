@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"unicode"
 
 	"lunarvow/internal/model"
 	"lunarvow/internal/qq"
@@ -15,6 +16,10 @@ import (
 const bindingNotice = "QQ 转发需要已审核的 B 站绑定和好感度至少 60 的 QQ 好友。"
 
 var ErrVideoBinding = errors.New(bindingNotice)
+
+func (r *Runtime) InspectVideoFresh(ctx context.Context, ref VideoRef) (InspectEvidence, error) {
+	return r.videos.InspectVideoFresh(ctx, ref)
+}
 
 func (r *Runtime) InspectVideo(ctx context.Context, ref VideoRef) (InspectEvidence, error) {
 	return r.videos.InspectVideo(ctx, ref)
@@ -34,6 +39,23 @@ func VideoMessage(v VideoRef, title, note string) string {
 		note = "看看这个～"
 	}
 	return strings.TrimSpace(strings.TrimSpace(title) + "\n" + note + "\n" + VideoURL(v))
+}
+
+func BilibiliShareMessage(v VideoRef, title, note string) string {
+	line := VideoURL(v)
+	if line == "" {
+		return ""
+	}
+	title = strings.Join(strings.FieldsFunc(title, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}), " ")
+	if title != "" {
+		line = "【" + title + "】 " + line
+	}
+	if note = strings.TrimSpace(note); note != "" {
+		line += "\n" + note
+	}
+	return line
 }
 
 func videoTarget(text, binding, platform, current string) string {
@@ -104,7 +126,7 @@ func (r *Runtime) queueCard(ctx context.Context, m InboundMessage, p store.Gatew
 	if blocked(st, m.Seq) {
 		return ErrUnsupported
 	}
-	dm.Text = "看看这个～"
+	dm.Text = strings.TrimSpace(dm.Text)
 	return r.enqueueReply(ctx, m, p, dm)
 }
 
@@ -166,7 +188,7 @@ func (r *Runtime) forwardVideo(ctx context.Context, m InboundMessage) (bool, err
 		}
 		return feedback("已经安排发到你 QQ 啦。")
 	}
-	return true, r.queueCard(ctx, m, p, dmPayload{Video: &v})
+	return true, r.queueCard(ctx, m, p, dmPayload{Video: &v, Text: strings.TrimSpace(m.note)})
 }
 
 func (r *Runtime) sendBound(ctx context.Context, b store.PlatformBinding, v VideoRef, title, note, key string) error {
@@ -295,7 +317,7 @@ func (r *Runtime) ForwardFromQQ(ctx context.Context, t *store.Turn, input []mode
 		return "先在 B 站私信我一下吧，我得有条能回复的消息。"
 	}
 	msg := InboundMessage{SourceID: b.GatewaySourceID, PeerID: b.ExternalUserID, EventID: event, ThreadID: thread, WireEventID: "qq-video:" + t.ID, MsgKey: a.PlatformMessageID, Seq: a.Seq, OccurredAt: a.PlatformAt}
-	if r.queueCard(ctx, msg, p, dmPayload{Video: &v, AllowReplied: true}) != nil {
+	if r.queueCard(ctx, msg, p, dmPayload{Video: &v, Text: strings.TrimSpace(note), AllowReplied: true}) != nil {
 		return "B 站这条私信暂时不能回复，重新私信我一下吧。"
 	}
 	return "已经安排发到 B 站啦。"

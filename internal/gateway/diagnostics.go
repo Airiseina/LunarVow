@@ -15,7 +15,7 @@ func (h *Hub) InspectVideoBySource(ctx context.Context, sourceID string, r Video
 	if !s.HasCapability("video.inspect") && !s.HasCapability("content.inspect") {
 		return InspectEvidence{}, ErrUnsupported
 	}
-	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
 	return s.InspectVideo(ctx, r, time.Until(deadline))

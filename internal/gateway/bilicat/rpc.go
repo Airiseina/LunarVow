@@ -91,7 +91,7 @@ func (s *Session) SendDM(ctx context.Context, r gateway.OutboundRequest) (gatewa
 	}
 	if m := r.MediaRef; m != nil {
 		q.Action = v1.SendDMVideo
-		q.Params = v1.SendDMVideoParams{AllowReplied: r.AllowReplied, ReplyTo: target, Video: v1.SendVideoRef{AID: optional(v1.ID(m.AID)), BVID: optional(m.BVID)}}
+		q.Params = v1.SendDMVideoParams{Note: strings.TrimSpace(r.Text), AllowReplied: r.AllowReplied, ReplyTo: target, Video: v1.SendVideoRef{AID: optional(v1.ID(m.AID)), BVID: optional(m.BVID)}}
 	}
 	a, err := s.call(ctx, q)
 	out := gateway.OutboundResult{ActionID: r.ActionID, Outcome: a.Outcome, Code: a.Code, Retryable: a.Outcome == "not_sent" && a.Retryable, RetryAfterMS: a.RetryAfterMS}

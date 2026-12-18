@@ -23,7 +23,7 @@ func bounded(s string, n int) string { r := []rune(s); return string(r[:min(n, l
 
 // VideoContext is synchronous. All references share a single turn budget.
 func VideoContext(ctx context.Context, inspector VideoInspector, models VideoSummarizer, refs []qq.VideoCard) string {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	var parts []string
 	for i, v := range refs {
@@ -86,14 +86,7 @@ func summarizeEvidence(ctx context.Context, models VideoSummarizer, ev model.Vid
 	for _, o := range evidence.Outline[:min(len(evidence.Outline), 20)] {
 		ev.OfficialOutline = append(ev.OfficialOutline, bounded(o.Title, 150))
 	}
-	var subtitles strings.Builder
-	for _, line := range evidence.SubtitleLines {
-		if subtitles.Len() > 12000 {
-			break
-		}
-		subtitles.WriteString(bounded(line.Content, 500) + " ")
-	}
-	ev.SubtitleExcerpt = bounded(subtitles.String(), 5000)
+	ev.SubtitleExcerpt = extractSubtitleExcerpt(evidence.SubtitleLines, 1000)
 	for _, c := range selectedComments(evidence) {
 		ev.Comments = append(ev.Comments, formatComment(c, 180))
 	}
@@ -102,12 +95,15 @@ func summarizeEvidence(ctx context.Context, models VideoSummarizer, ev model.Vid
 	}
 	var err error
 	if models != nil {
-		digest, done := context.WithTimeout(ctx, 4*time.Second)
-		defer done()
+		if _, ok := ctx.Deadline(); !ok {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+		}
 		var summary string
-		summary, err = models.SummarizeVideo(digest, ev)
+		summary, err = models.SummarizeVideo(ctx, ev)
 		if err == nil {
-			err = digest.Err()
+			err = ctx.Err()
 		}
 		if err == nil && strings.TrimSpace(summary) != "" {
 			return bounded(summary, 300), false, nil
@@ -186,15 +182,33 @@ func CommentImages(e InspectEvidence) []string {
 	return images
 }
 
-// BuildVideoLifeFeed keeps the evidence sections separate from the short chat digest.
-func BuildVideoLifeFeed(ctx context.Context, inspector VideoInspector, models VideoSummarizer, v qq.VideoCard) (string, []string) {
-	ref := videoSelector(v)
-	inspect, cancel := context.WithTimeout(ctx, 6*time.Second)
-	e, err := inspector.InspectVideo(inspect, ref)
-	cancel()
-	if err != nil {
-		models = nil
+func extractSubtitleExcerpt(lines []SubtitleLine, maxRunes int) string {
+	var text []rune
+	for _, line := range lines {
+		for _, word := range strings.Fields(line.Content) {
+			if len(text) >= maxRunes {
+				return string(text)
+			}
+			if len(text) > 0 {
+				text = append(text, ' ')
+			}
+			for _, r := range word {
+				if len(text) >= maxRunes {
+					return strings.TrimSpace(string(text))
+				}
+				text = append(text, r)
+			}
+		}
 	}
+	return string(text)
+}
+
+// BuildVideoLifeFeed keeps the evidence sections separate from the short chat digest.
+func BuildVideoLifeFeed(ctx context.Context, inspector VideoInspector, _ VideoSummarizer, v qq.VideoCard) (string, []string) {
+	ref := videoSelector(v)
+	inspect, cancel := context.WithTimeout(ctx, 12*time.Second)
+	e, _ := inspector.InspectVideo(inspect, ref)
+	cancel()
 	if e.Video.Title != "" {
 		v.Title = e.Video.Title
 	}
@@ -218,11 +232,10 @@ func BuildVideoLifeFeed(ctx context.Context, inspector VideoInspector, models Vi
 		if outline.Len() > 0 {
 			b.WriteString("\n分段大纲" + bounded(outline.String(), 700))
 		}
-	} else {
-		summary, _, _ := summarizeEvidence(ctx, models, model.VideoEvidence{Title: v.Title, Author: v.Author, BVID: v.BVID, CanonicalURL: v.URL}, e)
-		if summary != "" {
-			b.WriteString("\n\n视频摘要\n" + summary)
-		}
+	} else if sub := extractSubtitleExcerpt(e.SubtitleLines, 1000); sub != "" {
+		b.WriteString("\n\n视频字幕\n" + sub)
+	} else if desc := strings.TrimSpace(e.Video.Description); desc != "" {
+		b.WriteString("\n\n视频简介\n" + bounded(desc, 600))
 	}
 	if comments := selectedComments(e); len(comments) > 0 {
 		b.WriteString("\n\n评论区总结 Bot / 精选热评")

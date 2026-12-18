@@ -24,17 +24,26 @@ func (c *client) request() request {
 }
 
 func TestVideoRPC(t *testing.T) {
+	for _, note := range []string{"", " 推荐一下！ "} {
+		t.Run(note, func(t *testing.T) { testVideoRPC(t, note) })
+	}
+}
+
+func testVideoRPC(t *testing.T, note string) {
 	c := setup(t, "resume")
 	c.db.p.GrantedCapabilities = append(c.db.p.GrantedCapabilities, "dm.video")
 	c.connect("resume")
 	results := make(chan gateway.OutboundResult, 1)
 	go func() {
-		out, _ := c.hub.SendDM(c.ctx, "source", gateway.OutboundRequest{PeerID: "2", ActionID: other, IdempotencyKey: "card", AllowReplied: true, MediaRef: &gateway.VideoRef{AID: "123"}, ReplyTo: gateway.ReplyTarget{MsgKey: "3", Seq: "4", OccurredAt: time.Now()}, ExpiresAt: time.Now().Add(time.Minute)})
+		out, _ := c.hub.SendDM(c.ctx, "source", gateway.OutboundRequest{PeerID: "2", ActionID: other, IdempotencyKey: "card", AllowReplied: true, Text: note, MediaRef: &gateway.VideoRef{AID: "123"}, ReplyTo: gateway.ReplyTarget{MsgKey: "3", Seq: "4", OccurredAt: time.Now()}, ExpiresAt: time.Now().Add(time.Minute)})
 		results <- out
 	}()
 	q := c.request()
 	if q.Action != v1.SendDMVideo || q.Key != "card" || q.Params.(map[string]any)["allow_replied"] != true {
 		t.Fatal(q)
+	}
+	if got, ok := q.Params.(map[string]any)["note"]; ok != (note != "") || ok && got != "推荐一下！" {
+		t.Fatal(q.Params)
 	}
 	receipt := v1.Receipt{ActionID: other, PeerID: "2", MsgKey: "5", MsgType: 7, Format: "video_card", Evidence: "platform_ack", ConfirmedAt: utc(time.Now())}
 	c.send("action.response", v1.WriteActionResponse{Action: q.Action, Echo: q.Echo, ActionID: other, Outcome: "confirmed", Status: "ok", Result: receipt})

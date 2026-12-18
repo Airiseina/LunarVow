@@ -360,9 +360,9 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		}
 		ledger.Blobs = blobs
 		return ledger.HarvestLifeFeedImages(c, feedID, gateway.StickerTag, gateway.ReviewProfileAvatar, func(ctx context.Context, bvid string) ([]string, error) {
-			ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 			defer cancel()
-			e, err := dm.InspectVideo(ctx, channels.VideoRef{Platform: "bilibili", BVID: bvid})
+			e, err := dm.InspectVideoFresh(ctx, channels.VideoRef{Platform: "bilibili", BVID: bvid})
 			return channels.CommentImages(e), err
 		})
 	}

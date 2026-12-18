@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"lunarvow/internal/model"
 	"lunarvow/internal/qq"
 	"strings"
 	"testing"
@@ -28,5 +29,42 @@ func TestBuildVideoLifeFeed(t *testing.T) {
 	}
 	if strings.Count(text, "赞）") != 10 || strings.Count(text, "次）") != 8 || strings.Index(text, "弹幕12!") > strings.Index(text, "弹幕5!") || strings.Join(images, ",") != "pic12,pic11,pic10,pic9,pic8,pic7" {
 		t.Fatal(text, images)
+	}
+}
+
+type captureVideoEvidence struct {
+	calls int
+	ev    model.VideoEvidence
+}
+
+func (c *captureVideoEvidence) SummarizeVideo(_ context.Context, ev model.VideoEvidence) (string, error) {
+	c.calls++
+	c.ev = ev
+	return "digest", nil
+}
+
+func TestVideoSubtitleExcerpt(t *testing.T) {
+	e := InspectEvidence{
+		OfficialSummary: "  ", Video: VideoMetadata{Description: "简介"},
+		SubtitleLines:   []SubtitleLine{{Content: " 开头 \n\t "}, {Content: " "}, {Content: strings.Repeat("界", 1100)}},
+		TopComments:     []Comment{{Text: "热评", Pictures: []string{"pic"}}},
+		DanmakuClusters: []DanmakuCluster{{Text: "精彩", Count: 3}},
+	}
+	want := "开头 " + strings.Repeat("界", 997)
+	c := &captureVideoEvidence{}
+	text, images := BuildVideoLifeFeed(t.Context(), feedInspector{e}, c, qq.VideoCard{})
+	_, block, _ := strings.Cut(text, "\n\n视频字幕\n")
+	sub, rest, ok := strings.Cut(block, "\n\n评论区总结 Bot / 精选热评")
+	if !ok || sub != want || !strings.Contains(rest, "热评\n\n热门弹幕\n- 精彩（3次）") || strings.Join(images, ",") != "pic" || c.calls != 0 {
+		t.Fatal(text, images, c.calls)
+	}
+	_, _, err := SummarizeInspectEvidence(t.Context(), c, VideoRef{}, e)
+	if err != nil || c.calls != 1 || c.ev.SubtitleExcerpt != want {
+		t.Fatal(err, c.ev)
+	}
+	e.SubtitleLines = nil
+	text, _ = BuildVideoLifeFeed(t.Context(), feedInspector{e}, c, qq.VideoCard{})
+	if !strings.Contains(text, "\n\n视频简介\n简介\n\n评论区") {
+		t.Fatal(text)
 	}
 }

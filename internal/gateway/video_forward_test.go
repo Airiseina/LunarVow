@@ -41,6 +41,26 @@ func TestVideoSingleflight(t *testing.T) {
 		t.Fatal("expired")
 	}
 }
+func TestBilibiliShareMessage(t *testing.T) {
+	v := VideoRef{BVID: "BV1234567890"}
+	const url = "https://www.bilibili.com/video/BV1234567890"
+	for _, tc := range []struct{ title, note, want string }{
+		{" 标题 ", " ", "【标题】 " + url},
+		{" 标\r\n\t\x00题 ", " 推荐一下！ ", "【标 题】 " + url + "\n推荐一下！"},
+		{"", "", url},
+	} {
+		if got := BilibiliShareMessage(v, tc.title, tc.note); got != tc.want {
+			t.Errorf("got %q, want %q", got, tc.want)
+		}
+	}
+	if got := BilibiliShareMessage(VideoRef{}, "标题", "推荐"); got != "" {
+		t.Fatal(got)
+	}
+	if got := VideoMessage(v, "标题", ""); got != "标题\n看看这个～\n"+url {
+		t.Fatal(got)
+	}
+}
+
 func TestVideoTarget(t *testing.T) {
 	for _, c := range [][5]string{{"发我QQ", "client", "auto", "client", "qq"}, {"QQ发我", "client", "auto", "client", "qq"}, {"就在B站发", "qq", "qq", "qq", "client"}, {"", "qq", "client", "client", "qq"}, {"", "inherit", "qq", "client", "qq"}, {"", "auto", "qq", "client", "client"}, {"", "inherit", "auto", "qq", "qq"}} {
 		if videoTarget(c[0], c[1], c[2], c[3]) != c[4] {
@@ -63,6 +83,10 @@ func TestForwardVideoPaths(t *testing.T) {
 	r.db = db
 	if ok, err := r.ForwardVideo(t.Context(), m); !ok || err != nil || f.action.Operation != "send_dm_video" || strings.Contains(string(f.action.Payload), "allow_replied") || !strings.Contains(string(f.action.Payload), `"aid":"123"`) {
 		t.Fatal(err, f.action)
+	}
+	var payload dmPayload
+	if json.Unmarshal(f.action.Payload, &payload) != nil || payload.Text != "" {
+		t.Fatal(string(f.action.Payload))
 	}
 	m.Text = "发我QQ"
 	sent := 0
@@ -110,9 +134,10 @@ func TestQQVideoTurn(t *testing.T) {
 	db.b.VideoForwardTarget = "client"
 	db.b.ExternalUserID = "peer"
 	f.state.LastConsumedSeq = new("42")
+	turn.VideoReply = `{"note":" 推荐！ "}`
 	got := r.ForwardFromQQ(t.Context(), turn, nil, true)
 	var payload dmPayload
-	if f.action.Operation != "send_dm_video" || json.Unmarshal(f.action.Payload, &payload) != nil || !payload.AllowReplied || payload.ReplyTo.Seq != "42" {
+	if f.action.Operation != "send_dm_video" || json.Unmarshal(f.action.Payload, &payload) != nil || payload.Text != "推荐！" || !payload.AllowReplied || payload.ReplyTo.Seq != "42" {
 		t.Fatal(got, string(f.action.Payload))
 	}
 	if err := r.send(t.Context(), "source"); err != nil || !f.sent.AllowReplied {
@@ -190,7 +215,7 @@ func TestVideoFeedDiscoveryBothDMs(t *testing.T) {
 	if handed, err := w.dispatch(ctx, j); err != nil || !handed {
 		t.Fatal(err)
 	}
-	if _, err = w.reply(ctx, <-w.chatQ); err != nil || !strings.Contains(f.chatText, "<bilibili_feed") || f.routes != 2 || f.fetches != 1 || f.action.Operation != "send_dm_video" || !strings.Contains(string(f.action.Payload), "BV1234567891") {
+	if _, err = w.reply(ctx, <-w.chatQ); err != nil || !strings.Contains(f.chatText, "<bilibili_feed") || f.routes != 2 || f.fetches != 1 || f.action.Operation != "send_dm_video" || !strings.Contains(string(f.action.Payload), "BV1234567891") || !strings.Contains(string(f.action.Payload), "一起看") {
 		t.Fatal(err, f.chatText, f.routes, f.fetches, f.action)
 	}
 	e := h.feeds[[2]string{"source", "popular"}]
@@ -213,5 +238,24 @@ func TestSpecificMemoryVideo(t *testing.T) {
 	v, _ = selectedVideo(`{"kind":"video_forward","bvid":"BV1234567892"}`, nil, refs)
 	if v == nil || v.BVID != "" {
 		t.Fatal("unknown id substituted", v)
+	}
+}
+
+func TestVideoCacheCommentReportsAndRefresh(t *testing.T) {
+	ref := VideoRef{BVID: "BV1234567890"}
+	for _, status := range []string{"failed", "timeout", "blocked", "ok", "absent"} {
+		first := InspectEvidence{Reports: []StageReport{{Stage: "comments", Status: status}}}
+		c := videoCache{inspector: feedInspector{first}, entries: map[VideoRef]*videoEntry{}}
+		_, _ = c.InspectVideo(t.Context(), ref)
+		c.inspector = feedInspector{InspectEvidence{OfficialSummary: "retry"}}
+		got, err := c.InspectVideo(t.Context(), ref)
+		if err != nil || (got.OfficialSummary == "retry") != (status != "ok" && status != "absent") {
+			t.Fatal(status, got, err)
+		}
+		c.inspector = feedInspector{InspectEvidence{TopComments: []Comment{{Pictures: []string{"fresh"}}}}}
+		got, err = c.InspectVideoFresh(t.Context(), ref)
+		if err != nil || strings.Join(CommentImages(got), ",") != "fresh" {
+			t.Fatal(status, got, err)
+		}
 	}
 }

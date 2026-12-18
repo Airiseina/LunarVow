@@ -157,7 +157,7 @@ func (r *GatewayBrowseRunner) run(ctx context.Context, p store.GatewayPlatform, 
 	case browseBlocked(p.HealthJSON, now):
 		out.Status = "skipped_circuit"
 	default:
-		work, stop := context.WithTimeout(ctx, 35*time.Second)
+		work, stop := context.WithTimeout(ctx, 90*time.Second)
 		defer stop()
 		result, e := r.Hub.BrowseFeed(work, p.SourceID, gateway.BrowseRequest{Limit: c.BrowseItemsPerRun, Options: c.BrowseOptions})
 		if errors.Is(e, gateway.ErrOffline) {

@@ -34,7 +34,7 @@ func (f *inspectFixture) InspectVideo(ctx context.Context, r gateway.VideoRef) (
 func (f *inspectFixture) Generate(ctx context.Context, target model.Target, input []model.Message, n int) (model.Result, error) {
 	if f.calls[len(f.calls)-1].Role == "digest" {
 		f.digests++
-		if d, ok := ctx.Deadline(); !ok || time.Until(d) > 4*time.Second {
+		if d, ok := ctx.Deadline(); !ok || time.Until(d) < 10*time.Second || time.Until(d) > 12*time.Second {
 			f.t.Error(d)
 		}
 		if f.mode == "timeout" {

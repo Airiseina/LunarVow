@@ -134,6 +134,7 @@ type SendDMTextParams struct {
 func (SendDMTextParams) isWriteParams() {}
 
 type SendDMVideoParams struct {
+	Note         string       `json:"note,omitempty"`
 	AllowReplied bool         `json:"allow_replied,omitempty"`
 	ReplyTo      ReplyTarget  `json:"reply_to"`
 	Video        SendVideoRef `json:"video"`

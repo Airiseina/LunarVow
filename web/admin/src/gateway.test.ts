@@ -224,7 +224,7 @@ describe('多平台网关', () => {
     expect(v.report.value.explanation).toBe('已发送 B 站原生视频卡片（msg_type=7）')
     fetch.mockResolvedValueOnce(Response.json({ ...receipt, channel: 'client', msg_type: 1, result: { outcome: 'confirmed' } }))
     await v.sendVideo()
-    expect(v.report.value.explanation).toBe('B 站接口拒绝了视频卡片（已按 Sera 风控配置自动降级为视频网页链接，msg_type=1）')
+    expect(v.report.value.explanation).toBe('已按 B 站客户端分享链接格式发送（【标题】+ 链接，msg_type=1）')
     expect(fetch.mock.calls.at(-1)![0]).toContain('/test/send-video')
     expect(JSON.parse(String(fetch.mock.calls.at(-1)![1].body))).toMatchObject({ channel: 'client', video: { aid: '42' }, peer_id: '1', reply_to: v.reply })
     await v.reconcile(v.videoReceipt.value)
