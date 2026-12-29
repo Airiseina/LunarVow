@@ -1,8 +1,8 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -41,11 +41,25 @@ func VideoURL(v VideoRef) string {
 	}
 	return link
 }
-func videoShare(v VideoRef, title, note string) qq.VideoShare {
+
+// ResolvedVideo preserves an explicit page, and a usable URL when the locator fails.
+func ResolvedVideo(ref VideoRef, meta VideoMetadata) VideoRef {
+	if ref.Page == 0 {
+		ref.Page = meta.Page
+	}
+	if meta.BVID != "" {
+		ref.BVID, ref.AID, ref.URL = meta.BVID, "", ""
+	} else if ref.BVID == "" && meta.AID != "" {
+		ref.AID, ref.URL = meta.AID, ""
+	}
+	return ref
+}
+
+func videoShare(v VideoRef, card qq.VideoCard, note string) qq.VideoShare {
 	if note == "" {
 		note = "看看这个～"
 	}
-	return qq.VideoShare{Title: strings.TrimSpace(title), Note: note, URL: VideoURL(v)}
+	return qq.VideoShare{Title: strings.TrimSpace(card.Title), Note: note, URL: VideoURL(v), PicURL: qq.NormalizeVideoPic(card.PicURL)}
 }
 
 func BilibiliShareMessage(v VideoRef, title, note string) string {
@@ -87,7 +101,7 @@ func videoTarget(text, binding, platform, current string) string {
 	return target
 }
 
-func (r *Runtime) pickVideo(ctx context.Context, refs []qq.VideoCard) (VideoRef, string) {
+func (r *Runtime) pickVideo(ctx context.Context, refs []qq.VideoCard) (VideoRef, qq.VideoCard) {
 	if len(refs) == 0 {
 		title, url, err := r.db.RecentPublicVideo(ctx)
 		if err == nil {
@@ -98,24 +112,20 @@ func (r *Runtime) pickVideo(ctx context.Context, refs []qq.VideoCard) (VideoRef,
 		}
 	}
 	if len(refs) == 0 {
-		return VideoRef{}, ""
+		return VideoRef{}, qq.VideoCard{}
 	}
-	v := refs[0]
-	ref := VideoRef{BVID: v.BVID, Page: v.Page}
-	if v.BVID == "" {
-		ref.AID = v.AID
-	}
-	if ref.AID == "" && ref.BVID == "" {
-		ev, err := r.InspectVideo(ctx, VideoRef{URL: v.URL})
-		if err == nil {
-			ref.BVID = ev.Video.BVID
-			v.Title = ev.Video.Title
-			if ref.BVID == "" {
-				ref.AID = ev.Video.AID
-			}
+	return r.resolveShare(ctx, videoSelector(refs[0]), refs[0])
+}
+
+func (r *Runtime) resolveShare(ctx context.Context, ref VideoRef, card qq.VideoCard) (VideoRef, qq.VideoCard) {
+	if card.Title == "" || ref.BVID == "" {
+		if ev, err := r.InspectVideo(ctx, ref); err == nil {
+			ref = ResolvedVideo(ref, ev.Video)
+			card.Title = cmp.Or(ev.Video.Title, card.Title)
+			card.PicURL = cmp.Or(qq.NormalizeVideoPic(ev.Video.PicURL), card.PicURL)
 		}
 	}
-	return ref, v.Title
+	return ref, card
 }
 
 func (r *Runtime) queueCard(ctx context.Context, m InboundMessage, p store.GatewayPlatform, dm dmPayload) error {
@@ -182,12 +192,12 @@ func (r *Runtime) forwardVideo(ctx context.Context, m InboundMessage) (bool, err
 			refs = dmVideos(InboundMessage{Platform: m.Platform, Text: h.Text, Attachments: h.Attachments})
 		}
 	}
-	v, title := r.pickVideo(ctx, refs)
+	v, card := r.pickVideo(ctx, refs)
 	if VideoURL(v) == "" {
 		return feedback("没找到那条视频，再发我一下链接吧。")
 	}
 	if target == "qq" {
-		if err := r.sendBound(ctx, *b, v, title, m.note, m.EventID); err != nil {
+		if err := r.sendBound(ctx, *b, videoShare(v, card, m.note), m.EventID); err != nil {
 			if errors.Is(err, ErrVideoBinding) {
 				return feedback(bindingNotice)
 			}
@@ -198,19 +208,9 @@ func (r *Runtime) forwardVideo(ctx context.Context, m InboundMessage) (bool, err
 	return true, r.queueCard(ctx, m, p, dmPayload{Video: &v, Text: strings.TrimSpace(m.note)})
 }
 
-func (r *Runtime) sendBound(ctx context.Context, b store.PlatformBinding, v VideoRef, title, note, key string) error {
+func (r *Runtime) sendBound(ctx context.Context, b store.PlatformBinding, share qq.VideoShare, key string) error {
 	if r.SendQQ == nil {
 		return ErrOffline
-	}
-	if title == "" || v.BVID == "" {
-		if ev, e := r.InspectVideo(ctx, v); e == nil {
-			if ev.Video.Title != "" {
-				title = ev.Video.Title
-			}
-			if ev.Video.BVID != "" {
-				v.BVID = ev.Video.BVID
-			}
-		}
 	}
 	fresh, err := r.db.ApprovedGatewayBinding(ctx, b.GatewaySourceID, b.ExternalUserID)
 	if err != nil {
@@ -219,7 +219,7 @@ func (r *Runtime) sendBound(ctx context.Context, b store.PlatformBinding, v Vide
 	if fresh == nil || fresh.ID != b.ID || fresh.Score < 60 || fresh.QQActorID != b.QQActorID {
 		return ErrVideoBinding
 	}
-	return r.SendQQ(ctx, *fresh, videoShare(v, title, note), key)
+	return r.SendQQ(ctx, *fresh, share, key)
 }
 
 func (r *Runtime) TestQQVideo(ctx context.Context, source, actor string, v VideoRef, note, key string) error {
@@ -237,7 +237,8 @@ func (r *Runtime) TestQQVideo(ctx context.Context, source, actor string, v Video
 	if b == nil {
 		return ErrVideoBinding
 	}
-	return r.sendBound(ctx, *b, v, "", note, key)
+	v, card := r.resolveShare(ctx, v, qq.VideoCard{})
+	return r.sendBound(ctx, *b, videoShare(v, card, note), key)
 }
 
 // QQ replies return through FinishTurn, retaining native policy and delivery accounting.
@@ -297,25 +298,15 @@ func (r *Runtime) ForwardFromQQ(ctx context.Context, t *store.Turn, input []mode
 			refs = qq.ExtractBilibiliVideoRefs(qq.Message{Text: input[i].Text})
 		}
 	}
-	v, title := r.pickVideo(ctx, refs)
+	v, card := r.pickVideo(ctx, refs)
 	if VideoURL(v) == "" {
 		return "没找到那条视频，再发我一下链接吧。"
 	}
 	if target == "qq" {
-		if title == "" || v.BVID == "" {
-			if ev, e := r.InspectVideo(ctx, v); e == nil {
-				if ev.Video.Title != "" {
-					title = ev.Video.Title
-				}
-				if ev.Video.BVID != "" {
-					v.BVID = ev.Video.BVID
-				}
-			}
-		}
 		if r.QQFriend == nil || !r.QQFriend(ctx, m.Actor) || !r.db.CanShareQQVideo(ctx, source, m.Actor) {
 			return "只能分享给好感度至少 60 的 QQ 好友。"
 		}
-		share := videoShare(v, title, note)
+		share := videoShare(v, card, note)
 		t.VideoShare = &share
 		return share.Text()
 	}
@@ -327,6 +318,10 @@ func (r *Runtime) ForwardFromQQ(ctx context.Context, t *store.Turn, input []mode
 		return "先在 B 站私信我一下吧，我得有条能回复的消息。"
 	}
 	msg := InboundMessage{SourceID: b.GatewaySourceID, PeerID: b.ExternalUserID, EventID: event, ThreadID: thread, WireEventID: "qq-video:" + t.ID, MsgKey: a.PlatformMessageID, Seq: a.Seq, OccurredAt: a.PlatformAt}
+	if t.MemoryEpoch > 0 {
+		msg.sharedBindingID = b.ID
+		msg.memoryEpoch = t.MemoryEpoch
+	}
 	if r.queueCard(ctx, msg, p, dmPayload{Video: &v, Text: strings.TrimSpace(note), AllowReplied: true}) != nil {
 		return "B 站这条私信暂时不能回复，重新私信我一下吧。"
 	}
@@ -336,8 +331,8 @@ func (r *Runtime) ForwardFromQQ(ctx context.Context, t *store.Turn, input []mode
 // Resolve only links present in this turn. An unknown explicit ID must never
 // silently substitute a different, newer video.
 func selectedVideo(reply string, input []model.Message, candidates []qq.VideoCard) (*qq.VideoCard, string) {
-	var intent struct{ BVID, Note string }
-	if json.Unmarshal([]byte(reply), &intent) != nil {
+	intent, ok := model.ParseVideoIntent(reply)
+	if !ok {
 		return nil, ""
 	}
 	note := bounded(intent.Note, 160)

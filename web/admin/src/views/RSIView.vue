@@ -122,8 +122,10 @@ async function action(value: unknown, msg = '已更新回复改进设置') {
     await post('/api/admin/rsi', value)
     MessagePlugin.success(msg)
     await load()
+    return true
   } catch (e: any) {
     MessagePlugin.error(e.message)
+    return false
   } finally {
     busy.value = false
   }
@@ -160,7 +162,7 @@ async function addManualRule() {
     MessagePlugin.warning('请填写改进点标识和具体建议')
     return
   }
-  await action({ operation: 'promote_rule', key: ruleForm.key, body: ruleForm.body }, '已添加并启用全局风格规则')
+  if (!await action({ operation: 'promote_rule', key: ruleForm.key, body: ruleForm.body }, '已添加并启用全局风格规则')) return
   ruleForm.key = ''
   ruleForm.body = ''
 }
@@ -174,7 +176,7 @@ async function addFewShot() {
     MessagePlugin.warning('请填写对方说的话与星奈示范回复')
     return
   }
-  await action({ operation: 'few_shot_upsert', ...fewShotForm }, fewShotForm.id ? '已更新对话示范' : '已添加对话示范')
+  if (!await action({ operation: 'few_shot_upsert', ...fewShotForm }, fewShotForm.id ? '已更新对话示范' : '已添加对话示范')) return
   cancelEditFewShot()
 }
 
@@ -193,6 +195,7 @@ function cancelEditFewShot() {
   fewShotForm.scenario = ''
   fewShotForm.user_text = ''
   fewShotForm.bot_reply = ''
+  fewShotForm.score = 5
 }
 
 async function collectEvalAsFewShot(ev: any) {
@@ -216,7 +219,7 @@ async function addExpression() {
     MessagePlugin.warning('请填写触发语境与表达习惯')
     return
   }
-  await action({ operation: 'expression_upsert', ...exprForm }, '已添加表达习惯')
+  if (!await action({ operation: 'expression_upsert', ...exprForm }, '已添加表达习惯')) return
   exprForm.situation = ''
   exprForm.style_note = ''
   exprForm.example = ''
@@ -227,7 +230,7 @@ async function addJargon() {
     MessagePlugin.warning('请填写黑话词条与释义')
     return
   }
-  await action({ operation: 'jargon_upsert', ...jargonForm }, '已添加黑话词条')
+  if (!await action({ operation: 'jargon_upsert', ...jargonForm }, '已添加黑话词条')) return
   jargonForm.term = ''
   jargonForm.meaning = ''
   jargonForm.usage_hint = ''

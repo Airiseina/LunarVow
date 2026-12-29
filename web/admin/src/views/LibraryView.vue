@@ -4,7 +4,7 @@ import { MessagePlugin } from 'tdesign-vue-next'
 import { api, post } from '../api'
 import DataTable from '../components/DataTable.vue'
 const rows = ref<any[]>([]), file = ref<File>(), fileInput = ref<HTMLInputElement>(), external = ref(true), enhance = ref(false), uploading = ref(false), error = ref('')
-const preview = ref<any>(), chunks = ref<any[]>([]), previewBusy = ref(false)
+const preview = ref<any>(), chunks = ref<any[]>([]), previewBusy = ref(false), previewError = ref('')
 let previewRequest = 0
 const columns = [{ key: 'id', label: 'ID' }, { key: 'name', label: '文件名' }, { key: 'external_allowed', label: '允许模型读取' }, { key: 'chunk_count', label: '切片数' }, { key: 'enhanced_count', label: '已增强摘要数' }, { key: 'vector_count', label: '已建向量数' }]
 async function load() { try { rows.value = await api('/api/admin/library') || []; error.value = '' } catch (e: any) { error.value = e.message } }
@@ -23,8 +23,8 @@ async function update(row: any, remove = false) {
 }
 async function showChunks(row: any) {
   const request = ++previewRequest
-  preview.value = row; chunks.value = []; previewBusy.value = true
-  try { const result = await api(`/api/admin/library/${row.id}/chunks`); if (request === previewRequest) chunks.value = result || [] } catch (e: any) { MessagePlugin.error(e.message) } finally { if (request === previewRequest) previewBusy.value = false }
+  preview.value = row; chunks.value = []; previewBusy.value = true; previewError.value = ''
+  try { const result = await api(`/api/admin/library/${row.id}/chunks`); if (request === previewRequest) chunks.value = result || [] } catch (e: any) { if (request === previewRequest) previewError.value = e.message } finally { if (request === previewRequest) previewBusy.value = false }
 }
 onMounted(load)
 </script>
@@ -38,11 +38,11 @@ onMounted(load)
 <t-button type="submit" theme="primary" :loading="uploading" :disabled="!file">上传到知识库</t-button></form></section>
 <section class="card"><div class="card-header"><h2>公开事实（BOT_PUBLIC）</h2><router-link to="/memories">前往记忆管理</router-link></div><p class="muted">简短的公开事实可在记忆管理中维护。</p></section>
 <section class="card"><h2>已入库知识文档</h2><DataTable :rows="rows" :columns="columns"><template #external_allowed="{ row }"><span class="pill">{{ row.external_allowed ? '允许读取' : '禁止读取' }}</span></template><template #actions="{ row }"><t-button size="small" variant="text" @click="showChunks(row)">查看切片</t-button><t-button size="small" variant="text" @click="update(row)">{{ row.external_allowed ? '禁止模型读取' : '允许模型读取' }}</t-button><t-button size="small" variant="text" theme="danger" @click="update(row, true)">删除</t-button></template></DataTable></section>
-<section v-if="preview" class="card"><div class="card-header"><h2>{{ preview.name }} · 切片预览</h2><t-button variant="text" @click="preview = undefined; previewRequest++">关闭预览</t-button></div><p v-if="previewBusy" class="muted">正在读取切片…</p><p v-else-if="!chunks.length" class="muted">暂无切片。</p><article v-for="chunk in chunks" :key="chunk.chunk_index" class="library-chunk"><div class="toolbar"><span class="pill">切片 {{ chunk.chunk_index }}</span><span>{{ chunk.heading_path || '正文' }}</span></div><p v-if="chunk.context_summary" class="library-summary">背景摘要：{{ chunk.context_summary }}</p><pre>{{ chunk.body }}</pre></article></section>
+<section v-if="preview" class="card"><div class="card-header"><h2>{{ preview.name }} · 切片预览</h2><t-button variant="text" @click="preview = undefined; previewRequest++">关闭预览</t-button></div><p v-if="previewBusy" class="muted">正在读取切片…</p><p v-else-if="previewError" role="alert" class="error">{{ previewError }} <button class="link" @click="showChunks(preview)">重试</button></p><p v-else-if="!chunks.length" class="muted">暂无切片。</p><article v-for="chunk in chunks" :key="chunk.chunk_index" class="library-chunk"><div class="toolbar"><span class="pill">切片 {{ chunk.chunk_index }}</span><span>{{ chunk.heading_path || '正文' }}</span></div><p v-if="chunk.context_summary" class="library-summary">背景摘要：{{ chunk.context_summary }}</p><pre>{{ chunk.body }}</pre></article></section>
 </template>
 <style scoped>
 .library-options { display: grid; gap: 12px; margin: 20px 0; }
-.library-chunk { padding: 20px 0; border-top: 1px solid var(--border, #e5e7eb); }
+.library-chunk { padding: 20px 0; border-top: 1px solid var(--border); }
 .library-chunk pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.8; }
-.library-summary { padding: 12px; background: var(--surface, #f5f7fa); border-radius: 8px; }
+.library-summary { padding: 12px; background: var(--surface); border-radius: 8px; }
 </style>

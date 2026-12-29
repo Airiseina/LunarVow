@@ -83,7 +83,7 @@ func TestDigestLifeFeedConcurrentClaimsDrainAndLeaseSafety(t *testing.T) {
 	gate := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
-		scheduler.RunLifeFeed(ctx, repo, func(c context.Context, _ string, _ []string) (string, error) {
+		scheduler.RunLifeFeedConcurrent(ctx, repo, func(c context.Context, _ string, _ []string) (string, error) {
 			select {
 			case started <- struct{}{}:
 			default:
@@ -94,7 +94,7 @@ func TestDigestLifeFeedConcurrentClaimsDrainAndLeaseSafety(t *testing.T) {
 				return "", c.Err()
 			}
 			return `{"interest_score":7,"summary":"fresh"}`, nil
-		}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		}, slog.New(slog.NewTextHandler(io.Discard, nil)), 5)
 		close(done)
 	}()
 	for range 5 {

@@ -14,12 +14,16 @@ import (
 	"lunarvow/internal/memory"
 	"lunarvow/internal/memory/compression"
 	"lunarvow/internal/memory/retriever"
+	"lunarvow/internal/model"
 	"lunarvow/internal/telemetry"
 )
 
 type memoryJob struct {
 	scope, kind, space string
 	generation, fence  int64
+	retryKey, revision string
+	failures           int
+	compressed         bool
 }
 
 // RunNightRSIBatch executes one RSI evaluation/generalization/style-mining batch
@@ -102,24 +106,35 @@ func (s *QQStore) runMemoryBatch(ctx context.Context, now time.Time, manual, day
 	if s.Memory.Encoder != nil {
 		j.space = s.Memory.Encoder.Space()
 	}
+	// The watermark leases the scope. Independent retry rows let graph proceed
+	// while tree is backing off (and vice versa). A new generation, model
+	// revision or embedding space invalidates the old failure count.
 	err = s.Pool.QueryRow(ctx, `WITH pick AS (
-		SELECT w.source_id,w.scope_key,CASE WHEN compressed<>generation OR vector_space<>$2 THEN 'base'
-		   WHEN $3 AND raptor<>generation AND (NOT $4 OR graph=generation OR mod(fence,2)=0) THEN 'tree'
-		   ELSE 'graph' END AS kind
-		FROM memory_watermarks w WHERE source_id=$1 AND (lease_until IS NULL OR lease_until<=clock_timestamp()) AND retry_at<=clock_timestamp()
-		AND (compressed<>generation OR vector_space<>$2 OR ($3 AND raptor<>generation) OR ($4 AND graph<>generation))
+		SELECT w.source_id,w.scope_key,k.kind,d.retry_key,d.revision,coalesce(r.attempt,0) AS failures
+		FROM memory_watermarks w
+		CROSS JOIN LATERAL (VALUES
+			('base', w.compressed<>w.generation OR w.vector_space<>$2),
+			('tree', $3 AND w.compressed=w.generation AND w.vector_space=$2 AND w.raptor<>w.generation),
+			('graph',$4 AND w.compressed=w.generation AND w.vector_space=$2 AND w.graph<>w.generation)
+		) k(kind,due)
+		CROSS JOIN LATERAL (SELECT 'memory-retry:'||w.source_id::text||':'||k.kind||':'||w.scope_key AS retry_key,
+			concat_ws(':',w.generation,coalesce((SELECT revision_id FROM model_active),0),$2::text,$3::boolean,$4::boolean) AS revision) d
+		LEFT JOIN jobs r ON r.dedup_key=d.retry_key AND r.memory_key=d.revision
+		WHERE w.source_id=$1 AND (w.lease_until IS NULL OR w.lease_until<=clock_timestamp()) AND k.due
+		AND (r.id IS NULL OR (CASE WHEN k.kind='base' THEN w.retry_at ELSE r.run_after END)<=clock_timestamp())
  AND (NOT $5 OR (dirty_count>=5 AND coalesce(last_compressed_at,'-infinity')<=now()-interval '2 hours')
  OR (compressed=generation AND last_compressed_at>=now()-interval '10 minutes')
  OR (compressed<>generation AND NOT EXISTS(SELECT FROM user_persona_nav n WHERE n.source_id=w.source_id AND n.scope_key=w.scope_key)))
 		AND NOT EXISTS(SELECT FROM user_memories m LEFT JOIN qq_relations r ON r.source_id=m.source_id AND r.actor_id=m.subject
 		  WHERE m.source_id=w.source_id AND m.scope_key=w.scope_key AND m.active AND m.external_allowed AND m.visibility<>'BOT_PUBLIC'
 		  AND (coalesce(r.score,0)<60 OR EXISTS(SELECT FROM qq_group_activity g WHERE g.thread_id=m.thread_id AND g.score<0)))
-		ORDER BY updated_at,scope_key FOR UPDATE OF w SKIP LOCKED LIMIT 1
+		ORDER BY w.updated_at,w.scope_key,k.kind DESC FOR UPDATE OF w SKIP LOCKED LIMIT 1
 	), claimed AS (UPDATE memory_watermarks w SET lease_until=clock_timestamp()+interval '6 minutes',fence=fence+1
 		FROM pick p WHERE w.source_id=p.source_id AND w.scope_key=p.scope_key
-		RETURNING w.scope_key,w.generation,w.fence,p.kind)
-	SELECT c.scope_key,c.generation,c.fence,c.kind FROM claimed c`,
-		s.SourceID, j.space, s.Memory.Raptor && j.space != "", s.Memory.Graph && j.space != "", daytime).Scan(&j.scope, &j.generation, &j.fence, &j.kind)
+		RETURNING w.scope_key,w.generation,w.fence,p.kind,p.retry_key,p.revision,p.failures,w.compressed=w.generation)
+	SELECT * FROM claimed`,
+		s.SourceID, j.space, s.Memory.Raptor && j.space != "", s.Memory.Graph && j.space != "", daytime).
+		Scan(&j.scope, &j.generation, &j.fence, &j.kind, &j.retryKey, &j.revision, &j.failures, &j.compressed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return waitRSI(progress), nil
 	}
@@ -141,19 +156,51 @@ func (s *QQStore) runMemoryBatch(ctx context.Context, now time.Time, manual, day
 		err = s.buildMemory(work, now, j)
 	}
 	if err != nil {
-		slog.WarnContext(ctx, "夜间记忆整理失败", "kind", j.kind, "reason", err.Error())
+		slog.WarnContext(ctx, "夜间记忆整理失败", "kind", j.kind, "reason", model.Code(err))
 		release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
-		_, _ = s.Pool.Exec(release, `UPDATE memory_watermarks SET lease_until=NULL,retry_at=CASE WHEN generation=$4 THEN now()+interval '1 minute' ELSE now() END,updated_at=now()
-			WHERE source_id=$1 AND scope_key=$2 AND fence=$3`, s.SourceID, j.scope, j.fence, j.generation)
-		return waitRSI(progress), err
+		deferred, releaseErr := s.deferMemoryJob(release, s.Pool, j, err)
+		if releaseErr != nil {
+			slog.WarnContext(release, "记忆整理租约释放失败", "kind", j.kind, "fence", j.fence, "code", "memory_release_failed", "error", releaseErr)
+			return waitRSI(false), errors.Join(err, releaseErr)
+		}
+		return waitRSI(progress || deferred), err
 	}
 	slog.InfoContext(ctx, "夜间记忆整理完成", "scope", j.scope, "kind", j.kind, "generation", j.generation)
 	return waitRSI(true), nil
 }
-func (s *QQStore) memoryJobActive(ctx context.Context, j memoryJob) bool {
+
+func memoryRetryDelay(failures int, cause error) time.Duration {
+	delays := [...]time.Duration{2, 5, 15, 30}
+	var provider retriever.ProviderError
+	if model.Code(cause) == "provider_unavailable" || errors.As(cause, &provider) && provider.Status >= 500 {
+		delays = [...]time.Duration{10, 15, 30, 30}
+	}
+	return delays[min(failures, len(delays)-1)] * time.Minute
+}
+
+// Release and record the retry atomically. A superseded worker may release its
+// own lease but must never delay a newer generation or replace its retry.
+func (s *QQStore) deferMemoryJob(ctx context.Context, q taskQuery, j memoryJob, cause error) (bool, error) {
+	var deferred bool
+	err := q.QueryRow(ctx, `WITH released AS (
+		UPDATE memory_watermarks SET lease_until=NULL,updated_at=now(),
+			retry_at=CASE WHEN generation=$4 THEN now()+make_interval(secs=>$5) ELSE '-infinity' END
+		WHERE source_id=$1 AND scope_key=$2 AND fence=$3 RETURNING generation,retry_at
+	), retry AS (
+		INSERT INTO jobs(kind,owner_kind,owner_id,status,run_after,attempt,max_attempts,fence,dedup_key,memory_key)
+		SELECT 'memory_'||$6,'source',$1,'queued',retry_at,$7,4,$3,$8,$9 FROM released WHERE generation=$4
+		ON CONFLICT(dedup_key) DO UPDATE SET run_after=excluded.run_after,attempt=excluded.attempt,
+			fence=excluded.fence,memory_key=excluded.memory_key
+		RETURNING id
+	) SELECT EXISTS(SELECT FROM retry)`, s.SourceID, j.scope, j.fence, j.generation, memoryRetryDelay(j.failures, cause).Seconds(),
+		j.kind, min(j.failures+1, 4), j.retryKey, j.revision).Scan(&deferred)
+	return deferred, err
+}
+
+func (s *QQStore) memoryJobActive(ctx context.Context, q taskQuery, j memoryJob) bool {
 	var ok bool
-	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM memory_watermarks w
+	err := q.QueryRow(ctx, `SELECT EXISTS(SELECT FROM memory_watermarks w
 		WHERE w.source_id=$1 AND scope_key=$2 AND generation=$3 AND fence=$4 AND lease_until>clock_timestamp()
 		AND NOT EXISTS(SELECT FROM user_memories m LEFT JOIN qq_relations r ON r.source_id=m.source_id AND r.actor_id=m.subject
 			WHERE m.source_id=w.source_id AND m.scope_key=w.scope_key AND m.active AND m.external_allowed AND m.visibility<>'BOT_PUBLIC'
@@ -163,7 +210,7 @@ func (s *QQStore) memoryJobActive(ctx context.Context, j memoryJob) bool {
 }
 
 func (s *QQStore) buildMemory(ctx context.Context, now time.Time, j memoryJob) error {
-	active := func(ctx context.Context) bool { return s.memoryJobActive(ctx, j) }
+	active := func(ctx context.Context) bool { return s.memoryJobActive(ctx, s.Pool, j) }
 	analyze := func(ctx context.Context, kind, input string) (string, error) {
 		if !active(ctx) {
 			return "", context.Canceled
@@ -185,6 +232,7 @@ func (s *QQStore) buildMemory(ctx context.Context, now time.Time, j memoryJob) e
 	var nav compression.Node
 	var edges []compression.Edge
 	var err error
+	var vectorErr error
 	fallback := false
 	if j.kind == "base" {
 		items, err = s.scopeItems(ctx, j, now)
@@ -196,10 +244,15 @@ func (s *QQStore) buildMemory(ctx context.Context, now time.Time, j memoryJob) e
 			if s.Memory.Encoder == nil {
 				fallback = true
 			} else {
-				vectorErr := fillEmbeddings(ctx, items, embed)
+				vectorErr = fillEmbeddings(ctx, items, embed)
 				if vectorErr != nil {
 					if ctx.Err() != nil || !active(ctx) {
 						return context.Canceled
+					}
+					if j.compressed {
+						// This generation already has navigation. Retry only the
+						// missing vectors without republishing the same L3 product.
+						return vectorErr
 					}
 					fallback = true
 				}
@@ -245,7 +298,7 @@ func (s *QQStore) buildMemory(ctx context.Context, now time.Time, j memoryJob) e
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if !s.memoryJobActive(ctx, j) {
+	if !s.memoryJobActive(ctx, tx, j) {
 		return context.Canceled
 	}
 	var generation int64
@@ -349,11 +402,14 @@ func (s *QQStore) buildMemory(ctx context.Context, now time.Time, j memoryJob) e
 		}
 		args = append(args, j.space, reviewAt)
 	}
-	retry := "'-infinity'::timestamptz"
-	if fallback && s.Memory.Encoder != nil {
-		retry = "now()+interval '1 minute'"
+	if _, err = tx.Exec(ctx, "UPDATE memory_watermarks SET "+update+",lease_until=NULL,updated_at=now(),retry_at='-infinity' WHERE source_id=$1 AND scope_key=$2", args...); err != nil {
+		return err
 	}
-	if _, err = tx.Exec(ctx, "UPDATE memory_watermarks SET "+update+",lease_until=NULL,updated_at=now(),retry_at="+retry+" WHERE source_id=$1 AND scope_key=$2", args...); err != nil {
+	if vectorErr != nil {
+		if _, err = s.deferMemoryJob(ctx, tx, j, vectorErr); err != nil {
+			return err
+		}
+	} else if _, err = tx.Exec(ctx, `DELETE FROM jobs WHERE dedup_key=$1`, j.retryKey); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

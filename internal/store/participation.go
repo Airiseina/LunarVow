@@ -61,6 +61,9 @@ func (s *QQStore) adminParticipation(ctx context.Context, tx pgx.Tx, m qq.Messag
 		target := thread
 		if len(words) == 4 && (words[2] == "dm" || words[2] == "group") && qq.ID(words[3]).Positive() {
 			if err := tx.QueryRow(ctx, `SELECT id::text FROM threads WHERE logical_key=$1`, "qq:"+s.Account+":"+words[2]+":"+words[3]).Scan(&target); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return true, s.participationReply(ctx, tx, m, event, thread, "未找到该会话，无法执行停止操作。")
+				}
 				return true, err
 			}
 		} else if len(words) != 2 {

@@ -381,7 +381,7 @@ func stageFewShotFromEval(ctx context.Context, tx pgx.Tx, source string, x rsiSa
 
 // --- Offline Style & Jargon Mining (runs concurrently outside DB transaction) ---
 
-func (s *RSI) MineHumanStyleBatch(ctx context.Context, source string, now time.Time) (advanced bool, batchErr error) {
+func (s *RSI) MineHumanStyleBatch(ctx context.Context, source string) (advanced bool, batchErr error) {
 	if s == nil || s.MineStyle == nil {
 		return false, nil
 	}
@@ -595,56 +595,49 @@ func (s *RSI) primarySource(ctx context.Context) (string, error) {
 
 func (s *RSI) InspectHumanStyle(ctx context.Context) (MoodState, []FewShotRecord, []ExpressionRecord, []JargonRecord, error) {
 	src, err := s.primarySource(ctx)
-	if err != nil {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return DecayMood(MoodState{}, time.Now()), []FewShotRecord{}, []ExpressionRecord{}, []JargonRecord{}, nil
 	}
-	now := time.Now()
 	var mood MoodState
-	if e := s.Pool.QueryRow(ctx, `SELECT label,valence,energy,snark,reason,half_life_minutes,updated_at,coalesce(reason_updated_at,updated_at) FROM bot_mood_state WHERE source_id=$1`, src).
-		Scan(&mood.Label, &mood.Valence, &mood.Energy, &mood.Snark, &mood.Reason, &mood.HalfLifeMinutes, &mood.UpdatedAt, &mood.ReasonUpdatedAt); e != nil {
-		mood = DecayMood(MoodState{}, now)
-	} else {
-		mood = DecayMood(mood, now)
+	if err != nil {
+		return mood, nil, nil, nil, err
 	}
+	err = s.Pool.QueryRow(ctx, `SELECT label,valence,energy,snark,reason,half_life_minutes,updated_at,coalesce(reason_updated_at,updated_at) FROM bot_mood_state WHERE source_id=$1`, src).
+		Scan(&mood.Label, &mood.Valence, &mood.Energy, &mood.Snark, &mood.Reason, &mood.HalfLifeMinutes, &mood.UpdatedAt, &mood.ReasonUpdatedAt)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return mood, nil, nil, nil, err
+	}
+	mood = DecayMood(mood, time.Now())
 
-	fewShots := []FewShotRecord{}
-	if rows, e := s.Pool.Query(ctx, `SELECT id,scope_key,scenario,user_text,bot_reply,source_kind,state,score,use_count,updated_at
+	rows, err := s.Pool.Query(ctx, `SELECT id,scope_key,scenario,user_text,bot_reply,source_kind,state,score,use_count,updated_at
  FROM bot_few_shot_samples WHERE source_id=$1
    AND (source_event_id IS NULL OR NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=source_event_id))
- ORDER BY CASE state WHEN 'staged' THEN 0 WHEN 'active' THEN 1 ELSE 2 END,score DESC,id DESC LIMIT 50`, src); e == nil {
-		for rows.Next() {
-			var r FewShotRecord
-			if rows.Scan(&r.ID, &r.ScopeKey, &r.Scenario, &r.UserText, &r.BotReply, &r.SourceKind, &r.State, &r.Score, &r.UseCount, &r.UpdatedAt) == nil {
-				fewShots = append(fewShots, r)
-			}
-		}
-		rows.Close()
+ ORDER BY CASE state WHEN 'staged' THEN 0 WHEN 'active' THEN 1 ELSE 2 END,score DESC,id DESC LIMIT 50`, src)
+	if err != nil {
+		return mood, nil, nil, nil, err
+	}
+	fewShots, err := pgx.CollectRows(rows, pgx.RowToStructByPos[FewShotRecord])
+	if err != nil {
+		return mood, nil, nil, nil, err
 	}
 
-	expressions := []ExpressionRecord{}
-	if rows, e := s.Pool.Query(ctx, `SELECT id,scope_key,situation,style_note,example,support,state,last_seen_at
- FROM bot_expression_patterns WHERE source_id=$1 ORDER BY CASE state WHEN 'staged' THEN 0 WHEN 'active' THEN 1 ELSE 2 END,support DESC,id DESC LIMIT 50`, src); e == nil {
-		for rows.Next() {
-			var r ExpressionRecord
-			if rows.Scan(&r.ID, &r.ScopeKey, &r.Situation, &r.StyleNote, &r.Example, &r.Support, &r.State, &r.LastSeenAt) == nil {
-				expressions = append(expressions, r)
-			}
-		}
-		rows.Close()
+	rows, err = s.Pool.Query(ctx, `SELECT id,scope_key,situation,style_note,example,support,state,last_seen_at
+ FROM bot_expression_patterns WHERE source_id=$1 ORDER BY CASE state WHEN 'staged' THEN 0 WHEN 'active' THEN 1 ELSE 2 END,support DESC,id DESC LIMIT 50`, src)
+	if err != nil {
+		return mood, nil, nil, nil, err
+	}
+	expressions, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ExpressionRecord])
+	if err != nil {
+		return mood, nil, nil, nil, err
 	}
 
-	jargons := []JargonRecord{}
-	if rows, e := s.Pool.Query(ctx, `SELECT id,coalesce(thread_id::text,''),term,meaning,usage_hint,occurrences,state,last_seen_at
- FROM qq_group_jargon WHERE source_id=$1 ORDER BY CASE state WHEN 'staged' THEN 0 WHEN 'active' THEN 1 ELSE 2 END,occurrences DESC,id DESC LIMIT 50`, src); e == nil {
-		for rows.Next() {
-			var r JargonRecord
-			if rows.Scan(&r.ID, &r.ThreadID, &r.Term, &r.Meaning, &r.UsageHint, &r.Occurrences, &r.State, &r.LastSeenAt) == nil {
-				jargons = append(jargons, r)
-			}
-		}
-		rows.Close()
+	rows, err = s.Pool.Query(ctx, `SELECT id,coalesce(thread_id::text,''),term,meaning,usage_hint,occurrences,state,last_seen_at
+ FROM qq_group_jargon WHERE source_id=$1 ORDER BY CASE state WHEN 'staged' THEN 0 WHEN 'active' THEN 1 ELSE 2 END,occurrences DESC,id DESC LIMIT 50`, src)
+	if err != nil {
+		return mood, nil, nil, nil, err
 	}
-	return mood, fewShots, expressions, jargons, nil
+	jargons, err := pgx.CollectRows(rows, pgx.RowToStructByPos[JargonRecord])
+	return mood, fewShots, expressions, jargons, err
 }
 
 func (s *RSI) UpsertFewShot(ctx context.Context, id int64, scenario, userText, botReply, scopeKey, sourceEventID string, score int, actor string) error {

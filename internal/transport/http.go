@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"lunarvow/internal/app"
+	"lunarvow/internal/gateway/bilicat"
 	"lunarvow/internal/gateway/channel"
 	"lunarvow/internal/pluginhost"
 	"lunarvow/internal/qq"
@@ -130,7 +131,7 @@ func NewHTTP(status app.StatusService, username, password string, log *slog.Logg
 		router.GET(channel.Path, gin.WrapH(options[0].Channel))
 	}
 	if len(options) > 0 && options[0].BiliCat != nil {
-		router.GET("/bilicat/v1/ws", gin.WrapH(options[0].BiliCat))
+		router.GET(bilicat.Path, gin.WrapH(options[0].BiliCat))
 	}
 	if len(options) > 0 && options[0].OneBot != nil {
 		router.GET("/onebot/v11/ws", gin.WrapH(options[0].OneBot))

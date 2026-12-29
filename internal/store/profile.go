@@ -429,6 +429,12 @@ func (s *QQStore) ClaimProfile(ctx context.Context, module string, now time.Time
 	return a, true, tx.Commit(ctx)
 }
 
+// Match profile.PublicQzonePost on stored, normalized actions. Filter before
+// ranking so a private post never displaces the last public one.
+const publicProfileAction = `(a.action<>'send_qzone_msg' OR (
+ coalesce(a.payload->>'ugc_right','') IN ('1','4')
+ AND coalesce(a.payload->'target_uins','[]'::jsonb)='[]'::jsonb))`
+
 // ProfileMaterial reads public inspiration and only the target friend's public
 // memory. No chat history or private_only branch exists in this query.
 func (s *QQStore) ProfileMaterial(ctx context.Context, target string) (m profile.Material, err error) {
@@ -495,6 +501,8 @@ func (s *QQStore) ProfileMaterial(ctx context.Context, target string) (m profile
 	}
 	rows, err = s.Pool.Query(ctx, `SELECT subject,left(fact_key||': '||full_body,600),id,revision FROM memory_fact_contents m WHERE source_id=$1 AND active AND external_allowed AND visibility_level='chat_shareable'
  AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=m.source_event_id)
+ AND NOT EXISTS(SELECT FROM bot_profile_actions a WHERE a.source_id=m.source_id AND m.subject='bot_self'
+ AND starts_with(m.fact_key,'形象与空间:'||a.id::text||':') AND NOT `+publicProfileAction+`)
  AND ((subject='bot_self' AND visibility='BOT_PUBLIC' AND NOT EXISTS(SELECT FROM bot_life_feeds f JOIN bot_feed_deliveries d ON d.feed_id=f.id AND d.source_id=f.source_id AND d.channel_kind='qzone' WHERE f.promoted_memory_id=m.id AND f.source_id=m.source_id)) OR (subject=$2 AND $2<>'' AND visibility IN ('PRIVATE','GROUP_ONLY') AND `+admittedMemoryFact+`
  AND EXISTS(SELECT FROM qq_relations r WHERE r.source_id=$1 AND r.actor_id=$2 AND r.score>=60))) ORDER BY valid_from DESC LIMIT 20`, s.SourceID, target)
 	if err != nil {
@@ -521,7 +529,10 @@ func (s *QQStore) ProfileMaterial(ctx context.Context, target string) (m profile
 	}
 
 	m.CurrentProfile = map[string]json.RawMessage{}
-	history, e := s.Pool.Query(ctx, `SELECT action,payload FROM (SELECT action,payload,row_number() OVER(PARTITION BY action ORDER BY done_at DESC,id DESC) AS n FROM bot_profile_actions WHERE source_id=$1 AND state='done') h WHERE n<=5 ORDER BY action,n`, s.SourceID)
+	history, e := s.Pool.Query(ctx, `SELECT action,payload FROM (
+ SELECT action,payload,row_number() OVER(PARTITION BY action ORDER BY done_at DESC,id DESC) AS n
+ FROM bot_profile_actions a WHERE source_id=$1 AND state='done' AND `+publicProfileAction+`
+ ) h WHERE n<=5 ORDER BY action,n`, s.SourceID)
 	if e != nil {
 		return m, e
 	}
@@ -760,8 +771,7 @@ func (s *QQStore) FinishProfile(ctx context.Context, a profile.Action, state, co
 			return false, err
 		}
 	}
-	if state == "done" && (a.Action == "set_qq_avatar" || a.Action == "set_self_longnick" || a.Action == "send_qzone_msg" || a.Action == "set_qq_profile" || a.Action == "set_qzone_profile") {
-		body := profileMemoryBody(a)
+	if body := profileMemoryBody(a); state == "done" && body != "" {
 		_, err = tx.Exec(ctx, `INSERT INTO user_memories(source_id,subject,fact_key,body,visibility,visibility_level,thread_id,admin_curated,external_allowed,source_event_id,revision,memory_type)
  VALUES($1,'bot_self',$2,$3,'BOT_PUBLIC','chat_shareable',NULL,false,true,NULL,nextval('memory_version_seq'),'episodic')`, s.SourceID, fmt.Sprintf("形象与空间:%d:%s", a.ID, rand.Text()), body)
 		if err != nil {
@@ -805,7 +815,9 @@ func profileMemoryBody(a profile.Action) string {
 		return "我把QQ个性签名改成了：" + p.LongNick
 	case "send_qzone_msg":
 		var p napcat.QzonePostParams
-		_ = json.Unmarshal(a.Params, &p)
+		if json.Unmarshal(a.Params, &p) != nil || !profile.PublicQzonePost(p) {
+			return ""
+		}
 		body := "我发了一条QQ空间说说：" + p.Content
 		if len(p.Images) > 0 {
 			body += "（带了配图）"

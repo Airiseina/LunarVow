@@ -236,10 +236,6 @@ func (l Library) UpdateSticker(ctx context.Context, id int64, tag string, revoke
 	return tx.Commit(ctx)
 }
 
-func stickerPixels(raw []byte) ([]byte, error) {
-	return stickerPixelsContext(context.Background(), raw)
-}
-
 func stickerPixelsContext(ctx context.Context, raw []byte) ([]byte, error) {
 	if len(raw) == 0 || len(raw) > MaxStickerBytes {
 		return nil, ErrSticker

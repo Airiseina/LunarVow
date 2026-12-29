@@ -56,7 +56,7 @@ func TestBilibiliShareMessage(t *testing.T) {
 	if got := BilibiliShareMessage(VideoRef{}, "标题", "推荐"); got != "" {
 		t.Fatal(got)
 	}
-	if got := videoShare(v, "标题", "").Text(); got != "标题\n看看这个～\n"+url {
+	if got := videoShare(v, qq.VideoCard{Title: "标题"}, "").Text(); got != "标题\n看看这个～\n"+url {
 		t.Fatal(got)
 	}
 }
@@ -135,7 +135,7 @@ func TestQQVideoTurn(t *testing.T) {
 	db.b.VideoForwardTarget = "client"
 	db.b.ExternalUserID = "peer"
 	f.state.LastConsumedSeq = new("42")
-	turn.VideoReply = `{"note":" 推荐！ "}`
+	turn.VideoReply = `{"kind":"video_forward","note":" 推荐！ "}`
 	got := r.ForwardFromQQ(t.Context(), turn, nil, true)
 	var payload dmPayload
 	if f.action.Operation != "send_dm_video" || json.Unmarshal(f.action.Payload, &payload) != nil || payload.Text != "推荐！" || !payload.AllowReplied || payload.ReplyTo.Seq != "42" {

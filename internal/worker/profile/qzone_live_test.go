@@ -23,7 +23,7 @@ func TestQzoneGlobalMissFallsBackWithoutOpeningCircuit(t *testing.T) {
 		}
 		calls++
 		if p["target_uin"] == "60" {
-			code := 403
+			code := 1200 // Ordinary per-friend failure, without a risk signal.
 			return napcat.Response{Status: "failed", Retcode: &code}, nil
 		}
 		return okResponse(`{"data":{"msglist":[{"cellid":"real-tid","text":"通关了","abstime":"1800000000"}]}}`), nil
@@ -35,6 +35,55 @@ func TestQzoneGlobalMissFallsBackWithoutOpeningCircuit(t *testing.T) {
 		t.Fatal(r.feeds, r.finished)
 	}
 }
+
+func TestQzoneFriendFetchRiskStopsAndTripsOnlyQzone(t *testing.T) {
+	for _, tc := range []struct {
+		code          int
+		wording, want string
+	}{
+		{429, "", "napcat_risk_429"},
+		{403, "", "napcat_risk_403"},
+		{1200, "操作频繁", "napcat_risk_1200"},
+	} {
+		r := newRepo()
+		r.familiar = []string{"60", "61"}
+		calls, alerts := 0, 0
+		w := Worker{Repo: r, Client: fixtureClient{friends: r.familiar, send: func(_ context.Context, action string, _ map[string]any) (napcat.Response, error) {
+			if action == "get_qzone_feeds" {
+				return okResponse(`{"feeds":[]}`), nil
+			}
+			if action != "get_qzone_msg_list" {
+				t.Fatal(action)
+			}
+			calls++
+			return napcat.Response{Status: "failed", Retcode: &tc.code, Wording: tc.wording}, nil
+		}}, Notify: func(context.Context, string) error { alerts++; return nil }}
+		err := w.execute(t.Context(), Action{ID: 1, Module: "qzone", Action: "get_qzone_feeds", Params: json.RawMessage(`{}`)})
+		if err != nil || calls != 1 || alerts != 1 || r.states[1] != "failed" || r.codes[1] != tc.want || !r.open["qzone"] || r.open["profile"] {
+			t.Fatal(err, calls, alerts, r.states, r.codes, r.open)
+		}
+	}
+}
+
+func TestPrivatePostDraftAndRecipientsStayOutOfDecision(t *testing.T) {
+	r := newRepo()
+	w := Worker{Repo: r, Decide: func(_ context.Context, action string, params json.RawMessage, _ Material) (Decision, error) {
+		if strings.Contains(string(params), "DRAFT") || strings.Contains(string(params), "61234") {
+			t.Fatal("restricted draft or recipients entered the model request")
+		}
+		return Decision{Action: action, Params: json.RawMessage(`{"content":"新文案","ugc_right":1}`)}, nil
+	}, Client: fixtureClient{send: func(_ context.Context, _ string, p map[string]any) (napcat.Response, error) {
+		if p["ugc_right"] != float64(16) || p["target_uins"].([]any)[0] != "61234" || p["content"] != "新文案" {
+			t.Fatal("caller visibility or generated text lost")
+		}
+		return okResponse(`{}`), nil
+	}}}
+	a := Action{ID: 1, Module: "qzone", Mode: "ai", Action: "send_qzone_msg", Params: json.RawMessage(`{"content":"DRAFT","ugc_right":16,"target_uins":["61234"]}`)}
+	if err := w.execute(t.Context(), a); err != nil || r.states[1] != "done" {
+		t.Fatal(err, r.states)
+	}
+}
+
 func TestAILikeWithoutParamsStillBindsActualPost(t *testing.T) {
 	for _, action := range []string{"qzone_interact", "like_qzone"} {
 		for _, params := range []json.RawMessage{nil, json.RawMessage(`null`)} {

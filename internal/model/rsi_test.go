@@ -81,7 +81,7 @@ func TestOptionalCriticLegacyBindings(t *testing.T) {
 		defaults := Uniform(Target{"fixture", "chat", ""})
 		defaults["critic"] = Target{"fixture", "judge", ""}
 		g := New(l, nil, defaults, map[string]bool{"fixture": true})
-		if !g.Validate(b) {
+		if !g.ValidateContext(t.Context(), b) {
 			t.Fatal("legacy rejected")
 		}
 		r, err := g.Active(context.Background())
@@ -207,7 +207,7 @@ func TestStyleAppliesAtChatStartWithoutCancellingInFlight(t *testing.T) {
 	}), Uniform(Target{"fixture", "chat", ""}), map[string]bool{"fixture": true})
 	g.Styles = styleSourceFunc(func(context.Context) (Style, error) { return Style{version, "简短自然"}, nil })
 	text, err := g.Chat(context.Background(), "", nil, func(context.Context) bool { return true })
-	if err != nil || text != "好呀" || l.calls[0].Personality != PersonalityVersion+"+rsi:7" {
+	if err != nil || text != "好呀" || l.calls[0].Personality != prompt.DefaultVersion+"+rsi:7" {
 		t.Fatal(text, l.calls, err)
 	}
 }

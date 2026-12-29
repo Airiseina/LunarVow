@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"lunarvow/internal/memory"
+	"lunarvow/internal/model"
 )
 
 type NightMemory interface {
@@ -28,9 +29,11 @@ func runNightLoop(ctx context.Context, run func(context.Context, time.Time) (boo
 			progress, err := run(work, now)
 			stop()
 			if err != nil && ctx.Err() == nil {
-				log.Warn(warnMsg, "code", warnCode, "reason", err.Error())
+				log.Warn(warnMsg, "code", warnCode, "reason", model.Code(err))
 			}
-			if err == nil && progress {
+			// A persisted per-scope retry is progress too. Keep draining ready
+			// work without waiting a full minute behind the failed scope.
+			if progress {
 				next = 250 * time.Millisecond
 			}
 		} else {

@@ -96,10 +96,6 @@ func (s *QQStore) knownChatSticker(ctx context.Context, thread, key, hash string
 	return known, tags, err
 }
 
-func ChatImageData(raw []byte) (string, error) {
-	return PrepareChatVisionImage(context.Background(), raw)
-}
-
 // Text attachments stay in this turn and are never imported into the knowledge library.
 func (s *QQStore) ChatFiles(ctx context.Context, t *Turn) ([]ChatImage, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT e.id::text,q.segments,q.text_body FROM events e JOIN qq_messages q ON q.event_id=e.id WHERE e.source_id=$1 AND e.thread_id=$2 AND e.actor_id=$3 AND e.seq BETWEEN (SELECT seq FROM events WHERE id=$4) AND $5 AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id) ORDER BY e.seq`, s.SourceID, t.Thread, t.Message.Actor, t.Event, t.Watermark)

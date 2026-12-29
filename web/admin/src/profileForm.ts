@@ -7,6 +7,11 @@ export const profileActions = [
 export const profileTestActions=[...profileActions,['qzone_interact','AI 自主互动','browse_enabled','qzone']] as const
 export function defaultProfileForm() {return {avatar:'',content:'',visibility:64,links:'',images:[] as string[],longNick:'',wording:'',faceID:'14',faceType:'1',nickname:'',sex:0,spaceName:'',description:'',page:1,count:10,uin:'',tid:'',abstime:0,comment:''}}
 export type ProfileForm = ReturnType<typeof defaultProfileForm>
+export function profileRequest(action: string, form: ProfileForm, mode: 'direct' | 'ai', override: string) {
+  const params = override.trim() ? JSON.parse(override) : profileParams(action, form, mode)
+  return { action, mode, ...(params ? { params } : {}) }
+}
+
 export function profileParams(action:string,f:ProfileForm,mode:'direct'|'ai'='direct'):Record<string,unknown>|undefined {
   if(mode==='ai') {
     if(['like_qzone','comment_qzone','qzone_interact'].includes(action))return {target_uin:f.uin.trim(),tid:f.tid.trim(),abstime:f.abstime}

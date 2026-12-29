@@ -47,7 +47,7 @@ func (s *QQStore) dispatch(ctx context.Context, tx pgx.Tx, m qq.Message, event, 
 				if err := assign(ctx, tx, event, m.Actor, "chat", 0); err != nil {
 					return err
 				}
-				return s.acceptChat(ctx, tx, m, event, thread)
+				return s.acceptChat(ctx, tx, event)
 			}
 		}
 		return nil
@@ -71,7 +71,7 @@ func (s *QQStore) dispatch(ctx context.Context, tx pgx.Tx, m qq.Message, event, 
 		if err := assign(ctx, tx, event, m.Actor, "chat", 0); err != nil {
 			return err
 		}
-		return s.acceptChat(ctx, tx, m, event, thread)
+		return s.acceptChat(ctx, tx, event)
 	}
 	if err := assign(ctx, tx, event, m.Actor, "router", 0); err != nil {
 		return err

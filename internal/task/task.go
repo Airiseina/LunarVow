@@ -79,7 +79,7 @@ func MayNeedLookup(text string) bool {
 	return false
 }
 
-func ValidateDecision(raw string) (Decision, bool) {
+func ValidateDecision(raw string, allowFeed, external bool) (Decision, bool) {
 	object, err := jsonobject.Extract(raw)
 	if err != nil {
 		return Decision{}, false
@@ -101,7 +101,7 @@ func ValidateDecision(raw string) (Decision, bool) {
 			return Decision{}, false
 		}
 		seen[name] = true
-		if name != "kind" && name != "query" {
+		if name != "kind" && name != "query" && name != "feed" {
 			var extra json.RawMessage
 			if d.Decode(&extra) != nil {
 				return Decision{}, false
@@ -115,12 +115,20 @@ func ValidateDecision(raw string) (Decision, bool) {
 		switch name {
 		case "kind":
 			out.Kind = value
+		case "feed":
+			out.Feed = value
 		case "query":
 			out.Query = value
 		}
 	}
 	if end, err := d.Token(); err != nil || end != json.Delim('}') || d.Decode(new(any)) != io.EOF {
 		return Decision{}, false
+	}
+	if out.Kind == "video_feed" && allowFeed && (out.Feed == "popular" || out.Feed == "recommend") {
+		return Decision{Kind: out.Kind, Feed: out.Feed}, true
+	}
+	if out.Kind == "video_forward" && external {
+		return Decision{Kind: out.Kind}, true
 	}
 	if out.Kind == "chat" && out.Query == "" {
 		return out, true

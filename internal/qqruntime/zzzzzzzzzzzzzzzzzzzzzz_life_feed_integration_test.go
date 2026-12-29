@@ -197,6 +197,7 @@ func TestPluginV21LifeFeedMemoryRecallAndCompression(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
+		f.sql(`UPDATE bot_life_feeds SET lease_until=now()-interval '1 second' WHERE id=$1`, claimed.ID)
 		if _, e := scheduler.ProcessLifeFeed(f.ctx, repo, func(context.Context, string, []string) (string, error) { return "", errors.New("fake failure") }); e == nil {
 			t.Fatal("failure lost")
 		}

@@ -2,8 +2,10 @@ package memory
 
 import (
 	"encoding/json"
-	"lunarvow/internal/jsonobject"
+	"regexp"
 	"strings"
+
+	"lunarvow/internal/jsonobject"
 )
 
 type Statement struct {
@@ -127,6 +129,12 @@ func ParseDecision(raw string, in Input) (Decision, error) {
 	if d.Private || PrivateRequest(in.Text) {
 		d.Visibility = "private_only"
 		d.Private = true
+	} else if d.Visibility == "chat_shareable" && ambiguousShare(in.Text) {
+		if d.Action == "set_visibility" {
+			d.Action, d.MemoryID, d.Key, d.Visibility = "none", 0, "", ""
+		} else {
+			d.Visibility = "private_only"
+		}
 	}
 	if HardSensitive(d.Key + "=" + d.Value) {
 		d.Visibility = "private_only"
@@ -134,13 +142,37 @@ func ParseDecision(raw string, in Input) (Decision, error) {
 	return d, nil
 }
 
+// Keep negation attached to the disclosure verb. A negative preference such
+// as “我不喜欢辣” says nothing about permission to discuss it.
+const disclosure = `(?:(?:在|往|到)?群里[说提讲聊]|告诉别人|[跟和对向]别人[说提讲聊])`
+
+var (
+	refusal    = regexp.MustCompile(`[不别莫休没勿](?:要|能|可|准|许|想|希望|允许|让|有)?(?:让)?你?(?:可以)?再?` + disclosure)
+	permission = regexp.MustCompile(`可以` + disclosure + `|` + disclosure + `(?:这个|了)?也(?:可以|没事|没关系|没有关系)`)
+)
+
 func PrivateRequest(text string) bool {
-	return hasAny(text, "替我保密", "帮我保密", "这事保密", "别往群里说", "别在群里说", "不要在群里说",
-		"别在群里提", "不要在群里提", "不要告诉别人", "别告诉别人", "别跟别人讲", "不要跟别人讲", "只在私聊提")
+	text = strings.Join(strings.Fields(text), "")
+	return hasAny(text, "替我保密", "帮我保密", "这事保密", "只在私聊提") || refusal.MatchString(text)
 }
+
+// Only veto ambiguous uses of the local permission phrases. Other wording
+// remains available to the semantic extractor with the conversation context.
+func ambiguousShare(text string) bool {
+	text = strings.Join(strings.Fields(text), "")
+	at := permission.FindStringIndex(text)
+	if at == nil {
+		return false
+	}
+	before, after := text[:at[0]], text[at[1]:]
+	return strings.ContainsAny(text, "？?") ||
+		strings.ContainsAny(after, "”’」』\"'") ||
+		hasAny(before, "他说", "她说", "别人说", "有人说", "你说", "听说", "没说", "没说过", "不是说", "如果", "假如", "要是", "是否", "能否") ||
+		hasAny(after, "吗", "么", "但我不", "我不想", "我没同意", "还是算了")
+}
+
 func ShareRequest(text string) bool {
-	return hasAny(text, "跟别人讲了也没有关系", "跟别人讲也没关系", "群里聊这个也没事", "群里聊也没事",
-		"在群里提也可以", "可以在群里提", "也可以在群里提", "可以告诉别人", "可以跟别人说", "在群里聊也可以")
+	return !PrivateRequest(text) && permission.MatchString(strings.Join(strings.Fields(text), "")) && !ambiguousShare(text)
 }
 func hasAny(text string, phrases ...string) bool {
 	for _, phrase := range phrases {
@@ -154,29 +186,24 @@ func hasAny(text string, phrases ...string) bool {
 // LocalDecision handles common conversational requests when no remote analyzer
 // is available. The remote analyzer receives the same bounded context.
 func LocalDecision(in Input) Decision {
-	if intent, ok := Parse(in.Text); ok && (intent.Kind == "forget" || intent.Kind == "private" || intent.Kind == "resume") {
-		action, visibility := "forget", ""
-		if intent.Kind != "forget" {
-			action, visibility = "set_visibility", "private_only"
-			if intent.Kind == "resume" {
-				visibility = "chat_shareable"
-			}
-		}
+	if intent, ok := Parse(in.Text); ok && intent.Kind == "forget" {
 		for _, fact := range in.Facts {
 			if fact.Key == intent.Key {
-				return Decision{Action: action, MemoryID: fact.ID, Key: fact.Key, Visibility: visibility, Private: intent.Kind == "private"}
+				return Decision{Action: "forget", MemoryID: fact.ID, Key: fact.Key}
 			}
 		}
-		if intent.Kind == "forget" && intent.Key != "" {
+		if intent.Key != "" {
 			return Decision{Action: "forget", Key: intent.Key}
 		}
 		return Decision{Action: "none"}
 	}
-	level := ""
-	if PrivateRequest(in.Text) {
-		level = "private_only"
-	} else if ShareRequest(in.Text) {
-		level = "chat_shareable"
+	private := PrivateRequest(in.Text)
+	forget := hasAny(in.Text, "忘掉", "忘了这", "别再记着", "不要再记")
+	if !private && !forget && ShareRequest(in.Text) {
+		return localShareDecision(in)
+	}
+	if !private && !forget && ambiguousShare(in.Text) {
+		return Decision{Action: "none"}
 	}
 	n, keep := LocalNote(in.Text, "")
 	if !keep {
@@ -195,8 +222,8 @@ func LocalDecision(in Input) Decision {
 			n, keep = Describe(key, fact, ""), true
 		}
 	}
-	if keep && !ShareRequest(in.Text) {
-		if PrivateRequest(in.Text) {
+	if keep && !forget {
+		if private {
 			for _, fact := range in.Facts {
 				if fact.Key == n.Key && fact.Body != "" && strings.Contains(n.Body, fact.Body) {
 					return Decision{Action: "set_visibility", MemoryID: fact.ID, Key: fact.Key, Visibility: "private_only", Private: true}
@@ -204,16 +231,16 @@ func LocalDecision(in Input) Decision {
 			}
 		}
 		visibility := "private_only"
-		if n.Public && !PrivateRequest(in.Text) {
+		if n.Public && !private {
 			visibility = "chat_shareable"
 		}
-		return Decision{Action: "upsert", Key: n.Key, Value: n.Body, Visibility: visibility, Private: PrivateRequest(in.Text)}
+		return Decision{Action: "upsert", Key: n.Key, Value: n.Body, Visibility: visibility, Private: private}
 	}
-	action := "set_visibility"
-	if hasAny(in.Text, "忘掉", "忘了这", "别再记着", "不要再记") {
+	action, level := "set_visibility", "private_only"
+	if forget {
 		action = "forget"
-	}
-	if level == "" && action != "forget" {
+		level = ""
+	} else if !private {
 		return Decision{Action: "none"}
 	}
 	var candidates []Fact
@@ -239,6 +266,37 @@ func LocalDecision(in Input) Decision {
 				return prior
 			}
 		}
+	}
+	return Decision{Action: "none"}
+}
+
+// Only a named fact or a concrete new statement can be shared offline. Bare
+// references (“这个”) and ties need the semantic extractor to resolve them.
+func localShareDecision(in Input) Decision {
+	target := permission.ReplaceAllString(strings.Join(strings.Fields(in.Text), ""), "")
+	target = strings.Trim(target, "，,。！! ")
+	target = strings.TrimSuffix(target, "这个")
+	target = strings.Trim(target, "，,。！! ")
+	n, stated := LocalNote(target, "")
+	query := strings.NewReplacer("我的", "", "这个", "", "那件事", "", "这件事", "", "刚刚", "", "刚才", "", "聊的", "").Replace(target)
+	if stated {
+		query = n.Body
+	}
+	var candidates []Fact
+	for _, f := range in.Facts {
+		// “领养了一只猫” and “养猫” refer to the same topic.
+		body := strings.ReplaceAll(f.Body, "养了一只", "养")
+		candidates = append(candidates, Fact{ID: f.ID, Key: f.Key, Body: body})
+	}
+	ranked := Rank(query, candidates, 2)
+	if len(ranked) == 1 {
+		f := ranked[0]
+		if f.ID > 0 && !HardSensitive(f.Key+"="+f.Body) {
+			return Decision{Action: "set_visibility", MemoryID: f.ID, Key: f.Key, Visibility: "chat_shareable"}
+		}
+	}
+	if len(ranked) == 0 && stated && !HardSensitive(n.Key+"="+n.Body) {
+		return Decision{Action: "upsert", Key: n.Key, Value: n.Body, Visibility: "chat_shareable"}
 	}
 	return Decision{Action: "none"}
 }

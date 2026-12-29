@@ -208,6 +208,11 @@ type Repository interface {
 	FinishProfile(context.Context, Action, string, string, bool, time.Time) (bool, error)
 }
 
+// Only unrestricted public and all-friends posts may enter public context.
+func PublicQzonePost(p napcat.QzonePostParams) bool {
+	return (p.UGCRight == 1 || p.UGCRight == 4) && len(p.TargetUins) == 0
+}
+
 // Normalize restricts the wire surface to documented native parameters. It is
 // shared by admin, plugin and model results, so none can bypass the cloud gate.
 func Normalize(r Request) (Request, error) {

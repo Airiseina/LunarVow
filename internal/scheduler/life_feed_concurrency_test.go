@@ -73,7 +73,10 @@ func TestRunLifeFeedConcurrentlyDrainsPersistentQueue(t *testing.T) {
 		return `{"interest_score":7,"summary":"public"}`, nil
 	}
 	stopped := make(chan struct{})
-	go func() { RunLifeFeed(ctx, q, summarize, slog.New(slog.NewTextHandler(io.Discard, nil))); close(stopped) }()
+	go func() {
+		RunLifeFeedConcurrent(ctx, q, summarize, slog.New(slog.NewTextHandler(io.Discard, nil)), 5)
+		close(stopped)
+	}()
 	for range 5 {
 		select {
 		case <-started:

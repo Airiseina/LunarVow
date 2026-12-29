@@ -158,7 +158,9 @@ func (s *RSI) Inspect(ctx context.Context) (RSIPage, error) {
 	}
 	p.NightQuota = 20
 	todayCST := time.Now().In(time.FixedZone("CST", 8*3600)).Format("2006-01-02")
-	_ = s.Pool.QueryRow(ctx, `SELECT coalesce(max(CASE WHEN night=$1::date THEN used ELSE 0 END),0) FROM rsi_watermarks`, todayCST).Scan(&p.NightUsed)
+	if err = s.Pool.QueryRow(ctx, `SELECT coalesce(max(CASE WHEN night=$1::date THEN used ELSE 0 END),0) FROM rsi_watermarks`, todayCST).Scan(&p.NightUsed); err != nil {
+		return p, err
+	}
 	if s.CheckModel != nil {
 		if check := s.CheckModel(ctx); check != nil {
 			p.LastError = check.Error()
@@ -215,8 +217,8 @@ func (s *RSI) Inspect(ctx context.Context) (RSIPage, error) {
 	if err = rows.Err(); err != nil {
 		return p, err
 	}
-	p.Mood, p.FewShots, p.Expressions, p.Jargons, _ = s.InspectHumanStyle(ctx)
-	return p, nil
+	p.Mood, p.FewShots, p.Expressions, p.Jargons, err = s.InspectHumanStyle(ctx)
+	return p, err
 }
 
 // The settings row serializes style publications only; it is never read by the
@@ -507,7 +509,7 @@ func (s *RSI) RunBatch(ctx context.Context, source string, now time.Time, ignore
 			return false, err
 		}
 		genOK, genErr := s.generalize(ctx, source, now)
-		mineOK, mineErr := s.MineHumanStyleBatch(ctx, source, now)
+		mineOK, mineErr := s.MineHumanStyleBatch(ctx, source)
 		if genErr != nil {
 			return genOK || mineOK, genErr
 		}
@@ -589,7 +591,7 @@ func (s *RSI) RunBatch(ctx context.Context, source string, now time.Time, ignore
 		return false, err
 	}
 	_, genErr := s.generalize(ctx, source, now)
-	_, mineErr := s.MineHumanStyleBatch(ctx, source, now)
+	_, mineErr := s.MineHumanStyleBatch(ctx, source)
 	if genErr != nil {
 		return true, genErr
 	}

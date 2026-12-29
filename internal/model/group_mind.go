@@ -11,7 +11,6 @@ import (
 
 type GroupDecision struct {
 	Thought     string `json:"inner_thought"`
-	Scene       string `json:"scene_type"`
 	Willingness int    `json:"willingness"`
 	Action      string `json:"action"`
 	Target      int    `json:"target_msg_index"`
@@ -58,7 +57,7 @@ func (g *Gateway) groupJudge(ctx context.Context, op, system, body string, image
 	return result.Text, err
 }
 func (g *Gateway) GroupMind(ctx context.Context, body string, images []string) (GroupDecision, error) {
-	raw, err := g.groupJudge(ctx, "chat.group_mind", `从群友视角观察语境和图片，判断此刻有没有值得自然接的话，不写成品。熟人、兴趣、接梗或求助可积极些，别人互聊、已有答案、话题结束、自己话多或冷场则克制。只选标有候选的消息编号。简记现场依据和下一轮该留意什么，不复述原文。只输出 JSON {"inner_thought":"一句判断依据","scene_type":"场景","willingness":0,"action":"stay_silent","target_msg_index":0,"reply_angle":"","sticker_intent":"","next_watch_note":""}。意愿0到100，动作可选 reply_message 引用、chime_in_group 随口插话、sticker_only 仅表情、poke_and_reply 戳一下并回复、stay_silent 旁观。`, body, images, 18*time.Second)
+	raw, err := g.groupJudge(ctx, "chat.group_mind", `从群友视角观察语境和图片，判断此刻有没有值得自然接的话，不写成品。熟人、兴趣、接梗或求助可积极些，别人互聊、已有答案、话题结束、自己话多或冷场则克制。只选标有候选的消息编号。简记现场依据和下一轮该留意什么，不复述原文。只输出 JSON {"inner_thought":"一句判断依据","willingness":0,"action":"stay_silent","target_msg_index":0,"reply_angle":"","sticker_intent":"","next_watch_note":""}。意愿0到100，动作可选 reply_message 引用、chime_in_group 随口插话、sticker_only 仅表情、poke_and_reply 戳一下并回复、stay_silent 旁观。`, body, images, 18*time.Second)
 	if err != nil {
 		return GroupDecision{}, err
 	}

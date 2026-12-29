@@ -189,7 +189,7 @@ func TestReminderAtSurvivesBubbleSplitting(t *testing.T) {
 }
 
 func TestVideoShareDelivery(t *testing.T) {
-	v := qq.VideoShare{Title: "视频", Note: "看看", URL: "https://www.bilibili.com/video/BV1234567890?p=2"}
+	v := qq.VideoShare{Title: "视频", PicURL: "https://img.example/cover.jpg", Note: "看看", URL: "https://www.bilibili.com/video/BV1234567890?p=2"}
 	d := &store.QQDelivery{ActionID: "01234567-0123-0123-0123-012345678901", Operation: "send_private_msg", Text: v.Text()}
 	_, params := qq.TextReply(qq.Message{Kind: "dm", Actor: "123"}, v.Text())
 	params["qq_video"] = v.ArkParams()
@@ -201,7 +201,7 @@ func TestVideoShareDelivery(t *testing.T) {
 			zero, failed := 0, 1
 			send := func(ctx context.Context, op string, p map[string]any, echo string) (napcat.Response, bool, error) {
 				if op == "get_mini_app_ark" {
-					if echo != "" || p["jumpUrl"] != "pages/video/video?bvid=BV1234567890&p=2" || p["webUrl"] != v.URL || p["type"] != "bili" {
+					if echo != "" || p["jumpUrl"] != "pages/video/video?bvid=BV1234567890&p=2" || p["webUrl"] != v.URL || p["type"] != "bili" || p["picUrl"] != v.PicURL {
 						t.Fatal(p)
 					}
 					data := `{"data":{"app":"com.tencent.miniapp_01","meta":{}}}`
@@ -213,7 +213,7 @@ func TestVideoShareDelivery(t *testing.T) {
 					}
 					return napcat.Response{Status: "ok", Retcode: &zero, Data: json.RawMessage(data)}, true, nil
 				}
-				if id, part, ok := parseActionEcho(echo); !ok || part || id != d.ActionID || p["qq_video"] != nil || op != d.Operation {
+				if id, part, ok := parseActionEcho(echo); !ok || part != (p["message"].([]qq.Segment)[0].Type == "json") || id != d.ActionID || p["qq_video"] != nil || op != d.Operation {
 					t.Fatal(echo, p)
 				}
 				segs := p["message"].([]qq.Segment)

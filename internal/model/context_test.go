@@ -90,12 +90,12 @@ func TestNamedVisionAndNaturalExtraction(t *testing.T) {
 	g := New(l, TRPC{Client: server.Client(), Providers: map[string]Provider{"notes": {server.URL, "notes-key"}, "pictures": {server.URL, "vision-key"}}}, defaults, map[string]bool{"notes": true, "pictures": true})
 	ctx := context.Background()
 	allowed := func(context.Context) bool { return true }
-	if !g.Validate(legacy) {
+	if !g.ValidateContext(ctx, legacy) {
 		t.Fatal("existing four-role revision rejected")
 	}
-	n, keep, err := g.ExtractNote(ctx, "event", statement, allowed)
-	if err != nil || !keep || !n.Public || n.Body != "周末常玩黑神话悟空" {
-		t.Fatal("remote classifier", n, keep, err)
+	n, err := g.AnalyzeMemory(ctx, "event", memory.Input{Text: statement}, allowed)
+	if err != nil || n.Action != "upsert" || n.Visibility != "chat_shareable" || n.Value != "周末常玩黑神话悟空" {
+		t.Fatal("remote classifier", n, err)
 	}
 	label, err := g.StickerTag(ctx, "data:image/png;base64,c3ludGhldGlj", allowed)
 	if err != nil || !strings.Contains(label, `"is_meme":true`) || len(l.calls) != 2 || l.calls[0].Purpose != "memory" || l.calls[1].Target.Provider != "pictures" {
@@ -104,8 +104,8 @@ func TestNamedVisionAndNaturalExtraction(t *testing.T) {
 	if _, modified := legacy["vision"]; modified {
 		t.Fatal("fallback mutated a published revision")
 	}
-	_, keep, err = g.ExtractNote(ctx, "private", "仅本地记住："+statement, allowed)
-	if !keep || err != nil || len(l.calls) != 3 {
+	n, err = g.AnalyzeMemory(ctx, "private", memory.Input{Text: "仅本地记住：" + statement}, allowed)
+	if n.Action != "upsert" || err != nil || len(l.calls) != 3 {
 		t.Fatal("former local-only prefix bypassed ordinary analysis")
 	}
 }

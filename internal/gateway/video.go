@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"lunarvow/internal/model"
@@ -29,45 +30,61 @@ func bounded(s string, n int) string { r := []rune(s); return string(r[:min(n, l
 
 // VideoContext is synchronous. All references share a single turn budget.
 func VideoContext(ctx context.Context, inspector VideoInspector, models VideoSummarizer, refs []qq.VideoCard) string {
-	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
-	var parts []string
-	for i, v := range refs {
-		if v.URL == "" {
-			v.URL = VideoURL(VideoRef{AID: v.AID, BVID: v.BVID})
-		}
-		ev := model.VideoEvidence{Title: v.Title, Author: v.Author, BVID: v.BVID, CanonicalURL: v.URL}
-		summary := model.FallbackVideoSummary(ev)
-		// Inspect the first share only. Other shares retain their canonical metadata.
-		if i == 0 && inspector != nil && ctx.Err() == nil {
-			inspect, stop := context.WithTimeout(ctx, 6*time.Second)
-			// bilicat.v1 requires exactly one selector, even when a card
-			// includes a canonical URL alongside its video ID.
-			ref := videoSelector(v)
-			evidence, err := inspector.InspectVideo(inspect, ref)
-			stop()
-			if err == nil || evidence.OfficialSummary != "" || evidence.Video.Title != "" {
-				summarizer := models
-				if err != nil {
-					evidence.Partial = true
-					summarizer = nil
-				}
-				summary, _, _ = summarizeEvidence(ctx, summarizer, ev, evidence)
-			}
-		}
-		if summary != v.URL {
-			summary = strings.TrimSpace(summary + " " + v.URL)
-		}
-		parts = append(parts, summary)
-	}
-	if len(parts) == 0 {
+	refs = qq.ExtractBilibiliVideoRefs(qq.Message{VideoCards: refs})
+	if len(refs) == 0 {
 		return ""
 	}
+	ctx, cancel := context.WithTimeout(ctx, 14*time.Second)
+	defer cancel()
+	// Give all lookups a slot before spending the remaining budget on digests.
+	// Parallel work writes by index, preserving the order of the original cards.
+	parallel := func(work func(int)) {
+		queue := make(chan int, len(refs))
+		for i := range refs {
+			queue <- i
+		}
+		close(queue)
+		var wg sync.WaitGroup
+		for range min(len(refs), 2) {
+			wg.Go(func() {
+				for i := range queue {
+					work(i)
+				}
+			})
+		}
+		wg.Wait()
+	}
+	results := make([]InspectEvidence, len(refs))
+	if inspector != nil {
+		parallel(func(i int) {
+			if ctx.Err() != nil {
+				return
+			}
+			call, stop := context.WithTimeout(ctx, 8*time.Second)
+			defer stop()
+			ev, err := inspector.InspectVideo(call, videoSelector(refs[i]))
+			ev.Partial = ev.Partial || err != nil
+			results[i] = ev
+		})
+	}
+	parts := make([]string, len(refs))
+	parallel(func(i int) {
+		v := refs[i]
+		ref := videoSelector(v)
+		ref = ResolvedVideo(ref, results[i].Video)
+		link := VideoURL(ref)
+		ev := model.VideoEvidence{Title: v.Title, Author: v.Author, BVID: v.BVID, CanonicalURL: link}
+		summary, _, _ := summarizeEvidence(ctx, models, ev, results[i])
+		if link != "" && !strings.Contains(summary, link) {
+			summary = strings.TrimSpace(summary + " " + link)
+		}
+		parts[i] = summary
+	})
 	return prompt.Block("video_share", "bilibili", "untrusted", strings.Join(parts, "\n"))
 }
 
 func SummarizeInspectEvidence(ctx context.Context, models VideoSummarizer, ref VideoRef, evidence InspectEvidence) (string, bool, error) {
-	return summarizeEvidence(ctx, models, model.VideoEvidence{BVID: ref.BVID, CanonicalURL: ref.URL}, evidence)
+	return summarizeEvidence(ctx, models, model.VideoEvidence{BVID: ref.BVID, CanonicalURL: VideoURL(ResolvedVideo(ref, evidence.Video))}, evidence)
 }
 
 func summarizeEvidence(ctx context.Context, models VideoSummarizer, ev model.VideoEvidence, evidence InspectEvidence) (string, bool, error) {
@@ -88,19 +105,35 @@ func summarizeEvidence(ctx context.Context, models VideoSummarizer, ev model.Vid
 	}
 	ev.Partial = evidence.Partial
 	ev.DurationMS = evidence.Video.DurationMS
+	ev.Description = bounded(strings.TrimSpace(evidence.Video.Description), 600)
 	ev.OfficialSummary = bounded(evidence.OfficialSummary, 2000)
 	for _, o := range evidence.Outline[:min(len(evidence.Outline), 20)] {
-		ev.OfficialOutline = append(ev.OfficialOutline, bounded(o.Title, 150))
+		var items []string
+		if title := strings.TrimSpace(o.Title); title != "" {
+			items = append(items, bounded(title, 150))
+		}
+		for _, part := range o.PartOutline[:min(len(o.PartOutline), 8)] {
+			if item := strings.TrimSpace(part.Content); item != "" {
+				items = append(items, bounded(item, 120))
+			}
+		}
+		if len(items) > 0 {
+			ev.OfficialOutline = append(ev.OfficialOutline, bounded(strings.Join(items, " / "), 300))
+		}
 	}
 	ev.SubtitleExcerpt = extractSubtitleExcerpt(evidence.SubtitleLines, 1000)
 	for _, c := range selectedComments(evidence) {
 		ev.Comments = append(ev.Comments, formatComment(c, 180))
 	}
 	for _, d := range popularDanmaku(evidence) {
+		if strings.TrimSpace(d.Text) == "" {
+			continue
+		}
 		ev.Danmaku = append(ev.Danmaku, fmt.Sprintf("%s（%d次）", bounded(d.Text, 80), d.Count))
 	}
 	var err error
-	if models != nil {
+	fallback := model.FallbackVideoSummary(ev)
+	if models != nil && ctx.Err() == nil && ev.HasContent() {
 		if _, ok := ctx.Deadline(); !ok {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, 20*time.Second)
@@ -112,10 +145,13 @@ func summarizeEvidence(ctx context.Context, models VideoSummarizer, ev model.Vid
 			err = ctx.Err()
 		}
 		if err == nil && strings.TrimSpace(summary) != "" {
-			return bounded(summary, 300), false, nil
+			if summary == fallback {
+				return fallback, false, nil
+			}
+			return strings.TrimSpace(fallback + "\n摘要：" + bounded(summary, 300)), false, nil
 		}
 	}
-	return model.FallbackVideoSummary(ev), true, err
+	return fallback, true, err
 }
 
 func videoSelector(v qq.VideoCard) VideoRef {

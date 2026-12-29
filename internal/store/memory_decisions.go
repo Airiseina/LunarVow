@@ -29,7 +29,8 @@ const manageableMemoryEvent = `(` + eligibleMemoryEvent + ` OR EXISTS(
 func memoryInput(ctx context.Context, q memoryReader, a AccessScope, event, text string) (memory.Input, error) {
 	in := memory.Input{Text: text, Kind: a.Kind, Now: time.Now().In(beijing).Format(time.RFC3339)}
 	var received time.Time
-	if err := q.QueryRow(ctx, `SELECT received_at FROM events WHERE id=$1 AND (source_id=$2 OR (kind='gateway_dm' AND id=$3::uuid))`, event, a.Source, emptyUUID(a.Event)).Scan(&received); err != nil {
+	var gateway bool
+	if err := q.QueryRow(ctx, `SELECT received_at,kind='gateway_dm' FROM events WHERE id=$1 AND (source_id=$2 OR (kind='gateway_dm' AND id=$3::uuid))`, event, a.Source, emptyUUID(a.Event)).Scan(&received, &gateway); err != nil {
 		return in, err
 	}
 	in.Now = received.In(beijing).Format(time.RFC3339)
@@ -74,6 +75,10 @@ func memoryInput(ctx context.Context, q memoryReader, a AccessScope, event, text
 		return in, err
 	}
 	rows.Close()
+	if gateway {
+		// Bound gateway messages can contribute facts, but have no QQ schedules.
+		return in, nil
+	}
 	if a.Kind == "group" {
 		groupRows, e := q.Query(ctx, `SELECT newer.id::text,coalesce(nullif(body.sender_name,''),'群友'),
  CASE WHEN EXISTS(SELECT FROM qq_topic_members tm WHERE tm.event_id=newer.id AND tm.quoted_event_id=original.id)
@@ -188,7 +193,9 @@ func (s *QQStore) observeMemory(ctx context.Context, tx pgx.Tx, a AccessScope, e
 		return err
 	}
 	d := memory.LocalDecision(in)
-	if !s.Memory.ClassifyConversations || memory.PrivateRequest(text) || memory.ShareRequest(text) {
+	// Apply revocations immediately. Widening visibility needs the extractor's
+	// target and the revision observed by that extraction when it is enabled.
+	if !s.Memory.ClassifyConversations || d.Private || d.Action == "forget" {
 		if d.Action != "none" {
 			if err = applyMemoryDecision(ctx, tx, a, event, d, in); err != nil {
 				return err
@@ -248,6 +255,9 @@ func applyAdmittedDecision(ctx context.Context, tx pgx.Tx, a AccessScope, event 
 	if d.Action == "none" {
 		return nil
 	}
+	if d.Action == "set_visibility" && d.Visibility == "chat_shareable" && (d.MemoryID <= 0 || d.Private || memory.PrivateRequest(in.Text)) {
+		return nil
+	}
 	if !canAdd && d.Action != "forget" && !(d.Action == "set_visibility" && d.Visibility == "private_only") {
 		return nil
 	}
@@ -268,7 +278,8 @@ func applyAdmittedDecision(ctx context.Context, tx pgx.Tx, a AccessScope, event 
 		for _, fact := range in.Facts {
 			if fact.ID == d.MemoryID {
 				var current bool
-				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM user_memories WHERE id=$1 AND revision=$2 AND active)`, fact.ID, fact.Revision).Scan(&current); err != nil {
+				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM user_memories WHERE id=$1 AND revision=$2 AND active
+					AND source_id=$3 AND thread_id=$4 AND subject=$5 FOR UPDATE)`, fact.ID, fact.Revision, a.Source, a.Thread, a.Actor).Scan(&current); err != nil {
 					return err
 				}
 				if !current {

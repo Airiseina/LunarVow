@@ -17,7 +17,7 @@ func (c *client) request() request {
 		c.Fatal(err)
 	}
 	var f struct{ Data request }
-	if err = json.Unmarshal(b, &f); err != nil || f.Data.TimeoutMS > 6000 || f.Data.Echo == "" {
+	if err = json.Unmarshal(b, &f); err != nil || f.Data.TimeoutMS <= 0 || f.Data.TimeoutMS > 12000 || f.Data.Echo == "" {
 		c.Fatal(f, err)
 	}
 	return f.Data
@@ -145,14 +145,18 @@ func TestVideoFallbackStages(t *testing.T) {
 				if !reflect.DeepEqual(q.Params.(map[string]any)["include"], stages) {
 					t.Fatal(q)
 				}
-				raw := `{"danmaku":{"items":[{"text":"wow"}]},"comments":{"items":[{"text":"hot"}]},"stages":[{"stage":"official","status":"` + status + `"}]}`
+				raw := `{"video":{"bvid":"BV1xx411c7mD","page":3,"pic":"https://img.example/pic"},"danmaku":{"items":[{"text":"wow"}]},"comments":{"items":[{"text":"hot"}]},"stages":[{"stage":"official","status":"` + status + `"}]}`
 				if i == 1 {
+					ref := q.Params.(map[string]any)["video"].(map[string]any)
+					if ref["bvid"] != "BV1xx411c7mD" || ref["page"] != float64(3) || len(ref) != 2 {
+						t.Fatal(ref)
+					}
 					raw = `{"subtitle":{"lines":[{"content":"story"}]}}`
 				}
 				c.send("action.response", v1.ReadOrAdminResponse[any]{Echo: q.Echo, Action: q.Action, Status: "ok", Result: json.RawMessage(raw)})
 			}
 			v := <-result
-			if len(v.TopComments) != 1 || len(v.SubtitleLines) != 1 || len(v.DanmakuClusters) != 1 {
+			if v.Video.PicURL != "https://img.example/pic" || len(v.TopComments) != 1 || len(v.SubtitleLines) != 1 || len(v.DanmakuClusters) != 1 {
 				t.Fatal(v)
 			}
 		})

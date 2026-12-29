@@ -200,7 +200,7 @@ func (a *GatewayAdmin) testGateway(c *gin.Context, ctx context.Context, p store.
 		if op == "send-video" {
 			ctx, cancel := context.WithTimeout(ctx, 18*time.Second)
 			defer cancel()
-			ref, ok := (gatewayTestInput{Input: in.Video.URL, BVID: in.Video.BVID, AID: in.Video.AID}).videoRef(p.Platform)
+			ref, ok := (gatewayTestInput{Input: in.Video.URL, BVID: in.Video.BVID, AID: in.Video.AID, Page: in.Video.Page}).videoRef(p.Platform)
 			if !ok || p.Protocol != "bilicat.v1" || (in.Channel != "client" && in.Channel != "qq") {
 				return nil, gatewayValidationError("请选择转发通道并提供有效的 B 站视频")
 			}
@@ -208,16 +208,10 @@ func (a *GatewayAdmin) testGateway(c *gin.Context, ctx context.Context, p store.
 				if len(qq.ExtractBilibiliVideoRefs(qq.Message{Text: ref.URL})) != 1 {
 					return nil, gatewayValidationError("请填写 B 站视频链接")
 				}
-				ev, e := a.Hub.InspectVideoBySource(ctx, id, ref)
-				if e != nil {
-					return nil, e
-				}
-				ref = gateway.VideoRef{BVID: ev.Video.BVID}
-				if ref.BVID == "" {
-					ref.AID = ev.Video.AID
-				}
-				if gateway.VideoURL(ref) == "" {
-					return nil, gatewayValidationError("无法解析视频链接")
+				if in.Channel == "client" {
+					if ev, e := a.Hub.InspectVideoBySource(ctx, id, ref); e == nil {
+						ref = gateway.ResolvedVideo(ref, ev.Video)
+					}
 				}
 			}
 			if in.Channel == "qq" {

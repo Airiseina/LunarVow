@@ -18,6 +18,7 @@ import (
 	"lunarvow/internal/store"
 	"lunarvow/internal/transport"
 	"lunarvow/internal/worker/chat"
+	"lunarvow/internal/worker/profile"
 )
 
 // Former control and memory phrases now finish through the production chat
@@ -280,5 +281,71 @@ func TestConsoleManualDMAndRSIKeepRealClockAndBudget(t *testing.T) {
 	}
 	if f.n(`SELECT count(*) FROM rsi_watermarks WHERE source_id=$1 AND night=(now() AT TIME ZONE 'Asia/Shanghai')::date AND used=1`, f.s.SourceID) != 1 {
 		t.Fatal("manual RSI used a fabricated clock or skipped budget")
+	}
+}
+
+func TestAdminStopMissingThread(t *testing.T) {
+	f := phaseOneDB(t, "94971")
+	for i, kind := range []string{"dm", "group"} {
+		f.receive(i+1, f.admin, "", "/bot stop "+kind+" 94972", false, qq.GroupRoster{}, true)
+		f.confirm()
+	}
+	if f.n(`SELECT count(*) FROM actions a JOIN outbox o ON o.action_id=a.id WHERE a.source_id=$1 AND o.status='confirmed' AND o.payload::text LIKE '%未找到该会话%'`, f.s.SourceID) != 2 {
+		t.Fatal("missing stop response")
+	}
+}
+
+func TestRestrictedQzoneAuditAndPublicContext(t *testing.T) {
+	f := phaseOneDB(t, "94973")
+	profileConfig(t, f)
+	for _, params := range []string{`{"content":"public-example","ugc_right":4}`, `{"content":"private-example","ugc_right":64}`, `{"content":"limited-example","ugc_right":16,"target_uins":["94974"]}`} {
+		id, err := f.s.EnqueueProfile(f.ctx, profile.Request{Action: "send_qzone_msg", Params: json.RawMessage(params)}, "admin", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		f.sql(`UPDATE bot_profile_actions SET planned_at=$2 WHERE id=$1`, id, now)
+		a, ok, err := f.s.ClaimProfile(f.ctx, "qzone", now)
+		if err != nil || !ok || a.ID != id {
+			t.Fatal("claim", ok, err)
+		}
+		if _, err = f.s.FinishProfile(f.ctx, a, "done", "", false, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.n(`SELECT count(*) FROM bot_profile_actions WHERE source_id=$1 AND state='done' AND action='send_qzone_msg'`, f.s.SourceID) != 3 {
+		t.Fatal("lost audit record")
+	}
+	if f.n(`SELECT count(*) FROM user_memories WHERE source_id=$1 AND subject='bot_self' AND visibility='BOT_PUBLIC' AND external_allowed`, f.s.SourceID) != 1 {
+		t.Fatal("incorrect public promotion")
+	}
+	m, err := f.s.ProfileMaterial(f.ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(m)
+	if err != nil || !strings.Contains(m.LifeState, "public-example") || strings.Contains(string(b), "private-example") || strings.Contains(string(b), "limited-example") || strings.Contains(string(b), "94974") {
+		t.Fatal("incorrect public profile context", err)
+	}
+}
+
+func TestQuotedVideoCardsFromUserAndConfirmedBot(t *testing.T) {
+	f := phaseOneDB(t, "94975")
+	f.receive(1, "94976", "", "https://www.bilibili.com/video/av12345", false, qq.GroupRoster{}, true)
+	x := f.turn(false, true)
+	x.VideoShare = &qq.VideoShare{Title: "推荐", URL: "https://www.bilibili.com/video/av56789"}
+	f.finish(x, "推荐")
+	f.confirm()
+	for i, ref := range []struct{ id, aid string }{{"1", "12345"}, {"700001", "56789"}} {
+		f.receive(i+2, "94976", "", "这个讲了啥", false, qq.GroupRoster{}, true, ref.id)
+		x = f.turn(false, true)
+		if _, err := f.s.PrepareContext(f.ctx, x); err != nil {
+			t.Fatal(err)
+		}
+		if len(x.Message.VideoCards) != 1 || x.Message.VideoCards[0].AID != ref.aid {
+			t.Fatal("missing quoted card", ref.id, x.Message.VideoCards)
+		}
+		f.finish(x, "收到")
+		f.confirm()
 	}
 }

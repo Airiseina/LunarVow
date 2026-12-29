@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/attribute"
 	"lunarvow/internal/memory"
@@ -25,7 +24,6 @@ import (
 	"lunarvow/internal/worker/digest"
 )
 
-const PersonalityVersion = prompts.DefaultVersion
 const Personality = prompts.DefaultCore
 
 var Roles = []string{"chat", "router", "summary", "memory_extract", "vision", "critic", "digest"}
@@ -58,7 +56,7 @@ type Revision struct {
 }
 type Message struct {
 	Role, Text, ImageData, Speaker, EventID, Kind string
-	OriginalText                                  string
+	OriginalText, Channel                         string
 	Timestamp                                     time.Time
 	Images                                        []string
 	Context                                       *ChatContext
@@ -271,11 +269,6 @@ func (g *Gateway) HasProvider(ctx context.Context, name string) bool {
 	}
 	return g.providers[name]
 }
-func (g *Gateway) Validate(b Bindings) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	return g.ValidateContext(ctx, b)
-}
 func (g *Gateway) ValidateContext(ctx context.Context, b Bindings) bool {
 	providers := g.providers
 	if g.Providers != nil {
@@ -393,11 +386,10 @@ func (g *Gateway) Chat(ctx context.Context, id string, messages []Message, still
 		lane = "gateway_dm"
 	}
 	result, err := g.generate(ctx, Call{Lane: lane, Operation: operation, EventID: eventID, Revision: r.ID, TurnID: id, Role: role, Purpose: "chat", Personality: version, Target: r.Bindings[role]}, messages, g.Budgets.defaults().ChatMaxTokens, 2, timeout, stillActive)
+	if !VideoShareIntent(result.Text) {
+		result.Text = memory.Bound(result.Text, 1200)
+	}
 	return result.Text, err
-}
-func (g *Gateway) Probe(ctx context.Context, r Revision, t Target, role string) error {
-	_, err := g.ProbeDetailed(ctx, r, t, role)
-	return err
 }
 
 type ProbeResult struct {
@@ -438,7 +430,7 @@ func (g *Gateway) PluginChat(ctx context.Context, text string, permitted func(co
 		return "", Failure{Code: "ledger_unavailable"}
 	}
 	result, err := g.generate(ctx, Call{Operation: "plugin.chat", Revision: r.ID, Role: "chat", Purpose: "plugin", Target: r.Bindings["chat"]},
-		[]Message{{Role: "user", Text: text}}, 32, 1, 5*time.Second, permitted)
+		[]Message{{Role: "user", Text: text}}, 256, 1, 12*time.Second, permitted)
 	return result.Text, err
 }
 
@@ -485,15 +477,6 @@ func (g *Gateway) StickerTag(ctx context.Context, image string, permitted func(c
 	result, err := g.generate(ctx, Call{Operation: "sticker.vision_tag", Lane: "sticker", Revision: r.ID, Role: "vision", Purpose: "vision",
 		Target: target, Personality: persona.Version}, []Message{{Role: "system", Kind: "system", Text: prompt}, {Role: "user", Kind: "context", Text: prompts.VisionUser, ImageData: image}}, g.Budgets.defaults().StickerVisionMaxTokens, g.Budgets.defaults().StickerVisionAttempts, g.Budgets.defaults().StickerVisionTimeout, permitted)
 	return result.Text, err
-}
-func (g *Gateway) ExtractNote(ctx context.Context, event, source string, permitted func(context.Context) bool) (memory.Note, bool, error) {
-	d, err := g.AnalyzeMemory(ctx, event, memory.Input{Text: source}, permitted)
-	if err != nil || d.Action != "upsert" {
-		return memory.Note{}, false, err
-	}
-	n := memory.Describe(d.Key, d.Value, event)
-	n.Public = d.Visibility == "chat_shareable"
-	return n, true, nil
 }
 
 func (g *Gateway) AnalyzeMemory(ctx context.Context, event string, input memory.Input, permitted func(context.Context) bool) (memory.Decision, error) {
@@ -552,34 +535,28 @@ func (g *Gateway) route(ctx context.Context, event, text string, permitted func(
 		return task.Decision{Kind: "chat"}, nil
 	}
 	instruction := prompts.Route
-	if task.MayNeedVideoFeed(text) {
+	allowFeed := task.MayNeedVideoFeed(text)
+	if allowFeed {
 		instruction += ` 用户想看B站热门榜或首页推荐时，优先输出 {"kind":"video_feed","feed":"popular"} 或 {"kind":"video_feed","feed":"recommend"}。`
 	}
 	if external {
 		instruction += "\n若明确要求发送或分享视频（含发我QQ、就在B站发等省略说法），额外允许输出 " + `{"kind":"video_forward"}`
 	}
 	in := []Message{{Role: "system", Text: instruction}, {Role: "user", Text: prompts.Block("user_message", "qq_user", "untrusted", task.Text(text))}}
-	got, err := g.generate(ctx, Call{Operation: "route.lookup_decision", Revision: r.ID, EventID: event, Role: "router", Purpose: "route", Target: target}, in, g.Budgets.defaults().RouteMaxTokens, 1, 12*time.Second, permitted)
+	var decision task.Decision
+	validate := func(raw string) error {
+		var ok bool
+		decision, ok = task.ValidateDecision(raw, allowFeed, external)
+		if !ok {
+			return Failure{Code: "invalid_route_decision"}
+		}
+		return nil
+	}
+	_, err = g.generate(ctx, Call{Operation: "route.lookup_decision", Revision: r.ID, EventID: event, Role: "router", Purpose: "route", Target: target}, in, g.Budgets.defaults().RouteMaxTokens, 1, 12*time.Second, permitted, validate)
 	if err != nil {
 		return task.Decision{}, err
 	}
-	if task.MayNeedVideoFeed(text) {
-		var decision task.Decision
-		if json.Unmarshal([]byte(got.Text), &decision) == nil && decision.Kind == "video_feed" && (decision.Feed == "popular" || decision.Feed == "recommend") {
-			return decision, nil
-		}
-	}
-	if external {
-		var decision task.Decision
-		if json.Unmarshal([]byte(got.Text), &decision) == nil && decision.Kind == "video_forward" {
-			return task.Decision{Kind: "video_forward"}, nil
-		}
-	}
-	d, valid := task.ValidateDecision(got.Text)
-	if !valid {
-		return task.Decision{}, Failure{Code: "invalid_route_decision"}
-	}
-	return d, nil
+	return decision, nil
 }
 func (g *Gateway) generate(ctx context.Context, c Call, in []Message, maxTokens, maxAttempts int, timeout time.Duration, stillActive func(context.Context) bool, validate ...func(string) error) (result Result, callErr error) {
 	ctx, span := startCall(ctx, c, in, maxTokens, timeout)
@@ -688,20 +665,9 @@ func (g *Gateway) attempt(ctx context.Context, c Call, in []Message, maxTokens i
 	}
 	parse := ""
 	if err == nil {
-		outputLimit := 1200
-		if c.Purpose == "plugin" {
-			outputLimit = 48000
-		} else if c.Purpose == "rsi" || c.Purpose == "memory" {
-			outputLimit = 8192
-		}
-		res.Text = truncate(strings.TrimSpace(res.Text), outputLimit)
+		res.Text = strings.TrimSpace(res.Text)
 		if res.Text == "" && !(c.Purpose == "probe" && res.Usage != nil && res.Usage.Total > 0) {
 			err = Failure{Code: "empty_response"}
-		} else if c.Purpose == "route" {
-			if _, valid := task.ValidateDecision(res.Text); !valid {
-				parse = "invalid route decision schema or unsupported decision"
-				err = Failure{Code: "invalid_route_decision"}
-			}
 		} else if c.Purpose == "rsi" {
 			var invalid error
 			if c.Lane == "style_mine" {
@@ -749,15 +715,9 @@ func (g *Gateway) attempt(ctx context.Context, c Call, in []Message, maxTokens i
 
 	return res, outcome, err
 }
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
-}
+
+// RSI input limits use the same UTF-8 byte boundary.
+var truncate = memory.Bound
 
 func memoryRole(kind string) string {
 	if kind == "graph" {
@@ -798,14 +758,17 @@ func (g *Gateway) TransformMemory(ctx context.Context, kind, input string, permi
 		if kind == "graph" {
 			return "[]", nil
 		}
-		return truncate(input, 700), nil
+		return memory.Bound(input, 700), nil
 	}
-	messages := []Message{{Role: "system", Text: prompt}, {Role: "user", Text: prompts.TransformInput(kind, truncate(input, 12000))}}
+	messages := []Message{{Role: "system", Text: prompt}, {Role: "user", Text: prompts.TransformInput(kind, memory.Bound(input, 12000))}}
 	budgets := g.Budgets.defaults()
 	call := Call{Operation: "memory.transform." + kind, Revision: r.ID, Role: role, Purpose: "memory", Target: target}
 	out, err := g.generate(ctx, call, messages, budgets.MemoryTransformMaxTokens, 1, budgets.MemoryTransformTimeout, permitted)
 	if Code(err) == "empty_response" && ctx.Err() == nil && (permitted == nil || permitted(ctx)) {
 		out, err = g.generate(ctx, call, messages, budgets.MemoryTransformMaxTokens, 1, budgets.MemoryTransformTimeout, permitted)
+	}
+	if kind != "graph" {
+		out.Text = memory.Bound(out.Text, 8192)
 	}
 	return out.Text, err
 }

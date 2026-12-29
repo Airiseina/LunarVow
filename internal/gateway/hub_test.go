@@ -19,7 +19,7 @@ func (f *fakeSession) Platform() string            { return "bilibili" }
 func (f *fakeSession) HasCapability(c string) bool { return c == "content.inspect" }
 func (f *fakeSession) Close(string) error          { f.closed = true; return nil }
 func (f *fakeSession) InspectVideo(ctx context.Context, r VideoRef, d time.Duration) (InspectEvidence, error) {
-	return InspectEvidence{Video: VideoMetadata{DurationMS: d.Milliseconds()}}, ctx.Err()
+	return InspectEvidence{Video: VideoMetadata{DurationMS: d.Milliseconds(), Description: "简介"}}, ctx.Err()
 }
 
 type shareSession struct {

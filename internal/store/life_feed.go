@@ -157,20 +157,21 @@ func (s ExternalPlugins) ClaimLifeFeed(ctx context.Context) (LifeFeed, bool, err
 	if !enabled || count >= limit {
 		return noWork()
 	}
-	f, err := scanFeed(tx.QueryRow(ctx, `SELECT `+feedColumns+` FROM bot_life_feeds WHERE source_id=$1 AND state='pending' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1`, s.SourceID))
+	f, err := scanFeed(tx.QueryRow(ctx, `SELECT `+feedColumns+` FROM bot_life_feeds WHERE source_id=$1 AND state='pending'
+		AND (lease_until IS NULL OR lease_until<=now()) ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1`, s.SourceID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return noWork()
 	}
 	if err != nil {
 		return f, false, err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE bot_life_feeds SET state='summarizing',lease_until=now()+interval '3 minutes',attempts=attempts+1 WHERE id=$1`, f.ID); err != nil {
+	if err = tx.QueryRow(ctx, `UPDATE bot_life_feeds SET state='summarizing',lease_until=now()+interval '3 minutes',attempts=attempts+1
+		WHERE id=$1 RETURNING state,lease_until,attempts`, f.ID).Scan(&f.State, &f.LeaseUntil, &f.Attempts); err != nil {
 		return f, false, err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE life_feed_config SET summary_hour=date_trunc('hour',now()),summary_count=$1`, count+1); err != nil {
 		return f, false, err
 	}
-	f.Attempts++
 	return f, true, tx.Commit(ctx)
 }
 func (s ExternalPlugins) RecentSelfTitles(ctx context.Context) ([]string, error) {
@@ -187,7 +188,8 @@ func (s ExternalPlugins) FinishLifeFeed(ctx context.Context, f LifeFeed, r LifeF
 	}
 	defer tx.Rollback(ctx)
 	var attempts int
-	err = tx.QueryRow(ctx, `SELECT attempts FROM bot_life_feeds WHERE source_id=$1 AND id=$2 AND state='summarizing' AND lease_until>now() FOR UPDATE`, s.SourceID, f.ID).Scan(&attempts)
+	err = tx.QueryRow(ctx, `SELECT attempts FROM bot_life_feeds WHERE source_id=$1 AND id=$2 AND state='summarizing'
+		AND lease_until>now() AND ($3::timestamptz IS NULL OR lease_until=$3) FOR UPDATE`, s.SourceID, f.ID, f.LeaseUntil).Scan(&attempts)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -198,7 +200,10 @@ func (s ExternalPlugins) FinishLifeFeed(ctx context.Context, f LifeFeed, r LifeF
 		return nil
 	}
 	if callErr != nil {
-		_, err = tx.Exec(ctx, `UPDATE bot_life_feeds SET state=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END,lease_until=NULL WHERE id=$1`, f.ID)
+		// A pending row uses lease_until as the earliest retry time across all consumers.
+		_, err = tx.Exec(ctx, `UPDATE bot_life_feeds SET state=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END,
+			lease_until=CASE attempts WHEN 1 THEN now()+interval '2 minutes' WHEN 2 THEN now()+interval '10 minutes' END
+			WHERE id=$1`, f.ID)
 		if err != nil {
 			return err
 		}

@@ -38,7 +38,6 @@ type Turn struct {
 	EventKind, ScheduleKind, ScheduleSummary string
 	Proactive                                bool
 	ParticipationScore                       int
-	ParticipationDetail                      string
 	SendMedia                                bool
 	UserSentSticker                          bool
 	StickerHintInjected                      bool
@@ -48,7 +47,7 @@ type Turn struct {
 }
 
 // Accept already holds the thread lock; command authorization is independent of the model.
-func (s *QQStore) acceptChat(ctx context.Context, tx pgx.Tx, m qq.Message, event, thread string) error {
+func (s *QQStore) acceptChat(ctx context.Context, tx pgx.Tx, event string) error {
 	_, err := tx.Exec(ctx, `UPDATE events SET chat_pending=true WHERE id=$1`, event)
 	return err
 }
@@ -77,9 +76,9 @@ func (s *QQStore) ClaimTurn(ctx context.Context, worker string, allowProactive .
         COALESCE(p.topic_id::text,''),COALESCE(p.quoted_event_id::text,''),COALESCE(p.quoted_action_id::text,''),
         (p.qq_observed OR p.kind IN ('qq_dm_open','qq_group_open','qq_schedule_fire')), coalesce(k.id,0),coalesce(k.input_revision,0),w.external_result::jsonb,
         CASE WHEN p.kind IN ('qq_dm_open','qq_group_open','qq_schedule_fire') THEN p.proactive_until WHEN k.id IS NOT NULL THEN k.deadline_at WHEN t.kind='group' THEN COALESCE(p.qq_selected_at,p.received_at)+
-          CASE WHEN p.qq_observed THEN interval '120 seconds' ELSE interval '180 seconds' END END,p.qq_participation_score,p.qq_participation_detail,p.kind,p.qq_participation_action,p.qq_participation_angle
+          CASE WHEN p.qq_observed THEN interval '120 seconds' ELSE interval '180 seconds' END END,p.qq_participation_score,p.kind,p.qq_participation_action,p.qq_participation_angle
         FROM threads t JOIN LATERAL(
-          SELECT e.id,e.actor_id,e.seq,e.received_at,m.topic_id,m.quoted_event_id,m.quoted_action_id,e.qq_observed,e.qq_selected_at,e.kind,e.proactive_until,e.qq_participation_score,e.qq_participation_detail,e.qq_participation_action,e.qq_participation_angle
+          SELECT e.id,e.actor_id,e.seq,e.received_at,m.topic_id,m.quoted_event_id,m.quoted_action_id,e.qq_observed,e.qq_selected_at,e.kind,e.proactive_until,e.qq_participation_score,e.qq_participation_action,e.qq_participation_angle
           FROM events e LEFT JOIN qq_topic_members m ON m.event_id=e.id
           WHERE e.source_id=$1 AND e.thread_id=t.id AND e.chat_pending AND ($2 OR (NOT e.qq_observed AND e.kind NOT IN ('qq_dm_open','qq_group_open','qq_schedule_fire')))
           ORDER BY (e.qq_observed OR e.kind IN ('qq_dm_open','qq_group_open','qq_schedule_fire')),e.seq LIMIT 1
@@ -93,7 +92,7 @@ func (s *QQStore) ClaimTurn(ctx context.Context, worker string, allowProactive .
         AND EXISTS(SELECT 1 FROM sources WHERE id=$1 AND enabled)
         ORDER BY (p.qq_observed OR p.kind IN ('qq_dm_open','qq_group_open','qq_schedule_fire')),p.received_at,t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED`, s.SourceID, background).
 		Scan(&t.Thread, &t.Message.ThreadKey, &t.Message.Kind, &t.Message.Group, &t.Event, &firstActor, &t.Watermark,
-			&t.received, &t.topic.topicID, &t.topic.eventID, &t.topic.actionID, &t.Proactive, &t.lookupID, &t.lookupRevision, &evidence, &t.Deadline, &t.ParticipationScore, &t.ParticipationDetail, &t.EventKind, &t.ParticipationAction, &t.ParticipationAngle)
+			&t.received, &t.topic.topicID, &t.topic.eventID, &t.topic.actionID, &t.Proactive, &t.lookupID, &t.lookupRevision, &evidence, &t.Deadline, &t.ParticipationScore, &t.EventKind, &t.ParticipationAction, &t.ParticipationAngle)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, tx.Commit(ctx)
 	}
@@ -134,7 +133,10 @@ func (s *QQStore) ClaimTurn(ctx context.Context, worker string, allowProactive .
 			return nil, err
 		}
 	}
-	if err = tx.QueryRow(ctx, `SELECT coalesce(c.text_body,q.text_body),q.sender_name,coalesce(q.reply_to_message_id,'') FROM events e JOIN qq_messages q ON q.event_id=e.id LEFT JOIN conversation_messages_cold c ON c.event_id=e.id WHERE e.thread_id=$1 AND e.seq=$2`, t.Thread, t.Watermark).Scan(&t.Message.Text, &t.Message.DisplayName, &t.Message.ReplyID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	if err = tx.QueryRow(ctx, `SELECT coalesce(c.text_body,q.text_body),q.sender_name,
+ coalesce(q.reply_to_message_id,(SELECT reply_to_message_id FROM qq_messages WHERE event_id=$3),'')
+ FROM events e JOIN qq_messages q ON q.event_id=e.id LEFT JOIN conversation_messages_cold c ON c.event_id=e.id
+ WHERE e.thread_id=$1 AND e.seq=$2`, t.Thread, t.Watermark, t.Event).Scan(&t.Message.Text, &t.Message.DisplayName, &t.Message.ReplyID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
 	if err = tx.QueryRow(ctx, `INSERT INTO turns(thread_id,input_event_id,input_actor,input_watermark,status,lease_owner,lease_until,fence,deadline_at)
@@ -158,6 +160,45 @@ type historyWindow struct {
 	hasTrigger                  bool
 	triggerText, triggerSpeaker string
 	triggerDirection            string
+}
+
+// Resolve just the direct quote. A confirmed bot card can have no chat turn
+// (a bound QQ share), and its Ark fields live outside the history text.
+func (s *QQStore) addQuotedVideos(ctx context.Context, t *Turn) error {
+	var quoted qq.Message
+	var title string
+	err := s.Pool.QueryRow(ctx, `SELECT body,segments,title FROM (
+ SELECT coalesce(c.text_body,q.text_body) AS body,coalesce(c.segments,q.segments) AS segments,'' AS title,false AS bot
+ FROM qq_messages q JOIN events e ON e.id=q.event_id LEFT JOIN conversation_messages_cold c ON c.event_id=e.id
+ WHERE e.source_id=$1 AND e.thread_id=$2 AND q.platform_message_id=$3 AND e.seq<$4 AND NOT q.anonymous
+ AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id)
+ AND NOT EXISTS(SELECT FROM event_assignments x WHERE x.event_id=e.id AND x.handler NOT IN ('chat','task'))
+ UNION ALL
+ SELECT coalesce(o.payload#>>'{qq_video,webUrl}',c.segments#>>'{0,data,text}',o.payload#>>'{message,0,data,text}',''),
+ '[]'::jsonb,coalesce(o.payload#>>'{qq_video,title}',''),true
+ FROM actions a JOIN outbox o ON o.action_id=a.id JOIN events e ON e.id=a.event_id
+ JOIN threads th ON th.id=a.thread_id LEFT JOIN turns tr ON tr.id=a.turn_id
+ LEFT JOIN conversation_replies_cold c ON c.action_id=a.id
+ WHERE a.source_id=$1 AND a.thread_id=$2 AND e.source_id=$1 AND e.thread_id=$2 AND e.seq<$4 AND o.status='confirmed'
+ AND (o.platform_message_id=$3 OR EXISTS(SELECT FROM message_anchors anchor
+ WHERE anchor.source_id=$1 AND anchor.thread_id=$2 AND anchor.platform_message_id=$3 AND anchor.action_id=a.id))
+ AND NOT EXISTS(SELECT FROM events input JOIN memory_hidden_events h ON h.event_id=input.id
+ WHERE input.thread_id=$2 AND input.seq BETWEEN e.seq AND coalesce(tr.input_watermark,e.seq))
+ AND `+validMemoryReferences+`
+ ) refs ORDER BY bot DESC LIMIT 1`, s.SourceID, t.Thread, t.Message.ReplyID, t.Watermark).
+		Scan(&quoted.Text, &quoted.Segments, &title)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	refs := qq.ExtractBilibiliVideoRefs(quoted)
+	if len(refs) > 0 && title != "" {
+		refs[0].Title = title
+	}
+	t.Message.VideoCards = qq.ExtractBilibiliVideoRefs(qq.Message{VideoCards: append(t.Message.VideoCards, refs...)})
+	return nil
 }
 
 func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64, includeLatestReply ...bool) (historyWindow, error) {
@@ -343,6 +384,11 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 		}
 		c.m.OriginalText = c.m.Text
 		filtered = append(filtered, c)
+	}
+	if coldBefore == 0 && !opener && t.Message.ReplyID != "" {
+		if err := s.addQuotedVideos(ctx, t); err != nil {
+			return historyWindow{}, err
+		}
 	}
 	candidates = filtered
 	docs = nil
@@ -568,7 +614,7 @@ func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p 
 		skipReason = "policy_revoked"
 	}
 	if status != "expired" && (text != "" || (code == "" && stickerQuery != "")) && p.CanSend(t.Message.Kind, t.Message.Group) {
-		if allowed, err := s.replyAllowed(ctx, tx, t.Message.Kind, t.Message.Actor, t.Message.Group, p.AdminID, p.CheckText(text)); err != nil || !allowed {
+		if allowed, err := s.replyAllowed(ctx, tx, t.Message.Kind, t.Message.Actor, t.Message.Group, p.CheckText(text)); err != nil || !allowed {
 			if err != nil {
 				return err
 			}
@@ -576,7 +622,8 @@ func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p 
 			return commit()
 		}
 		meta := taskReply{MemoryEpoch: t.MemoryEpoch}
-		if status == "completed" && t.Message.Kind == "dm" && t.VideoShare != nil && text != "" {
+		if status == "completed" && t.VideoShare != nil && text != "" &&
+			(t.Message.Kind == "dm" || t.Message.Kind == "group" && t.ScheduledVideo != nil) {
 			meta.Video = t.VideoShare
 		}
 		if t.ScheduleKind == "reminder" {

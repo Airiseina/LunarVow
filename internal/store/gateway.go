@@ -168,10 +168,6 @@ func (s *Store) UpdateGatewayPresence(ctx context.Context, source string, online
 	return s.gatewayUpdate(ctx, `UPDATE gateway_platforms SET online=$2,last_seen_at=now(),health_json=coalesce($3,health_json),updated_at=now()
 WHERE source_id=$1 AND (enabled OR NOT $2)`, source, online, health)
 }
-func (s *Store) MarkAllGatewayPlatformsOffline(ctx context.Context) error {
-	_, err := s.Pool.Exec(ctx, `UPDATE gateway_platforms SET online=false,updated_at=now() WHERE online`)
-	return err
-}
 
 func (s *Store) UpdateGatewayPlatformSettings(ctx context.Context, source string, c GatewayPlatformSettings, name *string) error {
 	return s.gatewayUpdate(ctx, `WITH changed AS (UPDATE gateway_platform_settings SET
@@ -449,14 +445,47 @@ type ChannelHistoryMessage struct {
 	At                              time.Time
 }
 
+// ChannelMessageText renders shared attachments the same way on the current
+// turn and in L0. A non-video share's opaque ID is never a video selector.
+func ChannelMessageText(text string, raw json.RawMessage) string {
+	var attachments []struct{ Kind, Title, Author string }
+	if len(raw) == 0 || json.Unmarshal(raw, &attachments) != nil || len(attachments) == 0 {
+		return text
+	}
+	line := func(s string, limit int) string {
+		r := []rune(strings.Join(strings.Fields(s), " "))
+		return string(r[:min(len(r), limit)])
+	}
+	for _, a := range attachments[:min(len(attachments), 3)] {
+		title := line(a.Title, 120)
+		if author := line(a.Author, 40); author != "" {
+			title = strings.TrimSpace(title + " · " + author)
+		}
+		if title == "" {
+			continue
+		}
+		label := "分享"
+		if a.Kind == "video" {
+			label = "视频"
+		}
+		text = strings.TrimSpace(text + " [" + label + "：" + title + "]")
+	}
+	if text == "" {
+		return "[分享了附件]"
+	}
+	return text
+}
+
 const channelHistorySQL = `SELECT * FROM (
  SELECT 'user' AS role,m.text_body,m.sender_name,m.event_id::text,m.attachments,m.created_at AS at
  FROM channel_messages m JOIN events e ON e.id=m.event_id AND e.source_id=m.source_id
  WHERE m.source_id=$1 AND e.thread_id=$2 AND NOT m.revoked
+ AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=m.event_id)
  UNION ALL
  SELECT 'assistant',coalesce(o.payload->>'text',o.payload->'data'->>'text',''),'',coalesce(a.event_id::text,''),'[]'::jsonb,o.created_at
  FROM actions a JOIN outbox o ON o.action_id=a.id
  WHERE a.source_id=$1 AND a.thread_id=$2 AND a.status='confirmed' AND o.status='confirmed'
+ AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=a.event_id)
  ORDER BY at DESC LIMIT $3
 ) h ORDER BY at`
 
@@ -465,7 +494,13 @@ func (s *Store) ListChannelL0History(ctx context.Context, source, thread string,
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[ChannelHistoryMessage])
+	history, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ChannelHistoryMessage])
+	for i := range history {
+		if history[i].Role == "user" {
+			history[i].Text = ChannelMessageText(history[i].Text, history[i].Attachments)
+		}
+	}
+	return history, err
 }
 
 type GatewayAction struct {
@@ -473,6 +508,7 @@ type GatewayAction struct {
 	Payload                                                                  json.RawMessage
 	ExpiresAt                                                                time.Time
 	Fence                                                                    int64
+	RetryCount                                                               int
 }
 
 // Derive the destination from the original message, never from a caller's routing hint.
@@ -519,7 +555,7 @@ const gatewayClaimSQL = `WITH candidate AS (
  UPDATE outbox o SET status='sending',fence=fence+1,lease_owner='gateway',lease_until=now()+interval '45 seconds'
  FROM candidate c WHERE o.action_id=c.action_id RETURNING o.*)
  UPDATE actions a SET status='sending' FROM claimed o WHERE a.id=o.action_id
- RETURNING a.id::text,a.source_id::text,a.thread_id::text,a.event_id::text,a.destination,a.operation,a.idempotency_key,o.payload,o.expires_at,o.fence`
+ RETURNING a.id::text,a.source_id::text,a.thread_id::text,a.event_id::text,a.destination,a.operation,a.idempotency_key,o.payload,o.expires_at,o.fence,o.retry_count`
 
 func (s *Store) ClaimGatewayOutbox(ctx context.Context, source string) (*GatewayAction, error) {
 	rows, err := s.Pool.Query(ctx, gatewayClaimSQL, source)
@@ -534,6 +570,39 @@ func (s *Store) ClaimGatewayOutbox(ctx context.Context, source string) (*Gateway
 		return nil, err
 	}
 	return &a, nil
+}
+
+// Sweep even offline sources. Only unsent gateway rows can be cancelled here.
+func (s *Store) SweepGatewayActions(ctx context.Context) error {
+	_, err := s.Pool.Exec(ctx, `WITH stale AS (
+ SELECT o.action_id, CASE WHEN m.revoked THEN 'REVOKED' ELSE 'EXPIRED' END code
+ FROM outbox o JOIN actions a ON a.id=o.action_id
+ JOIN gateway_platforms p ON p.source_id=a.source_id
+ JOIN channel_messages m ON m.event_id=a.event_id AND m.source_id=a.source_id
+ WHERE o.status='pending' AND a.status='authorized' AND (o.expires_at<=now() OR m.revoked)
+ ORDER BY o.expires_at,o.action_id LIMIT 100 FOR UPDATE OF o SKIP LOCKED
+), cancelled AS (
+ UPDATE outbox o SET status='cancelled',outcome_code=stale.code,lease_owner=NULL,lease_until=NULL
+ FROM stale WHERE o.action_id=stale.action_id RETURNING o.action_id)
+ UPDATE actions a SET status='not_sent' FROM cancelled WHERE a.id=cancelled.action_id`)
+	return err
+}
+
+// A retry is only for an explicit not_sent response. Keep the action and
+// idempotency key and fence off stale settlements when it is claimed again.
+func (s *Store) RetryGatewayAction(ctx context.Context, a GatewayAction, code string, afterMS int64) error {
+	_, err := s.Pool.Exec(ctx, `WITH deferred AS (
+ UPDATE outbox o SET status='pending',retry_count=retry_count+1,outcome_code=$4,
+ lease_owner=NULL,lease_until=NULL,next_attempt_at=now()+$5::bigint*interval '1 millisecond'
+ FROM actions a JOIN gateway_platforms p ON p.source_id=a.source_id
+ WHERE a.id=$1 AND a.source_id=$2 AND o.action_id=a.id AND o.fence=$3 AND o.status='sending' AND a.status='sending'
+ RETURNING o.action_id,o.next_attempt_at
+), authorized AS (
+ UPDATE actions a SET status='authorized' FROM deferred d WHERE a.id=d.action_id
+ RETURNING a.source_id,a.destination,d.next_attempt_at)
+ UPDATE channel_send_state st SET not_before=greatest(st.not_before,a.next_attempt_at),updated_at=now()
+ FROM authorized a WHERE st.source_id=a.source_id AND st.peer_id=a.destination`, a.ActionID, a.SourceID, a.Fence, code, afterMS)
+	return err
 }
 
 func (s *Store) SettleGatewayOutboxConfirmed(ctx context.Context, a GatewayAction, messageID, receipt string) error {
@@ -585,9 +654,16 @@ func (s *Store) ListUnresolvedGatewayActions(ctx context.Context, source string)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT a.id::text,a.source_id::text,a.thread_id::text,a.event_id::text,a.destination,a.operation,a.idempotency_key,o.payload,o.expires_at,o.fence
- FROM actions a JOIN outbox o ON o.action_id=a.id JOIN gateway_platforms p ON p.source_id=a.source_id
- WHERE a.source_id=$1 AND o.status='unknown' AND a.status='unknown' ORDER BY o.created_at`, source)
+	// Four five-second checks fit inside the sender's 25s budget. Reserve
+	// them before IO so repeated timeouts cannot monopolize the front.
+	rows, err := s.Pool.Query(ctx, `WITH due AS (
+ SELECT o.action_id FROM outbox o JOIN actions a ON a.id=o.action_id
+ JOIN gateway_platforms p ON p.source_id=a.source_id
+ WHERE a.source_id=$1 AND o.status='unknown' AND a.status='unknown' AND o.next_attempt_at<=now()
+ ORDER BY o.next_attempt_at,o.action_id LIMIT 4 FOR UPDATE OF o SKIP LOCKED)
+ UPDATE outbox o SET next_attempt_at=now()+interval '25 seconds' FROM due,actions a
+ WHERE o.action_id=due.action_id AND a.id=o.action_id
+ RETURNING a.id::text,a.source_id::text,a.thread_id::text,a.event_id::text,a.destination,a.operation,a.idempotency_key,o.payload,o.expires_at,o.fence,o.retry_count`, source)
 	if err != nil {
 		return nil, err
 	}
@@ -617,15 +693,6 @@ type ChannelSendState struct {
 	LastBlockSeq, LastConsumedSeq, UnresolvedActionID *string
 	PrivacyDenied                                     bool
 	NotBefore                                         *time.Time
-}
-
-func (s *Store) UpdateChannelSendState(ctx context.Context, st ChannelSendState) error {
-	_, err := s.Pool.Exec(ctx, `INSERT INTO channel_send_state(source_id,peer_id,last_block_seq,last_consumed_seq,privacy_denied,not_before,unresolved_action_id)
- VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(source_id,peer_id) DO UPDATE SET
- last_block_seq=excluded.last_block_seq,last_consumed_seq=excluded.last_consumed_seq,
- privacy_denied=excluded.privacy_denied,not_before=excluded.not_before,unresolved_action_id=excluded.unresolved_action_id,updated_at=now()`,
-		st.SourceID, st.PeerID, st.LastBlockSeq, st.LastConsumedSeq, st.PrivacyDenied, st.NotBefore, st.UnresolvedActionID)
-	return err
 }
 
 type GatewayRecentInbound struct {

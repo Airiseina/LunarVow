@@ -67,60 +67,42 @@ func TestNineNativeProfileActions(t *testing.T) {
 	}
 	name := "空间名"
 	sex := 2
-	for i, call := range []func() error{
-		func() error { return c.SetQQAvatar(ctx, AvatarParams{File: "https://example.org/a.gif"}, "avatar") },
-		func() error { return c.SetSelfLongNick(ctx, LongNickParams{LongNick: "签名"}, "longnick") },
-		func() error {
-			return c.SetQQProfile(ctx, QQProfileParams{Nickname: "星奈", Sex: &sex}, "profile")
-		},
-		func() error {
-			return c.SetDIYOnlineStatus(ctx, OnlineStatusParams{FaceID: "123", FaceType: "1", Wording: "听歌"}, "online")
-		},
-		func() error { return c.SetQzoneProfile(ctx, QzoneProfileParams{Name: &name}, "qzone") },
-		func() error {
-			return c.SendQzoneMsg(ctx, QzonePostParams{Content: "音乐", UGCRight: 4, TargetUins: []string{}}, "post")
-		},
-		func() error {
-			v, e := c.GetQzoneFeeds(ctx, QzoneFeedsParams{PageNum: 2, Count: 10, Cursor: "cursor"}, "feeds")
-			if e == nil && (len(v.Feeds) != 1 || v.Feeds[0].Uin != "20001" || v.NextCursor != "next") {
-				t.Fatal(v)
-			}
-			return e
-		},
-		func() error {
-			return c.LikeQzone(ctx, QzoneLikeParams{TID: "post", TargetUin: "20001", Abstime: 12}, "like")
-		},
-		func() error {
-			return c.CommentQzone(ctx, QzoneCommentParams{TID: "post", TargetUin: "20001", Content: "好听", Images: []string{"https://example.org/img.gif"}, CommentID: "c", CommentUin: "20002"}, "comment")
-		},
+	for _, tc := range []struct {
+		action string
+		params any
+		keys   []string
+	}{
+		{"set_qq_avatar", AvatarParams{File: "https://example.org/a.gif"}, []string{"file"}},
+		{"set_self_longnick", LongNickParams{LongNick: "签名"}, []string{"longNick"}},
+		{"set_qq_profile", QQProfileParams{Nickname: "星奈", Sex: &sex}, []string{"nickname", "sex"}},
+		{"set_diy_online_status", OnlineStatusParams{FaceID: "123", FaceType: "1", Wording: "听歌"}, []string{"face_id", "face_type", "wording"}},
+		{"set_qzone_profile", QzoneProfileParams{Name: &name}, []string{"name"}},
+		{"send_qzone_msg", QzonePostParams{Content: "音乐", UGCRight: 4, TargetUins: []string{}}, []string{"content", "ugc_right", "target_uins"}},
+		{"get_qzone_feeds", QzoneFeedsParams{PageNum: 2, Count: 10, Cursor: "cursor"}, []string{"page_num", "count", "cursor"}},
+		{"like_qzone", QzoneLikeParams{TID: "post", TargetUin: "20001", Abstime: 12}, []string{"tid", "target_uin", "abstime"}},
+		{"comment_qzone", QzoneCommentParams{TID: "post", TargetUin: "20001", Content: "好听", Images: []string{"https://example.org/img.gif"}, CommentID: "c", CommentUin: "20002"}, []string{"tid", "target_uin", "content", "images", "comment_id", "comment_uin"}},
 	} {
-		if e := call(); e != nil {
-			t.Fatal(i, e)
-		}
-		params := <-captured
-		if _, exists := params["feed_ref"]; exists {
-			t.Fatal(params)
-		}
-		for _, key := range [][]string{{"file"}, {"longNick"}, {"nickname", "sex"}, {"face_id", "face_type", "wording"}, {"name"}, {"content", "ugc_right", "target_uins"}, {"page_num", "count", "cursor"}, {"tid", "target_uin", "abstime"}, {"tid", "target_uin", "content", "images", "comment_id", "comment_uin"}}[i] {
-			if _, ok := params[key]; !ok {
-				t.Fatal(i, key, params)
+		t.Run(tc.action, func(t *testing.T) {
+			raw, err := CallAction(ctx, c, tc.action, tc.params, tc.action)
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		if i == 2 {
-			if _, exists := params["personal_note"]; exists {
-				t.Fatal("set_qq_profile must not send personal_note", params)
+			params := <-captured
+			if len(params) != len(tc.keys) {
+				t.Fatalf("unexpected wire fields: %v", params)
 			}
-		}
-		if i == 8 {
-			if _, exists := params["abstime"]; exists {
-				t.Fatal("comment_qzone must not send abstime", params)
+			for _, key := range tc.keys {
+				if _, ok := params[key]; !ok {
+					t.Fatal(key, params)
+				}
 			}
-		}
-		if i == 4 {
-			if _, exists := params["description"]; exists {
-				t.Fatal("omitted field changed", params)
+			if tc.action == "get_qzone_feeds" {
+				var v QzoneFeeds
+				if err := json.Unmarshal(raw, &v); err != nil || len(v.Feeds) != 1 || v.Feeds[0].Uin != "20001" || v.NextCursor != "next" {
+					t.Fatal(v, err)
+				}
 			}
-		}
+		})
 	}
 }
 func TestActionErrorsClassifyWithoutLeakingResponse(t *testing.T) {

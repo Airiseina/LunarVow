@@ -6,29 +6,39 @@ import { fieldText, type LogEvent } from '../traces'
 
 defineEmits<{ jump: [id: string, span?: string] }>()
 const events = shallowRef<LogEvent[]>([]), selected = ref<LogEvent>()
-const paused = ref(false), connected = ref(false), filter = ref(''), level = ref(''), drawer = ref(false), error = ref('')
+const paused = ref(false), status = ref('正在连接'), filter = ref(''), level = ref(''), drawer = ref(false), error = ref('')
 const filtered = computed(() => events.value.filter(e => (!level.value || e.level === level.value) &&
   JSON.stringify(e).toLowerCase().includes(filter.value.toLowerCase())).reverse())
 function inspect(e: LogEvent) { selected.value = e; drawer.value = true }
 function append(e: LogEvent) {
   if (!paused.value && !events.value.some(v => v.id === e.id)) events.value = [...events.value, e].slice(-200)
 }
-const initial = new AbortController()
+let initial: AbortController
 let source: EventSource | undefined
-onMounted(async () => {
+async function connect() {
+  initial?.abort()
+  source?.close()
+  const call = initial = new AbortController()
+  error.value = ''
+  status.value = '正在连接'
+  let opened = false
   try {
-    const snapshot = await api<LogEvent[]>('/api/admin/traces', { signal: initial.signal })
-    if (initial.signal.aborted) return
+    const snapshot = await api<LogEvent[]>('/api/admin/traces', { signal: call.signal })
+    if (call.signal.aborted) return
     events.value = snapshot.slice(-200)
     source = new EventSource('/api/admin/traces/stream')
-    source.onopen = () => { connected.value = true }
-    source.onerror = () => { connected.value = false }
+    source.onopen = () => { opened = true; status.value = '已连接' }
+    source.onerror = () => { status.value = opened ? '正在重连' : '连接失败' }
     source.addEventListener('trace', event => append(JSON.parse((event as MessageEvent).data)))
   } catch (e) {
-    if (!initial.signal.aborted) error.value = (e as Error).message
+    if (!call.signal.aborted) {
+      status.value = '初始日志加载失败'
+      error.value = (e as Error).message
+    }
   }
-})
-onBeforeUnmount(() => { initial.abort(); source?.close() })
+}
+onMounted(connect)
+onBeforeUnmount(() => { initial?.abort(); source?.close() })
 </script>
 
 <template>
@@ -38,19 +48,21 @@ onBeforeUnmount(() => { initial.abort(); source?.close() })
       <select v-model="level" aria-label="日志级别"><option value="">全部级别</option><option>DEBUG</option><option>INFO</option><option>WARN</option><option>ERROR</option></select>
       <t-button variant="outline" @click="paused = !paused"><Play v-if="paused" :size="14" /><Pause v-else :size="14" />{{ paused ? '继续' : '暂停' }}</t-button>
       <t-button variant="text" @click="events = []"><Trash2 :size="14" />清空当前视图</t-button>
-      <small class="muted">{{ filtered.length }} / 200 条 · {{ paused ? '已暂停' : connected ? '实时连接中' : '正在重连' }}</small>
+      <small class="muted">{{ filtered.length }} / 200 条 · {{ paused ? '已暂停' : status }}</small>
     </div>
-    <p v-if="error" class="error">{{ error }}</p>
-    <div v-for="event in filtered" :key="event.id" class="trace-row" role="button" tabindex="0" @click="inspect(event)" @keydown.enter.self="inspect(event)">
+    <p v-if="error || status === '连接失败' || status === '正在重连'" role="alert" class="error">
+      {{ error || status }} <button @click="connect">重试</button>
+    </p>
+    <div v-for="event in filtered" :key="event.id" class="trace-row" @click="inspect(event)">
       <span class="muted">{{ event.time }}</span>
       <span class="pill" :class="{ bad: event.level === 'ERROR' }">{{ event.level }}</span>
       <span>{{ event.message }}<span class="trace-fields muted">{{ Object.entries(event.fields).map(([k,v]) => k + '=' + fieldText(v)).join(' · ') }}</span></span>
       <span class="links">
         <button v-if="event.fields.trace_id" @click.stop="$emit('jump', event.fields.trace_id, event.fields.span_id)">查看执行线 →</button>
-        <span class="muted">详情 →</span>
+        <button @click.stop="inspect(event)">详情 →</button>
       </span>
     </div>
-    <div v-if="!filtered.length && !error" class="empty">等待新的运行事件…</div>
+    <div v-if="!filtered.length && !error" class="empty">{{ events.length ? '没有符合筛选条件的日志' : status === '已连接' ? '等待新的运行事件…' : status }}</div>
   </section>
   <t-drawer v-model:visible="drawer" header="事件详情" size="min(600px, 100vw)" :footer="false" :close-btn="true">
     <template v-if="selected">

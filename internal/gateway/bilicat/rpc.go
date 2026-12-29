@@ -37,7 +37,7 @@ func (s *Session) call(ctx context.Context, q request) (response, error) {
 	if v1.AuthorizeAction(q.Action, include, capabilities(s.caps)) != nil {
 		return response{Outcome: "not_sent"}, gateway.ErrUnsupported
 	}
-	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	select {
 	case s.slots <- struct{}{}:

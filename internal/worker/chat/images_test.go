@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"lunarvow/internal/model"
 	"lunarvow/internal/prompt"
@@ -188,20 +190,72 @@ func TestImagesArePreparedSeriallyWithTurnBudget(t *testing.T) {
 }
 
 func TestImageDecodeFailureKeepsLabelsAligned(t *testing.T) {
-	byEvent, labels := map[string][]string{}, map[string][]string{}
-	addChatImage(byEvent, labels, "event", []byte("not an image"), "[表情包（失败图）]")
-	if len(byEvent["event"]) != 0 || len(labels["event"]) != 0 {
-		t.Fatal("invalid image retained", labels)
-	}
 	var raw bytes.Buffer
 	if err := png.Encode(&raw, image.NewRGBA(image.Rect(0, 0, 1, 1))); err != nil {
 		t.Fatal(err)
 	}
-	addChatImage(byEvent, labels, "event", raw.Bytes(), "[图片]")
-	addChatImage(byEvent, labels, "event", []byte("GIF89a corrupt"), "[表情包（损坏动图）]")
-	addChatImage(byEvent, labels, "event", raw.Bytes(), "[表情包（无语）]")
-	if len(byEvent["event"]) != 2 || len(labels["event"]) != 2 || labels["event"][0] != "[图片]" || labels["event"][1] != "[表情包（无语）]" {
-		t.Fatal("image labels became offset", labels)
+	ledger := imageStoreStub{images: []store.ChatImage{
+		{Event: "event", Kind: "sticker", Summary: "失败图"},
+		{Event: "event", Kind: "photo"},
+		{Event: "event", Kind: "sticker", Summary: "损坏动图"},
+		{Event: "event", Kind: "sticker", Summary: "无语"},
+	}}
+	data := [][]byte{[]byte("not an image"), raw.Bytes(), []byte("GIF89a corrupt"), raw.Bytes()}
+	w := Worker{Download: func(context.Context, qq.Segment) ([]byte, error) {
+		b := data[0]
+		data = data[1:]
+		return b, nil
+	}}
+	input := []model.Message{{Role: "user", EventID: "event", Text: "看"}}
+	out := w.withImages(t.Context(), ledger, &store.Turn{}, input, func(context.Context) bool { return true })
+	if out[0].ImageData == "" || len(out[0].Images) != 1 || out[0].Text != "看 [图片] [表情包（无语）]" {
+		t.Fatal("image labels became offset", out[0].Text)
+	}
+}
+
+func TestSlowImageBatchReservesReplyTime(t *testing.T) {
+	var raw bytes.Buffer
+	if err := png.Encode(&raw, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name              string
+		turn, wantElapsed time.Duration
+		wantCalls         int
+	}{
+		{"batch cap", 90 * time.Second, 25 * time.Second, 3},
+		{"short turn", 31 * time.Second, 6 * time.Second, 2},
+		{"only reply time left", 18 * time.Second, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(t.Context(), tc.turn)
+				defer cancel()
+				calls := 0
+				w := Worker{Download: func(call context.Context, _ qq.Segment) ([]byte, error) {
+					calls++
+					if calls == 1 {
+						return raw.Bytes(), nil
+					}
+					<-call.Done()
+					return nil, call.Err()
+				}}
+				ledger := imageStoreStub{images: []store.ChatImage{{Event: "e"}, {Event: "e"}, {Event: "e"}, {Event: "e"}}}
+				input := []model.Message{{Role: "user", EventID: "e", Text: "看图"}}
+				out := w.withImages(ctx, ledger, &store.Turn{}, input, func(ctx context.Context) bool { return ctx.Err() == nil })
+				if ctx.Err() != nil || time.Since(start) != tc.wantElapsed || calls != tc.wantCalls {
+					t.Fatal(ctx.Err(), time.Since(start), calls)
+				}
+				if tc.wantCalls == 0 {
+					if len(out) != 2 || !strings.Contains(out[1].Text, unreadableImageHint) {
+						t.Fatal("missing unreadable image hint")
+					}
+				} else if out[0].ImageData == "" || len(out[0].Images) != 0 || len(out) < 2 || !strings.Contains(out[1].Text, partialImageHint) {
+					t.Fatal("partial result lost its first image or hint")
+				}
+			})
+		})
 	}
 }
 
@@ -245,5 +299,11 @@ func TestDownloadedStickerReplacesPhotoPlaceholder(t *testing.T) {
 	}
 	if got := annotateImages("[表情包（无语）] [图片] [表情包]", []string{"[表情包（哈哈）]", "[图片]", "[表情包（抽象）]"}); got != "[表情包（哈哈）] [图片] [表情包（抽象）]" {
 		t.Fatal(got)
+	}
+}
+
+func TestScheduledVideoNote(t *testing.T) {
+	if got := videoNote("这个好玩 [[sticker:笑]] [[poke]] https://www.bilibili.com/video/av12345?p=2"); got != "这个好玩" {
+		t.Fatalf("card description %q", got)
 	}
 }

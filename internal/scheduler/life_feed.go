@@ -117,7 +117,6 @@ func ProcessLifeFeed(ctx context.Context, repo LifeFeedRepository, summarize Lif
 			result, err = parseLifeFeedResult(raw)
 		}
 	}
-	result.Impression = string([]rune(result.Impression)[:min(120, len([]rune(result.Impression)))])
 	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if e := repo.FinishLifeFeed(save, f, result, err); e != nil {
@@ -127,11 +126,6 @@ func ProcessLifeFeed(ctx context.Context, repo LifeFeedRepository, summarize Lif
 		return true, lifeFeedFailure{f.ID, err}
 	}
 	return true, nil
-}
-
-// RunLifeFeed retains the original call contract and defaults to five consumers.
-func RunLifeFeed(ctx context.Context, repo LifeFeedRepository, summarize LifeFeedSummary, log *slog.Logger, wake ...<-chan struct{}) {
-	RunLifeFeedConcurrent(ctx, repo, summarize, log, digest.DefaultConcurrency, wake...)
 }
 
 func RunLifeFeedConcurrent(ctx context.Context, repo LifeFeedRepository, summarize LifeFeedSummary, log *slog.Logger, concurrency int, wake ...<-chan struct{}) {

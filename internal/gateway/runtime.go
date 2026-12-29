@@ -25,6 +25,9 @@ type RuntimeStore interface {
 	RecentPublicVideo(context.Context) (string, string, error)
 	ClaimGatewayTurn(context.Context, string) (*store.GatewayTurn, error)
 	SweepGatewayTurns(context.Context) ([]string, error)
+	SweepGatewayActions(context.Context) error
+	RetryGatewayAction(context.Context, store.GatewayAction, string, int64) error
+	GatewayContextCurrent(context.Context, string, string, string, int64) (bool, error)
 	TransitionGatewayTurn(context.Context, store.GatewayTurn, string, string) error
 	RequestGatewayBinding(context.Context, store.PlatformBinding) (bool, error)
 	GetGatewayPlatformBySourceID(context.Context, string) (store.GatewayPlatform, error)
@@ -104,22 +107,27 @@ func blocked(st store.ChannelSendState, seq string) bool {
 }
 
 type dmPayload struct {
-	AllowReplied bool        `json:"allow_replied,omitempty"`
-	Video        *VideoRef   `json:"video,omitempty"`
-	Text         string      `json:"text"`
-	ReplyTo      ReplyTarget `json:"reply_to"`
+	SharedBindingID string      `json:"shared_binding_id,omitempty"`
+	MemoryEpoch     int64       `json:"memory_epoch,omitempty"`
+	AllowReplied    bool        `json:"allow_replied,omitempty"`
+	Video           *VideoRef   `json:"video,omitempty"`
+	Text            string      `json:"text"`
+	ReplyTo         ReplyTarget `json:"reply_to"`
 }
 
 func dmVideos(m InboundMessage) []qq.VideoCard {
 	var attachments []struct {
-		Kind, Platform, BVID, AID, Title, Author, URL string
-		Page                                          int64
+		Kind, Platform, BVID, AID, Title, Author, URL, Thumb string
+		Page                                                 int64
 	}
 	msg := qq.Message{Text: m.Text}
 	if json.Unmarshal(m.Attachments, &attachments) == nil {
 		for _, a := range attachments {
-			if a.Kind == "video" && (m.Platform == "bilibili" || a.Platform == "bilibili") && (a.BVID != "" || a.AID != "") {
-				msg.VideoCards = append(msg.VideoCards, qq.VideoCard{Platform: "bilibili", BVID: a.BVID, AID: a.AID, Title: bounded(a.Title, 100), Author: bounded(a.Author, 50), Page: a.Page})
+			if a.Kind != "video" {
+				continue
+			}
+			if (m.Platform == "bilibili" || a.Platform == "bilibili") && (a.BVID != "" || a.AID != "") {
+				msg.VideoCards = append(msg.VideoCards, qq.VideoCard{Platform: "bilibili", BVID: a.BVID, AID: a.AID, Title: bounded(a.Title, 100), Author: bounded(a.Author, 50), Page: a.Page, PicURL: qq.NormalizeVideoPic(a.Thumb)})
 			} else if a.URL != "" {
 				msg.Text += " " + a.URL
 			}
@@ -164,25 +172,26 @@ func (r *Runtime) chat(ctx context.Context, m InboundMessage, video, search stri
 	if err != nil {
 		return err
 	}
-	input := []model.Message{{Context: &model.ChatContext{EventKind: "gateway_dm", EventID: m.EventID}}}
-	var sharedID string
+	text := store.ChannelMessageText(m.Text, m.Attachments)
+	input := []model.Message{{Context: &model.ChatContext{EventKind: "gateway_dm", EventID: m.EventID, CurrentPlatform: m.Platform}}}
 	if r.Ledger != nil {
 		b, e := r.db.ApprovedGatewayBinding(ctx, m.SourceID, m.PeerID)
 		if e != nil {
 			return e
 		}
-		if b != nil {
+		if b != nil && b.Score >= 60 {
 			ledger, e := r.Ledger(ctx)
 			if e != nil {
 				return e
 			}
-			shared, e := ledger.GatewayContext(ctx, *b, m.EventID, m.Text)
+			shared, e := ledger.GatewayContext(ctx, *b, m.EventID, text)
 			if e != nil {
 				return e
 			}
 			if len(shared) > 0 {
 				input = shared
-				sharedID = b.ID
+				m.sharedBindingID = b.ID
+				m.memoryEpoch = shared[0].Context.MemoryEpoch
 			}
 		}
 	}
@@ -197,8 +206,8 @@ func (r *Runtime) chat(ctx context.Context, m InboundMessage, video, search stri
 			}
 			continue
 		}
-		if sharedID == "" && h.Text != "" {
-			input = append(input, model.Message{Role: h.Role, Text: h.Text})
+		if m.sharedBindingID == "" && h.Text != "" {
+			input = append(input, model.Message{Role: h.Role, Text: h.Text, OriginalText: h.Text, Channel: m.Platform})
 		}
 	}
 	if search != "" {
@@ -207,22 +216,21 @@ func (r *Runtime) chat(ctx context.Context, m InboundMessage, video, search stri
 	if video != "" {
 		input = append(input, model.Message{Role: "user", Kind: "context", Text: video})
 	}
-	text := m.Text
 	if text == "" {
 		text = "[分享了附件]"
 	}
-	input = append(input, model.Message{Role: "user", Text: text})
+	input = append(input, model.Message{Role: "user", Text: text, OriginalText: text, Channel: m.Platform})
 	active := func(c context.Context) bool {
 		if c.Err() != nil || !r.hub.OnlineStatus(m.SourceID) {
 			return false
 		}
-		if sharedID == "" {
+		if m.sharedBindingID == "" {
 			return true
 		}
-		b, e := r.db.ApprovedGatewayBinding(c, m.SourceID, m.PeerID)
-		return e == nil && b != nil && b.ID == sharedID
+		ok, e := r.db.GatewayContextCurrent(c, m.SourceID, m.PeerID, m.sharedBindingID, m.memoryEpoch)
+		return e == nil && ok
 	}
-	if sharedID != "" && !active(ctx) {
+	if m.sharedBindingID != "" && !active(ctx) {
 		return context.Canceled
 	}
 	if m.Platform == "bilibili" && input[0].Context != nil {
@@ -261,6 +269,8 @@ func (r *Runtime) enqueueReply(ctx context.Context, m InboundMessage, p store.Ga
 	}
 	dm.Text = bounded(dm.Text, p.Settings.DMReplyMaxChars)
 	dm.ReplyTo = target
+	dm.SharedBindingID = m.sharedBindingID
+	dm.MemoryEpoch = m.memoryEpoch
 	payload, err := json.Marshal(dm)
 	if err != nil {
 		return err
@@ -295,6 +305,12 @@ func (r *Runtime) settle(ctx context.Context, a store.GatewayAction, result Outb
 	case result.Outcome == "not_sent":
 		if result.Code == "SUPERSEDED" || result.Code == "REPLIED" {
 			err = r.db.SettleGatewayOutboxCancelled(ctx, a, result.Code)
+		} else if result.Retryable && result.Code != "PEER_DENIED" && result.Code != "NON_MUTUAL_LIMIT" && a.RetryCount < 3 && time.Now().Before(a.ExpiresAt) {
+			delay := result.RetryAfterMS
+			if delay <= 0 {
+				delay = 1000 << a.RetryCount
+			}
+			err = r.db.RetryGatewayAction(ctx, a, result.Code, min(delay, max(1, time.Until(a.ExpiresAt).Milliseconds())))
 		} else {
 			err = r.db.SettleGatewayOutboxFailed(ctx, a, result.Code)
 		}
@@ -323,11 +339,20 @@ func (r *Runtime) send(ctx context.Context, id string) error {
 		return r.settle(ctx, *a, OutboundResult{Outcome: "not_sent", Code: "INVALID_PAYLOAD"})
 	}
 	if a.Operation == "send_dm_video" {
-		if payload.Video == nil || payload.Video.BVID == "" && payload.Video.AID == "" {
+		if payload.Video == nil || payload.Video.BVID == "" && payload.Video.AID == "" && payload.Video.URL == "" {
 			return r.settle(ctx, *a, OutboundResult{Outcome: "not_sent", Code: "INVALID_PAYLOAD"})
 		}
 	} else {
 		payload.Video = nil
+	}
+	if payload.SharedBindingID != "" {
+		current, checkErr := r.db.GatewayContextCurrent(ctx, a.SourceID, a.PeerID, payload.SharedBindingID, payload.MemoryEpoch)
+		if checkErr != nil {
+			return r.db.SettleGatewayOutboxFailed(ctx, *a, "CONTEXT_UNAVAILABLE")
+		}
+		if !current {
+			return r.db.SettleGatewayOutboxCancelled(ctx, *a, "CONTEXT_REVOKED")
+		}
 	}
 	call, stop := context.WithTimeout(ctx, 15*time.Second)
 	result, err := r.hub.SendDM(call, id, OutboundRequest{ActionID: a.ActionID, IdempotencyKey: a.IdempotencyKey, PeerID: a.PeerID, Text: payload.Text, MediaRef: payload.Video, AllowReplied: payload.AllowReplied, ReplyTo: payload.ReplyTo, ExpiresAt: a.ExpiresAt})
@@ -353,6 +378,8 @@ func (r *Runtime) reconcile(ctx context.Context, id string) error {
 		if e != nil || strings.EqualFold(result.Code, "not_found") || result.Outcome != "confirmed" && result.Outcome != "not_sent" {
 			continue
 		}
+		// Reconciliation never schedules a second POST for an uncertain write.
+		result.Retryable = false
 		if err = r.settle(ctx, a, result); err != nil {
 			return err
 		}

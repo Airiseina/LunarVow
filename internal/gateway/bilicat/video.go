@@ -40,10 +40,19 @@ func (s *Session) InspectVideo(ctx context.Context, r gateway.VideoRef, timeout 
 		return out, nil
 	}
 	out.OfficialSummary = ""
+	if out.Video.BVID != "" {
+		p.Video = v1.VideoRef{BVID: optional(out.Video.BVID), Page: p.Video.Page}
+		if p.Video.Page == nil {
+			p.Video.Page = optional(out.Video.Page)
+		}
+	}
 	p.Include = []string{"subtitle"}
 	extra, err := s.inspectRound(ctx, p)
 	out.Partial = out.Partial || extra.Partial || err != nil
 	out.Reports = append(out.Reports, extra.Reports...)
+	if err != nil {
+		out.Reports = append(out.Reports, gateway.StageReport{Stage: "subtitle", Status: "failed"})
+	}
 	out.SubtitleLines = extra.SubtitleLines
 	return out, nil
 }

@@ -6,13 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"lunarvow/internal/jsonobject"
 	"lunarvow/internal/memory"
 	"lunarvow/internal/memory/retriever"
 )
@@ -317,10 +317,8 @@ func Graph(ctx context.Context, leaves []Node, analyze Analyze) ([]Edge, error) 
 	return out, nil
 }
 
-var graphThinking = regexp.MustCompile(`(?is)<think>.*?</think>|<analysis>.*?</analysis>`)
-
 func graphTriples(raw string) ([]json.RawMessage, error) {
-	raw = strings.TrimSpace(graphThinking.ReplaceAllString(raw, ""))
+	raw = jsonobject.Clean(raw)
 	start := strings.IndexAny(raw, "[{")
 	if start < 0 {
 		return nil, errors.New("missing memory relation JSON")

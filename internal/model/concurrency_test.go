@@ -90,7 +90,7 @@ func TestDigestBindingsAndBothQueuedEntryPoints(t *testing.T) {
 				}
 				return Result{Text: `{"interest_score":7}`}, nil
 			}), b, map[string]bool{"fixture": true, "other": true})
-			if !OptionalRole("digest") || !g.Validate(b) {
+			if !OptionalRole("digest") || !g.ValidateContext(t.Context(), b) {
 				t.Fatal("legacy or optional binding rejected")
 			}
 			if _, err := g.DigestPlugin(t.Context(), PluginDigestRequest{User: "public"}); err != nil {

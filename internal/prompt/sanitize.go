@@ -34,14 +34,6 @@ func Attachment(name, body string) string {
 	return "<user_attachment source=\"user_file\" trust=\"untrusted\" name=\"" + EscapeAttr(name) + "\">" + EscapeText(body) + "</user_attachment>"
 }
 
-func UserMessage(speaker, body string) string {
-	open := `<current_user_message source="qq_user" trust="untrusted"`
-	if speaker = strings.TrimSpace(cleanAttribute(speaker)); speaker != "" {
-		open += ` speaker="` + EscapeAttr(speaker) + `"`
-	}
-	return open + ">" + EscapeText(body) + "</current_user_message>"
-}
-
 // Background uses readable headings for our own notes; external material keeps
 // an explicit untrusted boundary. Dialogue is carried in separate messages.
 func Background(tag, source, trust, body string) string {

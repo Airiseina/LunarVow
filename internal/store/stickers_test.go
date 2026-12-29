@@ -18,7 +18,7 @@ func TestStickerPreservesAnimationWithinBudget(t *testing.T) {
 	if err := gif.EncodeAll(&raw, animation); err != nil {
 		t.Fatal(err)
 	}
-	clean, err := stickerPixels(raw.Bytes())
+	clean, err := stickerPixelsContext(t.Context(), raw.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestStickerPreservesAnimationWithinBudget(t *testing.T) {
 	if err = gif.EncodeAll(&raw, animation); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = stickerPixels(raw.Bytes()); err != nil {
+	if _, err = stickerPixelsContext(t.Context(), raw.Bytes()); err != nil {
 		t.Fatal("legal 300-frame animation rejected", err)
 	}
 	animation.Image = make([]*image.Paletted, 385)
@@ -47,7 +47,7 @@ func TestStickerPreservesAnimationWithinBudget(t *testing.T) {
 	if err = gif.EncodeAll(&raw, animation); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = stickerPixels(raw.Bytes()); err == nil {
+	if _, err = stickerPixelsContext(t.Context(), raw.Bytes()); err == nil {
 		t.Fatal("excessive animation frames accepted")
 	}
 }

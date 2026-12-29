@@ -4,9 +4,11 @@ import { MessagePlugin, Popconfirm as TPopconfirm } from 'tdesign-vue-next'
 import { APIError, gatewayAPI, type GatewayDelivery, type GatewayPlatform, type GatewayRecentActivity,
   type GatewayRecentInbound, type BindingData } from '../api'
 
-const props = defineProps<{ p: GatewayPlatform; canBrowse: boolean }>()
+const props = defineProps<{ p: GatewayPlatform; canBrowse: boolean; disabled?: boolean }>()
 const emit = defineEmits<{ copy: [text: string]; refresh: [] }>()
 const bili = computed(() => props.p.protocol === 'bilicat.v1')
+const sections = ['读取', '真实发送', '核验']
+const section = ref('读取')
 const recent = ref<GatewayRecentActivity>({ inbound: [], outbound: [] })
 const loading = ref(false), busy = ref(false)
 const inspect = reactive({ input: '', page: undefined as number | undefined, summarize: false })
@@ -130,7 +132,7 @@ async function test(name: string, action: () => Promise<unknown>) {
   } catch (e) {
     const status = e instanceof APIError ? 'HTTP ' + e.status : '请求失败'
     const error = (e as Error).message
-    report.value = { name, status, ms: Date.now() - start, json: JSON.stringify({ error }, null, 2) }
+    report.value = { name, status, ms: Date.now() - start, explanation: error, json: JSON.stringify({ error }, null, 2) }
     MessagePlugin.error(error)
   } finally { busy.value = false }
 }
@@ -180,7 +182,7 @@ const sendCap = computed(() => bili.value ? 'dm.text' : 'im.send_text')
 </script>
 
 <template>
-  <fieldset :disabled="busy" class="tests">
+  <fieldset :disabled="busy || disabled" class="tests">
     <div class="bar">
       <span class="pill" :class="p.online ? 'good' : 'bad'">{{ p.online ? '在线' : '离线' }} · {{ p.effective_capabilities.length }} 项功能可用</span>
       <t-button :disabled="!p.online" @click="probe()">检查客户端状态</t-button>
@@ -202,9 +204,14 @@ const sendCap = computed(() => bili.value ? 'dm.text' : 'im.send_text')
       <article v-for="r in recent.outbound" :key="r.action_id">
         <div>{{ r.peer_id }} · {{ r.operation }} · {{ r.status }} {{ r.outcome_code }}</div>
         <small>{{ r.action_id }}</small>
-        <t-button size="small" variant="outline" @click="fillDelivery(r)">填入查询</t-button>
+        <t-button size="small" variant="outline" @click="fillDelivery(r); section = '核验'">填入查询</t-button>
       </article>
     </details>
+    <div class="tabs test-tabs" aria-label="测试类型">
+      <button v-for="title in sections" :key="title" type="button" :class="{ active: section === title }"
+        :aria-pressed="section === title" @click="section = title">{{ title }}</button>
+    </div>
+    <div v-show="section === '读取'">
     <section>
       <h4>{{ inspectTitle }}</h4>
       <div class="bar">
@@ -216,6 +223,31 @@ const sendCap = computed(() => bili.value ? 'dm.text' : 'im.send_text')
       </div>
     </section>
     <template v-if="bili">
+      <section>
+        <h4>视频热评</h4>
+        <div class="bar">
+          <input v-model="video.aid" placeholder="视频编号 (aid)"><input v-model="video.cursor" placeholder="下一页位置，可选 (cursor)">
+          <t-button :disabled="!available('video.comments')" @click="test('视频热评', () => gatewayAPI.testVideoComments(p.id, { aid: video.aid, cursor: video.cursor }))">读取热评</t-button>
+        </div>
+      </section>
+      <section>
+        <h4>视频弹幕</h4>
+        <div class="bar">
+          <input v-model="video.aid" placeholder="视频编号 (aid)"><input v-model="video.cid" placeholder="分集编号 (cid)">
+          <t-button :disabled="!available('video.danmaku')" @click="test('视频弹幕', () => gatewayAPI.testVideoDanmaku(p.id, { aid: video.aid, cid: video.cid }))">读取弹幕</t-button>
+        </div>
+      </section>
+      <section>
+        <h4>查看是否互关 / 拉黑</h4>
+        <div class="bar">
+          <input v-model="peer" placeholder="对方 B 站 UID (peer_id)">
+          <t-button :disabled="!available('relation')" @click="test('查看是否互关 / 拉黑', () => gatewayAPI.testRelation(p.id, { peer_id: peer }))">查看关系</t-button>
+        </div>
+      </section>
+    </template>
+    </div>
+    <div v-show="section === '真实发送'">
+      <template v-if="bili">
       <section>
         <h4>转发视频测试</h4>
         <small>B 站私信按客户端能力发送卡片或链接。QQ 私聊优先向已绑定好友发送原生小程序卡片，生成失败或明确拒收时改发链接。两种方式都会真实发送。</small>
@@ -261,27 +293,26 @@ const sendCap = computed(() => bili.value ? 'dm.text' : 'im.send_text')
           <t-button v-if="videoReceipt && share.channel === 'client'" variant="outline" :disabled="!available(deliveryCap)" @click="reconcile(videoReceipt)">核对视频是否发成功</t-button>
         </div>
       </section>
-      <section>
-        <h4>视频热评</h4>
-        <div class="bar">
-          <input v-model="video.aid" placeholder="视频编号 (aid)"><input v-model="video.cursor" placeholder="下一页位置，可选 (cursor)">
-          <t-button :disabled="!available('video.comments')" @click="test('视频热评', () => gatewayAPI.testVideoComments(p.id, { aid: video.aid, cursor: video.cursor }))">读取热评</t-button>
-        </div>
-      </section>
-      <section>
-        <h4>视频弹幕</h4>
-        <div class="bar">
-          <input v-model="video.aid" placeholder="视频编号 (aid)"><input v-model="video.cid" placeholder="分集编号 (cid)">
-          <t-button :disabled="!available('video.danmaku')" @click="test('视频弹幕', () => gatewayAPI.testVideoDanmaku(p.id, { aid: video.aid, cid: video.cid }))">读取弹幕</t-button>
-        </div>
-      </section>
-      <section>
-        <h4>查看是否互关 / 拉黑</h4>
-        <div class="bar">
-          <input v-model="peer" placeholder="对方 B 站 UID (peer_id)">
-          <t-button :disabled="!available('relation')" @click="test('查看是否互关 / 拉黑', () => gatewayAPI.testRelation(p.id, { peer_id: peer }))">查看关系</t-button>
-        </div>
-      </section>
+      </template>
+    <section>
+      <h4>手动发送测试私信</h4>
+      <small v-if="bili">请先从最近记录选一条私信。已互关好友可直接发送，未互关时需选择对方最新一条还没回复过的私信。</small>
+      <div class="bar">
+        <input v-model="peer" :placeholder="bili ? '对方 B 站 UID (peer_id)' : '对方账号 (peer_id)'">
+        <template v-if="bili">
+          <input v-model="reply.msg_key" placeholder="消息编号 (msg_key)"><input v-model="reply.seq" placeholder="消息序号 (seq)">
+          <input v-model="reply.occurred_at" placeholder="发送时间 (occurred_at)">
+        </template>
+        <textarea v-model="text" :placeholder="'私信正文，最多 ' + p.settings.dm_reply_max_chars + ' 字'" />
+        <t-popconfirm :content="'确定向 ' + peer + ' 发送真实私信？'" @confirm="send">
+          <t-button theme="danger" :disabled="!available(sendCap) || busy">发送测试私信</t-button>
+        </t-popconfirm>
+        <t-button v-if="receipt" variant="outline" :disabled="!available(deliveryCap)" @click="reconcile(receipt)">核对这次是否发成功</t-button>
+      </div>
+    </section>
+    </div>
+    <div v-show="section === '核验'">
+      <template v-if="bili">
       <section>
         <h4>检查这条私信是否已回复</h4>
         <small>选择对方发来的私信，看看是还没回、已经回过、对方又发了新消息，还是已撤回。自动回复前也会检查，避免重复回复。</small>
@@ -300,41 +331,35 @@ const sendCap = computed(() => bili.value ? 'dm.text' : 'im.send_text')
         <t-button :disabled="!available(deliveryCap)" @click="reconcile()">查询是否发成功</t-button>
       </div>
     </section>
-    <section>
-      <h4>手动发送测试私信</h4>
-      <small v-if="bili">请先从最近记录选一条私信。已互关好友可直接发送，未互关时需选择对方最新一条还没回复过的私信。</small>
-      <div class="bar">
-        <input v-model="peer" :placeholder="bili ? '对方 B 站 UID (peer_id)' : '对方账号 (peer_id)'">
-        <template v-if="bili">
-          <input v-model="reply.msg_key" placeholder="消息编号 (msg_key)"><input v-model="reply.seq" placeholder="消息序号 (seq)">
-          <input v-model="reply.occurred_at" placeholder="发送时间 (occurred_at)">
-        </template>
-        <textarea v-model="text" :placeholder="'私信正文，最多 ' + p.settings.dm_reply_max_chars + ' 字'" />
-        <t-popconfirm :content="'确定向 ' + peer + ' 发送真实私信？'" @confirm="send">
-          <t-button theme="danger" :disabled="!available(sendCap) || busy">发送测试私信</t-button>
-        </t-popconfirm>
-        <t-button v-if="receipt" variant="outline" :disabled="!available(deliveryCap)" @click="reconcile(receipt)">核对这次是否发成功</t-button>
-      </div>
-    </section>
-    <section v-if="report" aria-live="polite">
+    </div>
+    <p v-if="busy" role="status" class="notice">测试中…</p>
+    <section v-else-if="report" class="test-result" aria-live="polite">
       <h4>测试结果 · {{ report.name }}</h4>
       <div class="bar">{{ report.status }} · {{ report.ms }} ms
         <t-button size="small" variant="outline" @click="emit('copy', report.json)">复制 JSON</t-button>
       </div>
       <p v-if="report.explanation">{{ report.explanation }}</p>
       <p v-if="report.summary">{{ report.summary }}</p>
-      <pre>{{ report.json }}</pre>
+      <details :key="report.json">
+        <summary>原始 JSON</summary>
+        <pre>{{ report.json }}</pre>
+      </details>
     </section>
   </fieldset>
 </template>
 
 <style scoped>
+.test-tabs { margin-top: 16px; }
+.test-result { margin-top: 14px; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+.test-result p { margin: 8px 0; white-space: pre-wrap; }
+.test-result details { padding-bottom: 0; border: none; }
 .tests { min-width: 0; margin: 0; border: 0; padding: 0; overflow-wrap: anywhere }
 section, article, details { padding: 14px 0; border-bottom: 1px solid var(--border) }
 details h4 { margin-top: 16px }
 h4 { margin: 0 0 10px }
 small { display: block; color: var(--muted); margin: 6px 0 }
 summary { cursor: pointer; color: var(--primary) }
+.bar > * { min-width: 0; max-width: 100%; }
 .bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap }
 input { flex: 1 1 185px; min-width: 0 }
 label { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; width: 100% }

@@ -155,16 +155,14 @@ func (w Worker) Run(ctx context.Context, ledger turnLedger, t *store.Turn) {
 				break
 			}
 		}
-		videoTurn := t.VideoFeed != ""
 		if w.VideoContext != nil && (!t.Proactive || t.EventKind == "qq_message") {
 			if video := w.VideoContext(run, t.Message); video != "" {
-				videoTurn = true
 				input = append(input, model.Message{Role: "user", Kind: "context", Text: video})
 			}
 		}
-		if !videoTurn {
-			input = w.withImages(run, ledger, t, input, active)
-		}
+		// ChatImages selects real image segments only. A video can accompany
+		// photos or merged forwards that still belong to this turn.
+		input = w.withImages(run, ledger, t, input, active)
 		text, err = w.Gateway.Chat(run, t.ID, input, active)
 		if canShare && err == nil && model.VideoShareIntent(text) {
 			t.VideoReply = text
@@ -191,8 +189,8 @@ func (w Worker) Run(ctx context.Context, ledger turnLedger, t *store.Turn) {
 		text = ""
 	}
 	if v := t.ScheduledVideo; v != nil && text != "" && code == "" {
-		if t.Message.Kind == "dm" {
-			t.VideoShare = &qq.VideoShare{Title: v.Title, Note: strings.TrimSpace(strings.ReplaceAll(text, v.URL, "")), URL: v.URL}
+		if t.Message.Kind == "dm" || t.Message.Kind == "group" {
+			t.VideoShare = &qq.VideoShare{Title: v.Title, Note: videoNote(text), URL: v.URL}
 		}
 		if !strings.Contains(text, v.Title) {
 			text = v.Title + "\n" + text
@@ -221,6 +219,10 @@ func (w Worker) Run(ctx context.Context, ledger turnLedger, t *store.Turn) {
 	}
 	stop()
 	<-watchDone
+	// A veto applies to every action, including an earlier sticker suggestion.
+	if t.Proactive && t.Message.Kind == "group" && text == "" {
+		t.ParticipationAction, t.ParticipationAngle = "", ""
+	}
 	db, cancel = context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	finish, span := telemetry.Start(db, "chat.finish_turn")
@@ -230,6 +232,14 @@ func (w Worker) Run(ctx context.Context, ledger turnLedger, t *store.Turn) {
 	}
 	telemetry.End(span, err, "database_unavailable")
 	telemetry.Fail(turnSpan, code, "")
+}
+
+var videoNoteURL = regexp.MustCompile(`(?i)https?://[a-z0-9._~:/?#@!$&'*+=%-]+`)
+
+func videoNote(text string) string {
+	text, _ = qq.ExtractPokeIntent(text)
+	text, _ = sticker.ExtractIntent(text)
+	return strings.TrimSpace(videoNoteURL.ReplaceAllString(text, ""))
 }
 
 func (w Worker) analyzeMemory(ctx context.Context, ledger turnLedger, t *store.Turn, files turnFiles) {
@@ -281,7 +291,10 @@ func (w Worker) analyzeMemory(ctx context.Context, ledger turnLedger, t *store.T
 	}
 }
 
-const unreadableImageHint = "当前消息带有图片，但这次未能读取图片内容。"
+const (
+	unreadableImageHint = "当前消息带有图片，但这次未能读取图片内容。"
+	partialImageHint    = "本轮只读到了部分图片，其余图片未能加载。"
+)
 
 type chatImageStore interface {
 	ChatImages(context.Context, *store.Turn) ([]store.ChatImage, error)
@@ -289,6 +302,13 @@ type chatImageStore interface {
 }
 
 func (w Worker) withImages(ctx context.Context, ledger chatImageStore, t *store.Turn, input []model.Message, active func(context.Context) bool) []model.Message {
+	// One budget for the entire batch, leaving time for generation and fallback.
+	budget := 25 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(deadline)-25*time.Second)
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
 	input, forwardImages := w.withForwards(ctx, ledger, t, input)
 	images, err := ledger.ChatImages(ctx, t)
 	if err != nil {
@@ -315,6 +335,7 @@ func (w Worker) prepareImages(ctx context.Context, t *store.Turn, input []model.
 	knownSticker func(context.Context, string, qq.Segment, []byte) (bool, []string, error)) []model.Message {
 	byEvent := make(map[string][]string)
 	labels := make(map[string][]string)
+	loaded := 0
 	remaining := store.MaxChatVisionTurnBytes
 	images = images[:min(20, len(images))]
 	edge := 1920
@@ -324,7 +345,7 @@ func (w Worker) prepareImages(ctx context.Context, t *store.Turn, input []model.
 		edge = 1280
 	}
 	for i, image := range images {
-		if w.Download == nil || !active(ctx) {
+		if ctx.Err() != nil || w.Download == nil || !active(ctx) {
 			break
 		}
 		// Raw bytes live only inside this call and are released before downloading
@@ -342,6 +363,7 @@ func (w Worker) prepareImages(ctx context.Context, t *store.Turn, input []model.
 			continue
 		}
 		byEvent[image.Event] = append(byEvent[image.Event], data)
+		loaded++
 		// Forward placeholders belong to their original speakers' transcript;
 		// they must not replace direct-message image placeholders on this event.
 		if !image.FromForward {
@@ -351,16 +373,16 @@ func (w Worker) prepareImages(ctx context.Context, t *store.Turn, input []model.
 		remaining -= len(encoded)/4*3 - (len(encoded) - len(strings.TrimRight(encoded, "=")))
 	}
 	out := attachChatImages(input, byEvent, labels)
-	if len(byEvent) == 0 {
-		out = append(out, model.RuntimeMessage(unreadableImageHint))
+	if loaded == 0 {
+		return append(out, model.RuntimeMessage(unreadableImageHint))
 	}
-	if len(byEvent) > 0 {
-		if t.UserSentSticker {
-			return withStickerTurnHint(t, out)
-		}
-		out = append(out, model.RuntimeMessage("本轮带有图片，严禁描述画面外观或当解说员复述图里有什么；直接像熟人扫一眼一样给一句看法、槽点或情绪反应。"))
+	if loaded < len(images) {
+		out = append(out, model.RuntimeMessage(partialImageHint))
 	}
-	return out
+	if t.UserSentSticker {
+		return withStickerTurnHint(t, out)
+	}
+	return append(out, model.RuntimeMessage("本轮带有图片，严禁描述画面外观或当解说员复述图里有什么；直接像熟人扫一眼一样给一句看法、槽点或情绪反应。"))
 }
 
 func (w Worker) prepareImage(ctx context.Context, t *store.Turn, image store.ChatImage, remaining int,
@@ -414,15 +436,6 @@ func attachChatImages(input []model.Message, byEvent, labels map[string][]string
 		out = append(out, m)
 	}
 	return out
-}
-
-func addChatImage(byEvent, labels map[string][]string, event string, raw []byte, label string) {
-	data, err := store.ChatImageData(raw)
-	if err != nil {
-		return
-	}
-	byEvent[event] = append(byEvent[event], data)
-	labels[event] = append(labels[event], label)
 }
 
 func withStickerTurnHint(t *store.Turn, input []model.Message) []model.Message {

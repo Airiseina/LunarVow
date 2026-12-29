@@ -104,10 +104,6 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 	if !enabled {
 		return false, nil
 	}
-	admin := p.AdminID
-	if in != nil && in.AdminID != "" {
-		admin = in.AdminID
-	}
 	key, err := tx.Exec(ctx, `INSERT INTO qq_ingress_keys(source_id,dedup_key) VALUES($1,$2) ON CONFLICT DO NOTHING`, s.SourceID, m.DedupKey)
 	if err != nil {
 		return false, err
@@ -127,7 +123,7 @@ func (s *QQStore) accept(ctx context.Context, m qq.Message, p qq.Policy, in *Cha
 		}
 		return false, tx.Commit(ctx)
 	}
-	allowed, err := s.replyAllowed(ctx, tx, m.Kind, m.Actor, m.Group, admin, redline.Clear)
+	allowed, err := s.replyAllowed(ctx, tx, m.Kind, m.Actor, m.Group, redline.Clear)
 	if err != nil {
 		return false, err
 	}
@@ -527,7 +523,7 @@ func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDel
 		code = "payload_changed"
 	}
 	if code == "" {
-		allowed, err := s.replyAllowed(ctx, tx, d.Kind, d.Owner, d.Group, p.AdminID, p.CheckText(d.Text))
+		allowed, err := s.replyAllowed(ctx, tx, d.Kind, d.Owner, d.Group, p.CheckText(d.Text))
 		if err != nil {
 			return nil, err
 		}

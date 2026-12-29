@@ -274,23 +274,6 @@ func pluginFulfills(m ExternalManifest) []byte {
 	return raw
 }
 
-// RecordFailedPluginRun records pre-send failures even if a hot switch was changed during remote IO.
-func (s ExternalPlugins) RecordFailedPluginRun(ctx context.Context, id string, r ExternalRun) (ExternalRun, error) {
-	tx, e := s.Pool.Begin(ctx)
-	if e != nil {
-		return r, e
-	}
-	defer tx.Rollback(ctx)
-	e = tx.QueryRow(ctx, `INSERT INTO external_plugin_runs(source_id,plugin_id,trigger_kind,idempotency_key,title,item_count,summary_json,delivery_report,state,error,finished_at) VALUES($1,$2,$3,$4,$5,0,'{}','[]','failed',$6,now()) RETURNING id,state,created_at,finished_at`, s.SourceID, id, r.TriggerKind, r.IdempotencyKey, r.Title, r.Error).Scan(&r.ID, &r.State, &r.CreatedAt, &r.FinishedAt)
-	if e != nil {
-		return r, e
-	}
-	if _, e = tx.Exec(ctx, `UPDATE external_plugins SET last_run_at=now(),last_status='failed',last_summary=$2,updated_at=now() WHERE plugin_id=$1`, id, r.Error); e != nil {
-		return r, e
-	}
-	return r, tx.Commit(ctx)
-}
-
 func pluginChatTriggers(m ExternalManifest) []byte {
 	if m.ChatTriggers == nil {
 		return []byte(`[]`)

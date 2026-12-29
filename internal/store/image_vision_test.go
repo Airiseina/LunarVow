@@ -73,7 +73,7 @@ func TestChatLargeImagesAndStickerPreview(t *testing.T) {
 
 	stickerRaw := noisePNG(t, 1024, 768)
 	before := append([]byte(nil), stickerRaw...)
-	data, err = StickerVisionData(stickerRaw)
+	data, err = stickerVisionData(t.Context(), stickerRaw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestChatLargeImagesAndStickerPreview(t *testing.T) {
 	if err = png.Encode(&large, image.NewGray(image.Rect(0, 0, 4000, 3000))); err != nil {
 		t.Fatal(err)
 	}
-	data, err = ChatImageData(large.Bytes())
+	data, err = PrepareChatVisionImage(t.Context(), large.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func TestChatLargeImagesAndStickerPreview(t *testing.T) {
 	if err = jpeg.Encode(&large, image.NewGray(image.Rect(0, 0, 4000, 3000)), &jpeg.Options{Quality: 85}); err != nil {
 		t.Fatal(err)
 	}
-	data, err = ChatImageData(large.Bytes())
+	data, err = PrepareChatVisionImage(t.Context(), large.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +160,7 @@ func TestWebPHeadersAndBudgets(t *testing.T) {
 		if err != nil || w != 640 || h != 480 {
 			t.Fatal(kind, w, h, err)
 		}
-		data, err := ChatImageData(raw)
+		data, err := PrepareChatVisionImage(t.Context(), raw)
 		if err != nil || !strings.HasPrefix(data, "data:image/webp;base64,") || !bytes.Equal(visionBytes(t, data), raw) {
 			t.Fatal(kind, err)
 		}
@@ -168,7 +168,7 @@ func TestWebPHeadersAndBudgets(t *testing.T) {
 			t.Fatal("remaining budget ignored")
 		}
 		for _, bad := range [][]byte{raw[:len(raw)-1], webPFixture(kind, 10000, 10000, 0), webPFixture(kind, 640, 480, 4<<20)} {
-			if _, err := ChatImageData(bad); err == nil {
+			if _, err := PrepareChatVisionImage(t.Context(), bad); err == nil {
 				t.Fatal("bad WebP accepted", kind)
 			}
 		}
@@ -177,12 +177,12 @@ func TestWebPHeadersAndBudgets(t *testing.T) {
 	if len(rawAtLimit) != 4<<20 {
 		t.Fatal("fixture size", len(rawAtLimit))
 	}
-	if _, err := ChatImageData(rawAtLimit); err != nil {
+	if _, err := PrepareChatVisionImage(t.Context(), rawAtLimit); err != nil {
 		t.Fatal("4 MiB WebP rejected", err)
 	}
 	raw := webPFixture("VP8X", 640, 480, 0)
 	raw[8] = 'X'
-	if _, err := ChatImageData(raw); err == nil {
+	if _, err := PrepareChatVisionImage(t.Context(), raw); err == nil {
 		t.Fatal("invalid WEBP signature accepted")
 	}
 }
@@ -204,12 +204,12 @@ func TestAnimatedPreviewAndGIFBomb(t *testing.T) {
 	}
 	raw := buf.Bytes()
 	before := append([]byte(nil), raw...)
-	data, err := StickerVisionData(raw)
+	data, err := stickerVisionData(t.Context(), raw)
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertPreview(t, data, 1024, 1<<20)
-	clean, err := stickerPixels(raw)
+	clean, err := stickerPixelsContext(t.Context(), raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,6 +271,8 @@ func TestKnownChatStickerSQLNoBareTag(t *testing.T) {
 }
 
 func TestLargeChatPhotoSkipsStickerPixels(t *testing.T) {
+	// Allocate the fixture outside the deadline measuring the lookup.
+	raw := make([]byte, MaxStickerBytes+1)
 	// A held gate proves this path does no pixel decoding or database IO.
 	release, err := acquireImageDecode(t.Context())
 	if err != nil {
@@ -279,7 +281,7 @@ func TestLargeChatPhotoSkipsStickerPixels(t *testing.T) {
 	defer release()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	known, _, err := (&QQStore{}).KnownChatSticker(ctx, "", qq.Segment{}, make([]byte, MaxStickerBytes+1))
+	known, _, err := (&QQStore{}).KnownChatSticker(ctx, "", qq.Segment{}, raw)
 	if known || err != nil || ctx.Err() != nil {
 		t.Fatal("large photo went through sticker decoding", err)
 	}

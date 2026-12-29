@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"regexp"
 	"strings"
@@ -52,7 +53,16 @@ func (g *Gateway) DigestPlugin(ctx context.Context, req PluginDigestRequest) (Pl
 		messages = append(messages, Message{Role: "user", Text: req.User})
 		var validate []func(string) error
 		if req.JSONObject {
-			validate = append(validate, func(text string) error { _, err := jsonobject.Extract(text); return err })
+			validate = append(validate, func(text string) error {
+				object, err := jsonobject.Extract(text)
+				if err != nil {
+					return err
+				}
+				if !json.Valid([]byte(object)) {
+					return Failure{Code: "invalid_json_object"}
+				}
+				return nil
+			})
 		}
 		out, err := g.generate(call, Call{Operation: op, Revision: rev.ID, Role: "digest", Purpose: "plugin", Target: DigestTarget(rev.Bindings)}, messages, req.MaxTokens, 1, 180*time.Second, func(c context.Context) bool { return c.Err() == nil }, validate...)
 		return out.Text, err

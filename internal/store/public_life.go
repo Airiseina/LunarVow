@@ -17,9 +17,12 @@ func (s *QQStore) publicLifeState(ctx context.Context, now time.Time) string {
 
 func (s *QQStore) publicLifeActivity(ctx context.Context) string {
 	var parts []string
-	rows, err := s.Pool.Query(ctx, `SELECT action,left(payload_summary,250),done_at FROM (
- SELECT action,payload_summary,done_at,row_number() OVER(PARTITION BY action ORDER BY done_at DESC,id DESC) n
- FROM bot_profile_actions WHERE source_id=$1 AND state='done' AND done_at>=now()-interval '24 hours'
+	rows, err := s.Pool.Query(ctx, `SELECT action,left(summary,250),done_at FROM (
+ SELECT action,CASE action WHEN 'send_qzone_msg' THEN payload->>'content'
+ WHEN 'like_qzone' THEN '赞了好友的动态' WHEN 'comment_qzone' THEN '评论了好友的动态'
+ ELSE payload_summary END AS summary,done_at,row_number() OVER(PARTITION BY action ORDER BY done_at DESC,id DESC) n
+ FROM bot_profile_actions a WHERE source_id=$1 AND state='done' AND done_at>=now()-interval '24 hours'
+ AND `+publicProfileAction+`
  AND action IN ('set_qq_avatar','set_self_longnick','send_qzone_msg','like_qzone','comment_qzone')) h WHERE n=1 ORDER BY done_at DESC LIMIT 5`, s.SourceID)
 	if err != nil {
 		return strings.Join(parts, "\n")

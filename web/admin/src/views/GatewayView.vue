@@ -147,7 +147,17 @@ function canBrowse(p: GatewayPlatform) {
   return p.enabled && p.effective_capabilities.some(c => p.protocol === 'bilicat.v1' ? c === 'video.popular' || c === 'video.recommend' : c === 'browse_feed' || c === 'content.browse')
 }
 function tripped(state: string) { return state === 'open' || state === 'half_open' }
-function warning(p: GatewayPlatform) { return p.health_json?.circuits?.some(c => tripped(c.state)) }
+function health(p: GatewayPlatform) {
+  if (!p.online) return { label: '离线', tone: '' }
+  const { state, auth, circuits } = p.health_json || {}
+  const trippedCircuit = circuits?.some(c => tripped(c.state))
+  const healthy = ['ok', 'ready', 'healthy', 'online'].includes(state || '')
+  const authIssue = auth && !['ok', 'ready', 'authenticated'].includes(auth)
+  return {
+    label: [state || '未上报', authIssue && '认证 ' + auth, trippedCircuit && '存在熔断'].filter(Boolean).join(' · '),
+    tone: trippedCircuit || authIssue ? 'bad' : healthy ? 'good' : state ? 'warn' : '',
+  }
+}
 const capabilities: Record<string, [string, string]> = {
   'im.receive': ['接收私信', '接收客户端转发的新消息'],
   'dm.text': ['发送私信', '向对话方发送文字回复'],
@@ -213,7 +223,7 @@ onMounted(load)
     <h2>还没有接入平台</h2><p class="muted">新增平台后，将一次性 Token 配置到对应客户端。</p>
   </section>
 
-  <GatewayBindings v-if="rows.length" :platforms="rows.map(r=>r.p)" />
+  <p v-if="loading && !rows.length" class="card empty" role="status">正在读取平台…</p>
   <div class="platforms">
     <article v-for="row in rows" :key="row.p.id" class="card platform">
       <div class="actions">
@@ -226,7 +236,7 @@ onMounted(load)
       <div class="facts">
         <span>最近在线<br>{{ date(row.p.last_seen_at) }}</span>
         <span>生效能力<br>{{ row.p.effective_capabilities.length }} 项</span>
-        <span>健康状态<br><span :class="warning(row.p) ? 'error' : ''">{{ warning(row.p) ? '存在熔断' : row.p.online ? '正常' : '离线' }}</span></span>
+        <span>健康状态<br><span class="pill" :class="health(row.p).tone">{{ health(row.p).label }}</span></span>
       </div>
       <div class="actions">
         <t-button :disabled="loading" @click="manage(row)">管理配置</t-button>
@@ -234,6 +244,7 @@ onMounted(load)
       </div>
     </article>
   </div>
+  <GatewayBindings v-if="rows.length" :platforms="rows.map(r => r.p)" />
   <t-drawer :visible="!!d" :header="d?.p.display_name || d?.p.platform" size="720px" :footer="false" @update:visible="!$event && (d = undefined)">
     <template v-if="d">
       <div class="tabs">
@@ -252,11 +263,11 @@ onMounted(load)
           <div class="field">显示名称<input v-model="d.name" aria-label="显示名称" :placeholder="d.p.platform"></div>
           <div class="line">
             <div>私信自动回复<small>收到私信后，使用本平台账号回复。</small></div>
-            <t-switch v-model="d.settings.dm_enabled" />
+            <t-switch v-model="d.settings.dm_enabled" aria-label="私信自动回复" />
           </div>
           <div class="line">
             <div>定时公开巡航<small>在活跃时段抓取公开内容。间隔填 0 时按每日次数均分。</small></div>
-            <t-switch v-model="d.settings.browse_enabled" />
+            <t-switch v-model="d.settings.browse_enabled" aria-label="定时公开巡航" />
           </div>
           <div class="form-grid">
             <div v-for="[key, title, min, max] in numeric" :key="key" class="field">
@@ -269,7 +280,7 @@ onMounted(load)
               <select v-else-if="f.type === 'select'" v-model="d.values[f.key]" :aria-label="f.label || f.key">
                 <option v-for="o in f.options" :key="optionValue(o)" :value="optionValue(o)">{{ optionLabel(o) }}</option>
               </select>
-              <t-switch v-else-if="f.type === 'boolean'" v-model="d.values[f.key]" />
+              <t-switch v-else-if="f.type === 'boolean'" v-model="d.values[f.key]" :aria-label="f.label || f.key" />
               <input v-else-if="f.type === 'number'" v-model.number="d.values[f.key]" :aria-label="f.label || f.key" type="number" step="any" :min="f.min" :max="f.max">
               <input v-else v-model="d.values[f.key]" :aria-label="f.label || f.key">
             </div>
@@ -287,7 +298,7 @@ onMounted(load)
           </div>
         </form>
         <section v-else-if="tab === 1" class="stack">
-          <div class="line">启用平台<t-switch v-model="d.enabled" /></div>
+          <div class="line">启用平台<t-switch v-model="d.enabled" aria-label="启用平台" /></div>
           <div>实际生效能力 = 客户端声明 ∩ 管理员授权<small>可以提前授权。生效能力变化后，客户端需重新连接。</small></div>
           <div v-for="cap in d.choices" :key="cap" class="line">
             <input v-model="d.grants" type="checkbox" :value="cap" :aria-label="capabilities[cap]?.[0] || cap">
@@ -299,8 +310,6 @@ onMounted(load)
           </div>
           <div><t-button @click="saveGrants(d)">保存授权</t-button></div>
         </section>
-        <GatewayTests v-else-if="tab === 2" :key="d.p.id" :p="d.p" :can-browse="canBrowse(d.p)"
-          @copy="copy" @refresh="refreshTests(d)" />
         <section v-else-if="tab === 3" class="stack">
           <t-button :disabled="!d.p.online" @click="updateHealth(d)">立即探测健康</t-button>
           <div class="connection facts">
@@ -316,7 +325,7 @@ onMounted(load)
             <t-button v-if="tripped(c.state)" variant="outline" @click="reset(d, c)">复位熔断</t-button>
           </div>
         </section>
-        <section v-else class="stack">
+        <section v-else-if="tab === 4" class="stack">
           <div class="line">
             <div>连接凭据<small>轮换后旧 Token 立即失效，请同步更新客户端配置。</small></div>
             <t-popconfirm content="旧 Token 将立即失效，确定轮换？" @confirm="rotate(d)"><t-button variant="outline">轮换 Token</t-button></t-popconfirm>
@@ -328,6 +337,10 @@ onMounted(load)
         </section>
       </fieldset>
     </template>
+    <KeepAlive :max="1">
+      <GatewayTests v-if="d && tab === 2" :key="d.p.id" :p="d.p" :can-browse="canBrowse(d.p)"
+        :disabled="pending.has(d.p.id)" @copy="copy" @refresh="d && refreshTests(d)" />
+    </KeepAlive>
   </t-drawer>
   <t-dialog v-model:visible="creating" header="新增接入平台" :confirm-loading="pending.has('new')" @confirm="create">
     <div class="stack">
@@ -352,15 +365,15 @@ onMounted(load)
 
 <style scoped>
 .page-heading, .line, .facts { flex-wrap: wrap }
-.platforms { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: 18px }
+.platforms { margin-bottom: 22px; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: 18px }
 .platform, .stack, .field, .connection { display: grid; gap: 16px; min-width: 0; overflow-wrap: anywhere }
 .platform, h2, h3 { margin: 0 }
 .platform .facts, .line { border-bottom: 1px solid var(--border); padding-bottom: 14px }
 .facts, .line { display: flex; align-items: center; justify-content: space-between; gap: 12px }
 .facts, code { font-size: 13px }
 .grow { flex: 1 }
-.tabs { display: grid; grid-template-columns: repeat(5, 1fr); max-width: none; margin-bottom: 18px }
-.tabs button { padding: 8px 2px }
+.tabs { width: 100%; margin-bottom: 18px }
+.tabs button { padding: 8px 10px; flex: 1 0 auto }
 fieldset { padding: 0; border: 0; margin: 0; min-width: 0 }
 .connection { padding: 16px; background: var(--bg); border-radius: 8px; margin-bottom: 16px }
 .field { gap: 6px; align-content: start }
@@ -369,7 +382,6 @@ div > small, details small { display: block; margin-top: 4px }
 textarea { width: 100% }
 summary { cursor: pointer; color: var(--primary) }
 @media (max-width: 540px) {
-  .tabs { grid-template-columns: repeat(2, 1fr) }
   .platform { padding: 14px }
 }
 </style>

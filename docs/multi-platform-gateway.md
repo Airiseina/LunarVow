@@ -1,19 +1,21 @@
 # 多平台聚合网关（Multi-Platform Aggregation Gateway）架构与实施指南
 
-> **当前实现（2026-12-18）** 主仓已接入网关、账号绑定、视频分享和管理台。下文的迁移设计与开发步骤记录原始方案，独立客户端的能力以运行时握手和实授权限为准。
-> QQ 好友私聊的 B 站视频经 NapCat 生成原生小程序卡片，生成失败或明确拒收时改发链接。见[发送契约与排障](#bilibili)。
+> **当前实现（2026-12-29）** 主仓已接入网关、账号绑定、视频分享（含真实视频封面与群定时卡片）和管理台。下文的迁移设计与开发步骤记录原始方案，独立客户端的能力以运行时握手和实授权限为准。
+> QQ 好友私聊及已准入高分群的定时/主动开场 B 站视频经 NapCat 生成原生小程序卡片（带视频首页封面图），生成失败或明确拒收时改发链接。见[发送契约与排障](#bilibili)。
 
 ---
 
 <a id="bilibili"></a>
 ## B 站原生视频分享
 
-QQ 好友私聊、跨平台绑定转发、后台测试和含视频的定时私聊共用这一流程。入站卡片仅供提取视频信息，绝不复用用户提交的 Ark。群聊与普通正文中的网址不自动转卡片。
+QQ 好友私聊、跨平台绑定转发、后台测试、含视频的定时私聊及已准入高分群的定时/主动开场见闻分享共用这一流程。入站卡片仅供提取视频信息，绝不复用用户提交的 Ark。普通聊天正文中的网址不自动转卡片。
 
-1. 发送器用 5 秒预算调用 [`get_mini_app_ark`](https://napcat.apifox.cn/227738594e0)。传入 `type=bili`、标题、推荐语、小程序页面 `jumpUrl` 和网页 `webUrl`。Sera 当前视频元数据没有封面，`picUrl` 使用 B 站小程序图标。
-2. [NapCat 4.18.42](https://github.com/NapNeko/NapCatQQ/blob/v4.18.42/packages/napcat-onebot/action/extends/GetMiniAppArk.ts) 默认返回可发送的 Ark 对象，也兼容文档中的 `data.data.ark` 字符串。发送器用 `send_private_msg` 单发一个 `json` 段，不混入引用、文字或表情。
-3. 无可用卡片时直接发送标题、推荐语与链接。平台明确拒绝卡片时，同一 action 再尝试一次链接。已提交但超时、异步响应或缺少有效回执时保留未知状态，避免收件人收到两份。已确认的卡片若在客户端显示异常，服务端无法感知。
-4. 收到链接时，在日志按 `action_id` 查找「视频卡片生成失败」或「视频卡片被拒收」。前者先检查 NapCat 的 Packet 服务与该扩展 Action 是否可用，后者检查账号和平台发送状态。后台入队成功后仍须等待 QQ 回执。
+1. 发送器先在事务外解析视频封面：若未携带封面图，调用公开接口 `https://api.bilibili.com/x/web-interface/view`（2 秒超时、singleflight 去重、30 分钟有界缓存）读取 `data.pic` 并归一为 `https://`，失败时优雅回退 B 站小程序图标。
+2. 发送器用 8 秒预算调用 [`get_mini_app_ark`](https://napcat.apifox.cn/227738594e0)，传入 `type=bili`、单行规整后的标题与推荐语、封面 `picUrl`、小程序页面 `jumpUrl` 和网页 `webUrl`（`get_mini_app_ark` 不计入已发气泡次数）。
+3. [NapCat 4.18.42](https://github.com/NapNeko/NapCatQQ/blob/v4.18.42/packages/napcat-onebot/action/extends/GetMiniAppArk.ts) 默认返回可发送的 Ark 对象，也兼容文档中的 `data.data.ark` 字符串。发送器使用中间回执（`action:<id>:part-1`）单发一个 `json` 段，不混入引用、文字或表情。
+4. 无可用卡片时直接以主回执发送标题、推荐语与链接。平台明确拒绝卡片时，中间回执不会提前将动作结算为 `not_sent`，同一 action 随即以主回执再尝试一次链接。已提交但超时、异步响应或缺少有效回执时保留未知状态，避免收件人收到两份。已确认的卡片若在客户端显示异常，服务端无法感知。
+5. 收到链接时，在日志按 `action_id` 查找「视频卡片发送失败，改发链接」，根据 `stage`（`build_ark` / `send_card`）、`retcode`、`code` 与 `duration_ms` 排查：前者先检查 NapCat 的 Packet 服务与该扩展 Action 是否可用，后者检查账号和平台发送状态。后台入队成功后仍须等待 QQ 回执。
+6. 视频阅读与跨平台对话：单轮最多并发解析 3 条视频（含直接引用卡片），官方 AI 总结或字幕缺失时结合标题、简介、热评与弹幕保留已有事实；跨平台合并历史不再向对话文本拼接 `[B站]`/`[QQ]` 前缀，改通过独立 `channel_context` 块告知当前平台与来源上下文。
 
 ### 巡航与熔断
 

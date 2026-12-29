@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -212,11 +213,11 @@ func (p Policy) Normalize(raw []byte) (m Message, reason string) {
 	for _, s := range parts {
 		if s.Type == "json" {
 			v, ok := unpackVideoCard(s.Data["data"])
-			if !ok || len(m.VideoCards) >= 2 {
+			if !ok || len(m.VideoCards) >= maxVideoRefs || slices.ContainsFunc(m.VideoCards, func(existing VideoCard) bool { return existing.key() == v.key() }) {
 				continue
 			}
 			m.VideoCards = append(m.VideoCards, v)
-			s = Segment{Type: "bilibili_video", Data: map[string]string{"url": v.URL, "title": v.Title, "author": v.Author}}
+			s = Segment{Type: "bilibili_video", Data: map[string]string{"url": v.URL, "title": v.Title, "author": v.Author, "pic_url": v.PicURL}}
 		}
 		if s.Type == "text" {
 			text.WriteString(s.Data["text"])

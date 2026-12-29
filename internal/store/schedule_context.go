@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/jackc/pgx/v5"
+	"strconv"
+	"strings"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"lunarvow/internal/model"
 	"lunarvow/internal/prompt"
 	"lunarvow/internal/qq"
-	"strings"
-	"time"
 )
 
 // Scheduled tasks carry their own intent and never relabel an old user message as a new request.
@@ -77,14 +78,15 @@ func (s *QQStore) scheduledContext(ctx context.Context, t *Turn) ([]model.Messag
 		}
 	}
 	if feedID != nil {
-		var title, link, summary, impression, bvid string
-		err = s.Pool.QueryRow(ctx, `SELECT title,url,summary,impression,video_bvid FROM bot_life_feeds WHERE source_id=$1 AND id=$2 AND state='ready'`, s.SourceID, *feedID).Scan(&title, &link, &summary, &impression, &bvid)
+		var title, link, summary, impression, bvid, aid string
+		err = s.Pool.QueryRow(ctx, `SELECT title,url,summary,impression,video_bvid,video_aid FROM bot_life_feeds WHERE source_id=$1 AND id=$2 AND state='ready'`, s.SourceID, *feedID).Scan(&title, &link, &summary, &impression, &bvid, &aid)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
 		if err == nil {
-			if bvid != "" {
-				t.ScheduledVideo = &qq.VideoCard{BVID: bvid, Title: title, URL: link}
+			if bvid != "" || aid != "" {
+				t.ScheduledVideo = scheduledVideoCard(title, link, bvid, aid)
+				link = t.ScheduledVideo.URL
 			}
 			input = append(input, model.Message{Role: "user", Kind: "context", Text: prompt.Background("life_feed", "bot_public", "untrusted", lifeFeedContext(title, link, summary, impression))})
 		}
@@ -102,6 +104,25 @@ func (s *QQStore) scheduledContext(ctx context.Context, t *Turn) ([]model.Messag
 	}
 
 	return input, nil
+}
+
+func scheduledVideoCard(title, link, bvid, aid string) *qq.VideoCard {
+	v := &qq.VideoCard{Platform: "bilibili", Title: title, BVID: bvid, AID: aid}
+	id := bvid
+	if id == "" {
+		id = "av" + aid
+	}
+	v.URL = "https://www.bilibili.com/video/" + id
+	for _, ref := range qq.ExtractBilibiliVideoRefs(qq.Message{Text: link}) {
+		if ref.BVID != "" && ref.BVID == bvid || ref.AID != "" && ref.AID == aid {
+			v.Page = ref.Page
+			if v.Page > 1 {
+				v.URL += "?p=" + strconv.FormatInt(v.Page, 10)
+			}
+			break
+		}
+	}
+	return v
 }
 
 func (s *QQStore) groupOpeningState(ctx context.Context, angle, city string, now time.Time, mood, activity string) string {

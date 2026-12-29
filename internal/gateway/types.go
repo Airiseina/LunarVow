@@ -28,7 +28,6 @@ type PlatformSession interface {
 	Protocol() string
 	AccountID() string
 	StoreID() string
-	InstanceID() string
 	EffectiveCapabilities() []string
 	HasCapability(string) bool
 	SendDM(context.Context, OutboundRequest) (OutboundResult, error)
@@ -40,6 +39,8 @@ type PlatformSession interface {
 }
 
 type InboundMessage struct {
+	sharedBindingID                                                                                      string
+	memoryEpoch                                                                                          int64
 	candidates                                                                                           []qq.VideoCard
 	selected                                                                                             *qq.VideoCard
 	note                                                                                                 string
@@ -90,6 +91,7 @@ type VideoMetadata struct {
 	CID         string `json:"cid"`
 	Title       string `json:"title"`
 	Description string `json:"description"`
+	PicURL      string `json:"pic,omitempty"`
 	Author      string `json:"author"`
 	Visibility  string `json:"visibility"`
 	Page        int64  `json:"page"`

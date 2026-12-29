@@ -24,7 +24,7 @@ func (s *QQStore) ConfigurePrivateChat(ctx context.Context, p qq.Policy) error {
 	return err
 }
 
-func (s *QQStore) replyAllowed(ctx context.Context, q taskQuery, kind, actor, group, admin string, level redline.Level) (bool, error) {
+func (s *QQStore) replyAllowed(ctx context.Context, q taskQuery, kind, actor, group string, level redline.Level) (bool, error) {
 	if level == redline.Severe {
 		return false, nil
 	}
@@ -40,8 +40,8 @@ func (s *QQStore) replyAllowed(ctx context.Context, q taskQuery, kind, actor, gr
 	return allowed, err
 }
 
-func (s *QQStore) ReplyAllowed(ctx context.Context, kind, actor, group, admin string, level redline.Level) (bool, error) {
-	return s.replyAllowed(ctx, s.Pool, kind, actor, group, admin, level)
+func (s *QQStore) ReplyAllowed(ctx context.Context, kind, actor, group, _ string, level redline.Level) (bool, error) {
+	return s.replyAllowed(ctx, s.Pool, kind, actor, group, level)
 }
 
 func (s *QQStore) PrivateReplyAllowed(ctx context.Context, kind, actor, admin string) (bool, error) {

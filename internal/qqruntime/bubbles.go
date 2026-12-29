@@ -170,21 +170,43 @@ func sendVideoShare(ctx context.Context, d *store.QQDelivery, params, video map[
 	payload := maps.Clone(params)
 	delete(payload, "qq_video")
 	echo := "action:" + d.ActionID
-	build, cancel := context.WithTimeout(ctx, 5*time.Second)
+	if pic, _ := video["picUrl"].(string); pic == "" || pic == qq.DefaultBilibiliIcon {
+		video = maps.Clone(video)
+		video["picUrl"] = videoCovers.resolve(ctx, video)
+	}
+	started := time.Now()
+	warn := func(stage, code string, resp napcat.Response) {
+		fields := []any{"action_id", d.ActionID, "stage", stage, "duration_ms", time.Since(started).Milliseconds(), "status", resp.Status, "code", code, "fallback", "link"}
+		if resp.Retcode != nil {
+			fields = append(fields, "retcode", *resp.Retcode)
+		}
+		log.WarnContext(ctx, "视频卡片发送失败，改发链接", fields...)
+	}
+	build, cancel := context.WithTimeout(ctx, 8*time.Second)
 	response, _, err := send(build, "get_mini_app_ark", video, "")
 	cancel()
 	ark := videoArk(response)
 	card := err == nil && ark != ""
 	if !card {
-		log.WarnContext(ctx, "视频卡片生成失败，改发链接", "action_id", d.ActionID)
+		code := "invalid_ark"
+		if err != nil {
+			code = "ark_request_failed"
+		} else if !response.OK() {
+			_, code, _ = response.Outcome()
+		}
+		warn("build_ark", code, response)
 	}
 	for {
+		attemptEcho := echo
 		if card {
+			// A rejected card is intermediate. Only the fallback may settle as not_sent.
+			attemptEcho += ":part-1"
 			payload["message"] = []qq.Segment{{Type: "json", Data: map[string]string{"data": ark}}}
 		} else {
 			payload["message"] = params["message"]
 		}
-		result, attempted, err := send(ctx, d.Operation, payload, echo)
+		started = time.Now()
+		result, attempted, err := send(ctx, d.Operation, payload, attemptEcho)
 		if err != nil {
 			if attempted {
 				return "unknown", "receipt_not_observed", "", nil
@@ -193,9 +215,8 @@ func sendVideoShare(ctx context.Context, d *store.QQDelivery, params, video map[
 		}
 		state, code, id := result.Outcome()
 		if card && code == "platform_rejected" {
-			log.WarnContext(ctx, "视频卡片被拒收，改发链接", "action_id", d.ActionID)
+			warn("send_card", code, result)
 			card = false
-			echo += ":link"
 			continue
 		}
 		if state == "confirmed" {
@@ -215,16 +236,23 @@ func videoArk(response napcat.Response) string {
 	if json.Unmarshal(response.Data, &body) != nil {
 		return ""
 	}
-	var card struct{ App, Ark string }
+	var card struct {
+		App string
+		Ark json.RawMessage
+	}
 	if json.Unmarshal(body.Data, &card) != nil {
 		return ""
 	}
 	if card.App != "" {
 		return string(body.Data)
 	}
+	var wrapped string
+	if json.Unmarshal(card.Ark, &wrapped) == nil {
+		card.Ark = json.RawMessage(wrapped)
+	}
 	var nested struct{ App string }
-	if json.Unmarshal([]byte(card.Ark), &nested) != nil || nested.App == "" {
+	if json.Unmarshal(card.Ark, &nested) != nil || nested.App == "" {
 		return ""
 	}
-	return card.Ark
+	return string(card.Ark)
 }

@@ -21,6 +21,7 @@ const filter = reactive(defaultFilter())
 const filtered = computed(() => filterTraces(rows.value, filter))
 const failures = computed(() => filterTraces(rows.value, { ...filter, status: 'failed' }).length)
 const paused = ref(false), connected = ref(false), loading = ref(false)
+const retry = ref(0), connection = ref('正在连接')
 const now = ref(Date.now()), error = ref(''), detailError = ref('')
 const selected = ref(''), spanID = ref(''), detail = shallowRef<TraceDetail>()
 const selectedSpan = computed(() => detail.value?.spans.find(s => s.span_id === spanID.value))
@@ -131,14 +132,17 @@ function receive(d: Delta) {
   }
   timer = window.setTimeout(update, 300)
 }
-watch([tab, paused], ([mode, stopped], _, cleanup) => {
+watch([tab, paused, retry], ([mode, stopped], _, cleanup) => {
   if (mode === 'history') historyVisited.value = true
   if (mode !== 'executions') spanID.value = ''
   if (mode !== 'executions' || stopped) return
+  connection.value = '正在连接'
+  let opened = false
   const stream = new EventSource(base + '/stream')
-  stream.onopen = () => { connected.value = true; void refresh() }
+  stream.onopen = () => { opened = true; connection.value = '已连接'; connected.value = true; void refresh() }
   stream.onerror = () => {
     connected.value = false
+    connection.value = opened ? '正在重连' : '连接失败'
     if (!rows.value.length && !snapshot) void refresh()
   }
   stream.addEventListener('delta', event => receive(JSON.parse((event as MessageEvent).data)))
@@ -163,7 +167,7 @@ onBeforeUnmount(() => { request?.abort(); snapshot?.abort() })
   <div class="page-heading">
     <div><h1>链路日志</h1><p>查看每一步准入、检索、生成与送达。</p></div>
     <span v-if="tab === 'executions'" class="pill connection" :class="{ good: connected, bad: !connected && !paused }">
-      {{ paused ? '已暂停' : connected ? '实时连接中' : '正在连接' }}
+      {{ paused ? '已暂停' : connection }}
     </span>
   </div>
   <nav class="tabs trace-tabs" aria-label="链路日志视图">
@@ -188,13 +192,14 @@ onBeforeUnmount(() => { request?.abort(); snapshot?.abort() })
           </button>
         </div>
         <div class="live-tools">
+          <button v-if="!paused && !connected && connection !== '正在连接'" @click="retry++">重试连接</button>
           <t-button variant="text" @click="clearFilter">清空筛选</t-button>
           <t-button variant="outline" @click="paused = !paused"><Play v-if="paused" :size="14" /><Pause v-else :size="14" />{{ paused ? '继续' : '暂停' }}</t-button>
           <t-button variant="outline" :loading="loading" @click="refresh"><RefreshCw :size="14" />刷新</t-button>
         </div>
       </div>
     </section>
-    <p v-if="error" class="error" role="alert">{{ error }}</p>
+    <p v-if="error" class="error" role="alert">执行记录加载失败：{{ error }} <button @click="refresh">重试</button></p>
     <div v-if="filtered.length" class="split-traces">
       <section class="card trace-list">
         <header><strong>执行记录 · {{ filtered.length }}</strong><small class="muted">北京时间</small></header>
@@ -214,7 +219,7 @@ onBeforeUnmount(() => { request?.abort(); snapshot?.abort() })
         </div>
       </section>
       <div ref="timeline" class="timeline">
-        <p v-if="detailError" class="error" role="alert">{{ detailError }}</p>
+        <p v-if="detailError" class="error" role="alert">{{ detailError }} <button @click="loadDetail(selected)">重试</button></p>
         <TraceWaterfall v-if="detail" :detail="detail" :now="now" :selected="spanID" @jump="jump" @inspect="spanID = $event" />
         <div v-else-if="!detailError" class="card empty">正在加载执行线…</div>
       </div>

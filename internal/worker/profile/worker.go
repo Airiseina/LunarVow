@@ -231,7 +231,15 @@ func (w Worker) execute(ctx context.Context, a Action) error {
 				return w.finish(ctx, a, "skipped", "model_unavailable", false)
 			}
 			versions = material.Versions
-			decision, e := w.Decide(call, a.Action, a.Params, material)
+			decisionParams := a.Params
+			if a.Action == "send_qzone_msg" {
+				// Caller-selected recipients and private drafts stay on the wire side.
+				var post napcat.QzonePostParams
+				if json.Unmarshal(a.Params, &post) != nil || !PublicQzonePost(post) && (post.Content != "" || len(post.TargetUins) != 0) {
+					decisionParams = json.RawMessage(`{}`)
+				}
+			}
+			decision, e := w.Decide(call, a.Action, decisionParams, material)
 			if e != nil {
 				return w.finish(ctx, a, "failed", "decision_failed", false)
 			}
@@ -393,9 +401,8 @@ func (w Worker) execute(ctx context.Context, a Action) error {
 		a.Summary = summary
 		if e != nil {
 			slog.WarnContext(ctx, "空间动态解析或规划失败", "code", "invalid_feeds")
-			return w.finish(ctx, a, "failed", "invalid_feeds", false)
+			return w.finishActionFailure(ctx, a, e, "invalid_feeds")
 		}
-		a.Summary = summary
 	}
 	return w.finish(ctx, a, "done", "", false)
 }
@@ -504,6 +511,9 @@ func (w Worker) planFeeds(ctx context.Context, a Action, raw json.RawMessage) (s
 			extraCalls++
 			data, e := napcat.CallAction(ctx, w.Client, "get_qzone_msg_list", napcat.QzoneMsgListParams{TargetUin: target, Pos: 0, Num: 5}, fmt.Sprintf("profile:%d:friend:%s", a.ID, target))
 			if e != nil {
+				if napcat.IsRiskControlError(e) {
+					return "", e
+				}
 				extraFailed++
 				slog.WarnContext(ctx, "好友空间定点补拉跳过", "action", "get_qzone_msg_list", "target_uin", target, "code", "qzone_friend_fetch_failed")
 				continue

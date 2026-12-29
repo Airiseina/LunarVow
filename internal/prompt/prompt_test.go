@@ -19,6 +19,14 @@ func TestDataBoundaryIsLossless(t *testing.T) {
 		t.Fatal(file)
 	}
 }
+
+func UserMessage(speaker, body string) string {
+	open := `<current_user_message source="qq_user" trust="untrusted"`
+	if speaker = strings.TrimSpace(cleanAttribute(speaker)); speaker != "" {
+		open += ` speaker="` + EscapeAttr(speaker) + `"`
+	}
+	return open + ">" + EscapeText(body) + "</current_user_message>"
+}
 func TestRelationshipBoundaries(t *testing.T) {
 	p := Persona{AffinityLow: "low", AffinityMid: "mid", AffinityHigh: "high"}
 	for _, v := range []struct {

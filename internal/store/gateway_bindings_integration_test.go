@@ -128,7 +128,7 @@ func TestGatewayBindingMemory(t *testing.T) {
 	tr := &Turn{ID: event, Thread: x.Scope.Thread, Event: event, Message: qq.Message{Actor: in.Actor, Kind: "dm", Text: "露营"}, Watermark: 1, received: time.Now()}
 	input, e := q.PrepareContext(ctx, tr)
 	check(e)
-	if !strings.Contains(fmt.Sprint(input), "[B站]") || !strings.Contains(input[0].Context.Navigation, "露营达人") || !strings.Contains(fmt.Sprint(input), "兴趣：喜欢露营") {
+	if !strings.Contains(fmt.Sprint(input), "我喜欢露营1") || strings.Contains(fmt.Sprint(input), "[B站]") || !strings.Contains(input[0].Context.Navigation, "露营达人") || !strings.Contains(fmt.Sprint(input), "兴趣：喜欢露营") {
 		t.Fatal(input)
 	}
 	_, err = s.EnqueueGatewayOutboundAction(ctx, GatewayAction{SourceID: p.SourceID, EventID: m.EventID, ThreadID: m.ThreadID, Operation: "send_dm", IdempotencyKey: "reply", Payload: []byte(`{"text":"好啊"}`), ExpiresAt: time.Now().Add(time.Minute)})
@@ -146,6 +146,7 @@ func TestGatewayBindingMemory(t *testing.T) {
 	batch2Exec(t, q, `UPDATE outbox SET payload='{"text":"好啊"}'`)
 	batch2Exec(t, q, `UPDATE actions SET operation='send_dm'`)
 	next := msg("2")
+	var epoch int64
 	shared := func(want bool) {
 		v, e := q.GatewayContext(ctx, *b, next.EventID, "露营")
 		check(e)
@@ -153,11 +154,35 @@ func TestGatewayBindingMemory(t *testing.T) {
 			t.Fatal("leak")
 		}
 		if want {
-			for _, word := range []string{"[QQ]", "[B站]", "露营达人", "喜欢露营"} {
+			epoch = v[0].Context.MemoryEpoch
+			current, err := s.GatewayContextCurrent(ctx, p.SourceID, "42", b.ID, epoch+1)
+			check(err)
+			if current {
+				t.Fatal("accepted mismatched memory epoch")
+			}
+			seen := map[string]string{}
+			for _, message := range v {
+				if message.Kind != "dialogue" {
+					continue
+				}
+				if message.Text != message.OriginalText || strings.HasPrefix(message.Text, "[B站]") || strings.HasPrefix(message.Text, "[QQ]") {
+					t.Fatal("platform leaked into dialogue", message)
+				}
+				seen[message.Text] = message.Channel
+			}
+			if seen["我喜欢露营1"] != "bilibili" || seen["好啊"] != "bilibili" || seen["QQ露营装备"] != "qq" {
+				t.Fatal(seen)
+			}
+			for _, word := range []string{"露营达人", "喜欢露营"} {
 				if !strings.Contains(fmt.Sprint(v)+v[0].Context.Navigation, word) {
 					t.Fatal(word, v)
 				}
 			}
+		}
+		current, err := s.GatewayContextCurrent(ctx, p.SourceID, "42", b.ID, epoch)
+		check(err)
+		if current != want {
+			t.Fatalf("outbound binding current = %v, want %v", current, want)
 		}
 	}
 	shared(true)
@@ -212,4 +237,43 @@ func TestGatewayBindingMemory(t *testing.T) {
 	shared(false)
 	timeline(in.Actor, "", 1)
 	check(change("create"))
+}
+
+func TestGatewayRetryAndSweep(t *testing.T) {
+	q := profileAssetDB(t)
+	s := Store{Pool: q.Pool}
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := s.CreateGatewayPlatform(ctx, GatewayPlatform{Platform: "bilibili", Protocol: "bilicat.v1", AccountID: "77"}, "fixture")
+	check(err)
+	m, err := s.RecordChannelInboxEvent(ctx, ChannelInboxEvent{SourceID: p.SourceID, WireEventID: "1", PlatformMessageID: "1", PeerID: "42", Kind: "im.message", Attachments: []byte(`[{"kind":"share","id":"16","title":"第一集","author":"作者"}]`)})
+	check(err)
+	h, err := s.ListChannelL0History(ctx, p.SourceID, m.ThreadID, 5)
+	check(err)
+	if len(h) != 1 || h[0].Text != "[分享：第一集 · 作者]" {
+		t.Fatal(h)
+	}
+	_, err = s.EnqueueGatewayOutboundAction(ctx, GatewayAction{SourceID: p.SourceID, EventID: m.EventID, ThreadID: m.ThreadID, Operation: "send_dm", IdempotencyKey: "reply", Payload: []byte(`{"text":"好啊"}`), ExpiresAt: time.Now().Add(time.Minute)})
+	check(err)
+	a, err := s.ClaimGatewayOutbox(ctx, p.SourceID)
+	check(err)
+	if a == nil {
+		t.Fatal("missing claim")
+	}
+	check(s.RetryGatewayAction(ctx, *a, "BUSY", 10000))
+	if batch2Count(t, q, "SELECT count(*) FROM outbox WHERE status='pending' AND retry_count=1 AND next_attempt_at>now()") != 1 {
+		t.Fatal("missing backoff")
+	}
+	batch2Exec(t, q, "UPDATE channel_messages SET revoked=true")
+	check(s.SweepGatewayActions(ctx))
+	if batch2Count(t, q, "SELECT count(*) FROM outbox o JOIN actions a ON a.id=o.action_id WHERE o.status='cancelled' AND a.status='not_sent'") != 1 {
+		t.Fatal("revoked action not cancelled")
+	}
+	_, err = s.ListUnresolvedGatewayActions(ctx, p.SourceID)
+	check(err)
 }

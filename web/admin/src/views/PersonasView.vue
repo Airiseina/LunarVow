@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { nextTick, onMounted, reactive, ref } from 'vue'
 import { MessagePlugin } from 'tdesign-vue-next'
 import { Plus, RotateCcw, Sparkles } from 'lucide-vue-next'
 import { api, post } from '../api'
@@ -25,9 +25,11 @@ async function load() {
   try { const data = await api('/api/admin/personas'); personas.value = data.personas; defaults.value = data.default; error.value = '' }
   catch (e: any) { error.value = e.message }
 }
+const nameInput = ref<HTMLInputElement>()
 function edit(p?: Persona) {
   Object.assign(form, blank(), p || { ...defaults.value, id: '', name: '', version: '', is_active: false })
   existing.value = !!p; activate.value = !!p?.is_active; editing.value = true
+  nextTick(() => nameInput.value?.focus())
 }
 function restore() { for (const { key } of sections) form[key] = defaults.value[key] }
 async function save() {
@@ -62,7 +64,7 @@ onMounted(load)
     <form @submit.prevent="save">
       <div class="form-grid">
         <label>ID<input v-model="form.id" :disabled="existing" required maxlength="48" pattern="[a-z0-9][a-z0-9_-]{0,47}" placeholder="例如 sena" /></label>
-        <label>名称<input v-model="form.name" required maxlength="32" placeholder="展示名称" /></label>
+        <label>名称<input ref="nameInput" v-model="form.name" required maxlength="32" placeholder="展示名称" /></label>
         <label>版本<input v-model="form.version" maxlength="120" placeholder="留空自动生成；修改正文自动更新" /></label>
       </div>
       <label v-for="section in sections" :key="section.key" class="prompt-field">
@@ -76,7 +78,8 @@ onMounted(load)
 </template>
 
 <style scoped>
-.persona-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px; }
+.persona-card { min-width: 0; overflow-wrap: anywhere; }
+.persona-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 18px; }
 .persona-card.active { border-color: var(--td-brand-color); }
 .persona-card h2 { display: flex; align-items: center; gap: 8px; }
 .preview { white-space: pre-line; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; min-height: 4.5em; }

@@ -10,8 +10,13 @@ import (
 func TestProfileMemoriesDescribeActionsNaturally(t *testing.T) {
 	for _, tc := range []struct{ action, params, summary, want string }{
 		{"set_self_longnick", `{"longNick":"慢慢来"}`, "", "我把QQ个性签名改成了：慢慢来"},
-		{"send_qzone_msg", `{"content":"听点爵士","images":["profile-asset:7"],"ugc_right":64}`, "", "我发了一条QQ空间说说：听点爵士（带了配图）"},
+		{"send_qzone_msg", `{"content":"听点爵士","images":["profile-asset:7"],"ugc_right":1}`, "", "我发了一条QQ空间说说：听点爵士（带了配图）"},
 		{"send_qzone_msg", `{"content":"听点爵士","target_uins":[],"ugc_right":4}`, "", "我发了一条QQ空间说说：听点爵士"},
+		{"send_qzone_msg", `{"content":"仅自己","images":["profile-asset:7"],"ugc_right":64}`, "", ""},
+		{"send_qzone_msg", `{"content":"指定可见","target_uins":["12345"],"ugc_right":16}`, "", ""},
+		{"send_qzone_msg", `{"content":"部分好友","target_uins":["12345"],"ugc_right":4}`, "", ""},
+		{"send_qzone_msg", `{"content":"指定不可见","ugc_right":128}`, "", ""},
+		{"send_qzone_msg", `{"content":"未知范围"}`, "", ""},
 		{"set_qq_profile", `{"nickname":"星奈","sex":2}`, "", "我更新了QQ个人资料，昵称：星奈，性别：女"},
 		{"set_qzone_profile", `{"name":"小角落","description":"随手记"}`, "", "我更新了QQ空间资料，名称：小角落，说明：随手记"},
 		{"set_qzone_profile", `{"description":"新的简介"}`, "", "我更新了QQ空间资料，说明：新的简介"},

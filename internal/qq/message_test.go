@@ -30,7 +30,7 @@ func TestBilibiliShares(t *testing.T) {
 		}
 	}
 	refs := ExtractBilibiliVideoRefs(Message{Text: "看https://m.bilibili.com/video/av42?p=2&token=x bilibili.com/video/av42?p=2 b23.tv/abc b23.tv/def"})
-	if len(refs) != 2 || refs[0].AID != "42" || refs[0].Page != 2 || refs[1].URL != "https://b23.tv/abc" {
+	if len(refs) != 3 || refs[0].AID != "42" || refs[0].Page != 2 || refs[1].URL != "https://b23.tv/abc" {
 		t.Fatal(refs)
 	}
 }

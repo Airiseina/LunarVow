@@ -10,6 +10,29 @@ import (
 	"lunarvow/internal/app"
 )
 
+func Model(client *http.Client, mode, url, token, id string) app.Probe {
+	if mode != "openai_compatible" {
+		return fixed(mode)
+	}
+	return func(ctx context.Context) app.Check {
+		var result struct {
+			Data []struct{ ID string }
+		}
+		if code := fetch(ctx, client, url, token, &result); code != "" {
+			return unavailable(code)
+		}
+		if result.Data == nil {
+			return unavailable("invalid_model_list")
+		}
+		for _, item := range result.Data {
+			if item.ID == id {
+				return app.Check{State: "listed"}
+			}
+		}
+		return unavailable("model_not_listed")
+	}
+}
+
 func TestQQStatus(t *testing.T) {
 	cases := []struct {
 		body   string

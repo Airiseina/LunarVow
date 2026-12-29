@@ -26,10 +26,23 @@ function clearOptions(key: string) { set(key, []) }
 function listErrors(key: string) { return Object.entries(props.fieldErrors || {}).filter(([path]) => path.startsWith(`${fieldPath(key)}[`)) }
 function firstOption(field: Field): any { const option=field.options?.[0]; return option !== null && typeof option === 'object' ? option.value ?? '' : option ?? '' }
 function defaults(schema: Record<string, Field>): Record<string, any> { return Object.fromEntries(Object.entries(schema).map(([key, f]) => [key, f.default ?? (f.type === 'bool' ? false : f.type === 'list' ? [] : f.type === 'object' ? defaults(f.items || {}) : f.type === 'select' ? firstOption(f) : f.type === 'time' ? '08:00' : f.type === 'int' || f.type === 'float' ? 0 : '')])) }
-onMounted(async () => { if (Object.values(props.schema).some(f => f.special === 'select_provider')) { const data = await api('/api/admin/providers'); providers.value = Array.isArray(data) ? data : data.providers || [] } })
+const providerError = ref('')
+async function loadProviders() {
+  providerError.value = ''
+  try {
+    const data = await api('/api/admin/providers')
+    providers.value = Array.isArray(data) ? data : data.providers || []
+  } catch (e) {
+    providerError.value = '模型服务商加载失败：' + (e as Error).message
+  }
+}
+onMounted(() => {
+  if (Object.values(props.schema).some(f => f.special === 'select_provider')) return loadProviders()
+})
 </script>
 <template>
   <div class="schema-form">
+    <p v-if="providerError" role="alert" class="error">{{ providerError }} <button type="button" @click="loadProviders">重试</button></p>
     <component :is="group.name ? 'details' : 'div'" v-for="group in groups" :key="group.name" :open="!group.name || group.fields.some(([k])=>hasError(fieldPath(k)))" :class="{group:!!group.name, 'group-invalid': !!group.name && groupErrorCount(group.fields) > 0}">
       <summary v-if="group.name" class="group-summary">
         <span class="group-title">{{ group.name }}</span>
@@ -64,7 +77,7 @@ onMounted(async () => { if (Object.values(props.schema).some(f => f.special === 
               <details v-if="field.item_type === 'object'" class="list-obj" :open="expanded[`${fieldPath(key)}[${i}]`] || hasError(`${fieldPath(key)}[${i}]`)">
                 <summary class="list-obj-summary">
                   <span>{{ item?.name || item?.title || `第 ${i+1} 项` }}</span>
-                  <t-button size="small" variant="text" theme="danger" @click.stop="remove(String(key), i)">移除</t-button>
+                  <t-button size="small" variant="text" theme="danger" :aria-label="`移除${field.title || key} 第 ${i+1} 项`" @click.stop="remove(String(key), i)">移除</t-button>
                 </summary>
                 <div class="list-obj-body">
                   <SchemaForm :schema="field.items || {}" :model-value="item" :field-errors="fieldErrors" :path="`${fieldPath(key)}[${i}]`" @update:model-value="listSet(String(key), i, $event)" />
@@ -72,15 +85,15 @@ onMounted(async () => { if (Object.values(props.schema).some(f => f.special === 
               </details>
               <template v-else>
                 <div class="scalar-row">
-                  <input :class="{invalid:!!fieldErrors?.[`${fieldPath(key)}[${i}]`]}" :type="field.item_type === 'secret' ? 'password' : field.item_type === 'time' ? 'time' : field.item_type === 'bool' ? 'checkbox' : ['int','float'].includes(field.item_type || '') ? 'number' : 'text'" :value="item" :checked="field.item_type === 'bool' && item" @input="listSet(String(key), i, field.item_type === 'bool' ? ($event.target as HTMLInputElement).checked : ['int','float'].includes(field.item_type || '') ? numberInput(($event.target as HTMLInputElement).value) : ($event.target as HTMLInputElement).value)" />
-                  <t-button size="small" variant="text" theme="danger" @click="remove(String(key), i)">移除</t-button>
+                  <input :aria-label="`${field.title || key} 第 ${i+1} 项`" :class="{invalid:!!fieldErrors?.[`${fieldPath(key)}[${i}]`]}" :type="field.item_type === 'secret' ? 'password' : field.item_type === 'time' ? 'time' : field.item_type === 'bool' ? 'checkbox' : ['int','float'].includes(field.item_type || '') ? 'number' : 'text'" :value="item" :checked="field.item_type === 'bool' && item" @input="listSet(String(key), i, field.item_type === 'bool' ? ($event.target as HTMLInputElement).checked : ['int','float'].includes(field.item_type || '') ? numberInput(($event.target as HTMLInputElement).value) : ($event.target as HTMLInputElement).value)" />
+                  <t-button size="small" variant="text" theme="danger" :aria-label="`移除${field.title || key} 第 ${i+1} 项`" @click="remove(String(key), i)">移除</t-button>
                 </div>
                 <small v-if="fieldErrors?.[`${fieldPath(key)}[${i}]`]" class="error">{{ fieldErrors[`${fieldPath(key)}[${i}]`] }}</small>
               </template>
             </div>
             <t-button size="small" variant="outline" @click="add(String(key), field)">添加一项</t-button>
           </div>
-          <t-switch v-else-if="field.type === 'bool'" :model-value="modelValue[key]" @change="set(String(key), $event)" />
+          <t-switch :id="`plugin-config-${fieldPath(key)}`" :aria-label="field.title || key" v-else-if="field.type === 'bool'" :model-value="modelValue[key]" @change="set(String(key), $event)" />
           <select v-else-if="field.type === 'select'" :id="`plugin-config-${fieldPath(key)}`" :value="JSON.stringify(modelValue[key])" @change="set(String(key), JSON.parse(($event.target as HTMLSelectElement).value))"><option v-for="(option, i) in field.options || []" :key="i" :value="JSON.stringify(typeof option === 'object' ? option.value : option)">{{ typeof option === 'object' ? option.label || option.title || option.value : option }}</option></select>
           <textarea v-else-if="field.type === 'text'" :id="`plugin-config-${fieldPath(key)}`" :value="modelValue[key]" @input="set(key, ($event.target as HTMLTextAreaElement).value)" />
           <input v-else :id="`plugin-config-${fieldPath(key)}`" :type="field.type === 'secret' ? 'password' : field.type === 'time' ? 'time' : ['int','float'].includes(field.type) ? 'number' : 'text'" :step="field.type === 'int' ? 1 : field.type === 'float' ? 'any' : undefined" :min="field.min" :max="field.max" :value="modelValue[key]" @input="set(String(key), ['int','float'].includes(field.type) ? numberInput(($event.target as HTMLInputElement).value) : ($event.target as HTMLInputElement).value)" />

@@ -391,9 +391,11 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	options.Channel = channel.NewHandler(hub)
 	channelCtx, stopChannels := context.WithCancel(ctx)
 	channelDone := make(chan struct{})
+	var lookup task.Lookup
 	if searches.Configured() {
-		dm.Lookup = searches
+		lookup = searches
 	}
+	dm.Lookup = lookup
 	dm.Ledger = options.Console.Ledger
 	dm.QQSource = func(ctx context.Context) (string, error) {
 		ledger, err := options.Console.Ledger(ctx)
@@ -464,10 +466,6 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 		status.QQ = qqClient.Probe
 		options.QQSummary = func(ctx context.Context) (qq.Summary, error) { return store.QQSummary(ctx, pool, cfg.QQ.AccountID) }
 		qqCtx, stopQQ := context.WithCancel(ctx)
-		var lookup task.Lookup
-		if searches.Configured() {
-			lookup = searches
-		}
 		options.Console.Memory = mem
 		qqDone := make(chan struct{})
 		go func() {

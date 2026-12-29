@@ -14,11 +14,12 @@ import (
 
 // Merge only at DM prompt assembly. Group and cold summary readers never see this window.
 func (s *QQStore) mergeFriendHistory(ctx context.Context, t *Turn, history []model.Message) ([]model.Message, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT h.id::text,h.role,left(h.body,1600),h.received_at,b.platform
+	rows, err := s.Pool.Query(ctx, `SELECT h.id::text,h.role,left(h.body,1600),h.received_at,b.platform,m.attachments
  FROM (`+gatewayTimeline+`) h JOIN platform_identity_bindings b ON b.gateway_source_id=h.source_id AND b.external_user_id=h.peer_id
+ JOIN channel_messages m ON m.event_id=h.id AND m.source_id=h.source_id
  JOIN qq_relations r ON r.source_id=b.qq_source_id AND r.actor_id=b.qq_actor_id
  WHERE b.qq_source_id=$1 AND b.qq_actor_id=$2 AND b.status='approved' AND r.score>=60 AND NOT h.revoked
- AND h.id<>$3 AND h.received_at<=$4 AND h.body<>'' AND NOT EXISTS(SELECT FROM memory_hidden_events mh WHERE mh.event_id=h.id)
+ AND h.id<>$3 AND h.received_at<=$4 AND (h.body<>'' OR h.role='user' AND m.attachments <> '[]'::jsonb) AND NOT EXISTS(SELECT FROM memory_hidden_events mh WHERE mh.event_id=h.id)
  ORDER BY h.received_at DESC LIMIT 20`, s.SourceID, t.Message.Actor, t.Event, t.received)
 	if err != nil {
 		return nil, err
@@ -27,16 +28,15 @@ func (s *QQStore) mergeFriendHistory(ctx context.Context, t *Turn, history []mod
 	var extra []model.Message
 	for rows.Next() {
 		var m model.Message
-		var platform string
-		if err = rows.Scan(&m.EventID, &m.Role, &m.Text, &m.Timestamp, &platform); err != nil {
+		var attachments []byte
+		if err = rows.Scan(&m.EventID, &m.Role, &m.Text, &m.Timestamp, &m.Channel, &attachments); err != nil {
 			return nil, err
 		}
-		if platform == "bilibili" {
-			platform = "B站"
+		if m.Role == "user" {
+			m.Text = ChannelMessageText(m.Text, attachments)
 		}
 		m.Kind = "dialogue"
 		m.OriginalText = m.Text
-		m.Text = "[" + platform + "] " + m.Text
 		extra = append(extra, m)
 	}
 	if err = rows.Err(); err != nil {
@@ -46,11 +46,24 @@ func (s *QQStore) mergeFriendHistory(ctx context.Context, t *Turn, history []mod
 		return history, nil
 	}
 	for i := range history {
-		history[i].Text = "[QQ] " + history[i].Text
+		history[i].Channel = "qq"
+		if history[i].OriginalText != "" {
+			history[i].Text = history[i].OriginalText
+		}
 	}
 	all := append(history, extra...)
 	sort.SliceStable(all, func(i, j int) bool { return all[i].Timestamp.Before(all[j].Timestamp) })
 	return all[max(0, len(all)-20):], nil
+}
+
+// GatewayContextCurrent checks the exact QQ identity and its scoped memory
+// epoch in one snapshot, without holding a transaction across delivery.
+func (s *Store) GatewayContextCurrent(ctx context.Context, source, peer, binding string, epoch int64) (bool, error) {
+	var current bool
+	err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1`+eligibleBinding+`
+ AND b.id=$3 AND EXISTS(SELECT FROM sources s JOIN threads t ON t.logical_key='qq:'||s.account_id||':dm:'||b.qq_actor_id
+ WHERE s.id=b.qq_source_id AND memory_epoch(s.id,t.id,b.qq_actor_id)=$4))`, source, peer, binding, epoch).Scan(&current)
+	return current, err
 }
 
 // Gateway turns do not own a QQ turns row. Reuse the QQ readers without writing QQ turn dependencies.
@@ -97,7 +110,7 @@ func (s *QQStore) GatewayContext(ctx context.Context, b PlatformBinding, event, 
 	if err != nil {
 		return nil, err
 	}
-	session := &model.ChatContext{EventKind: "gateway_dm", EventID: event, ActorScore: current.Score, Score: current.Score, ActorFriend: true, Navigation: memory.Bound(strings.Join(nav, "\n"), 1500)}
+	session := &model.ChatContext{CurrentPlatform: current.Platform, MemoryEpoch: epoch, EventKind: "gateway_dm", EventID: event, ActorScore: current.Score, Score: current.Score, ActorFriend: true, Navigation: memory.Bound(strings.Join(nav, "\n"), 1500)}
 	result := []model.Message{{Kind: "settings", Context: session}}
 	add := func(tag, source, body string) {
 		if body != "" {

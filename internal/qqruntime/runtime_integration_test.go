@@ -26,6 +26,7 @@ import (
 	"lunarvow/internal/diagnostics"
 	"lunarvow/internal/model"
 	"lunarvow/internal/napcat"
+	"lunarvow/internal/prompt"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/qqruntime"
 	"lunarvow/internal/store"
@@ -733,7 +734,7 @@ func TestA3ChatAndModelConfiguration(t *testing.T) {
 		if c.Purpose != "chat" {
 			continue
 		}
-		if c.Personality != model.PersonalityVersion {
+		if c.Personality != prompt.DefaultVersion {
 			t.Fatal("personality version missing")
 		}
 		known = known || c.Revision == a && c.Usage != nil && c.Usage.Total == 13

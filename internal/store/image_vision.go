@@ -149,11 +149,6 @@ func validVisionDimensions(w, h int) bool {
 	return w > 0 && h > 0 && int64(w)*int64(h) <= 48_000_000
 }
 
-// StickerVisionData produces a static API preview; the stored animation stays intact.
-func StickerVisionData(raw []byte) (string, error) {
-	return stickerVisionData(context.Background(), raw)
-}
-
 func stickerVisionData(ctx context.Context, raw []byte) (string, error) {
 	if len(raw) == 0 || len(raw) > MaxStickerBytes {
 		return "", ErrSticker

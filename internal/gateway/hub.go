@@ -216,7 +216,12 @@ func (h *Hub) SendDM(ctx context.Context, id string, r OutboundRequest) (Outboun
 			return OutboundResult{Outcome: "not_sent"}, ErrUnsupported
 		}
 		capability = "dm.video.native"
-		if s.HasCapability("dm.video") {
+		if (r.MediaRef.BVID == "" && r.MediaRef.AID == "" || r.MediaRef.Page > 1) && s.HasCapability("dm.text") {
+			// SendVideoRef only accepts a BV or av ID. Text preserves short URLs and pages.
+			capability = "dm.text"
+			r.Text = BilibiliShareMessage(*r.MediaRef, "", r.Text)
+			r.MediaRef = nil
+		} else if s.HasCapability("dm.video") {
 			capability = "dm.video"
 		} else if !s.HasCapability(capability) && s.HasCapability("dm.text") {
 			capability = "dm.text"
@@ -228,9 +233,7 @@ func (h *Hub) SendDM(ctx context.Context, id string, r OutboundRequest) (Outboun
 				cancel()
 				if err == nil {
 					title = ev.Video.Title
-					if ev.Video.BVID != "" {
-						ref.BVID = ev.Video.BVID
-					}
+					ref = ResolvedVideo(ref, ev.Video)
 				}
 			}
 			r.Text = BilibiliShareMessage(ref, title, r.Text)

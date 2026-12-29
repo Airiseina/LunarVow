@@ -79,6 +79,9 @@ func (r *Runtime) Run(ctx context.Context) {
 		for {
 			read, cancel := context.WithTimeout(ctx, 3*time.Second)
 			ids, err := r.db.SweepGatewayTurns(read)
+			if sweepErr := r.db.SweepGatewayActions(read); sweepErr != nil && ctx.Err() == nil {
+				slog.Warn("gateway outbox sweep failed")
+			}
 			cancel()
 			if err != nil && ctx.Err() == nil {
 				slog.Warn("gateway turn sweep failed")
@@ -269,6 +272,16 @@ func (c *videoCache) InspectVideo(ctx context.Context, ref VideoRef) (InspectEvi
 	if key.Platform == "" {
 		key.Platform = "bilibili"
 	}
+	if key.Platform == "bilibili" && key.URL != "" {
+		if v, ok := qq.ParseVideoLink(key.URL); ok {
+			if key.Page == 0 {
+				key.Page = v.Page
+			}
+			if key.BVID == "" && key.AID == "" {
+				key.BVID, key.AID = v.BVID, v.AID
+			}
+		}
+	}
 	if key.BVID != "" {
 		key.AID, key.URL = "", ""
 	} else if key.AID != "" {
@@ -299,7 +312,7 @@ func (c *videoCache) InspectVideo(ctx context.Context, ref VideoRef) (InspectEvi
 	v.evidence, v.err = c.InspectVideoFresh(ctx, ref)
 	cacheable := v.err == nil
 	for _, report := range v.evidence.Reports {
-		if report.Stage == "comments" && report.Status != "ok" && report.Status != "absent" {
+		if report.Status == "blocked" || report.Status == "failed" || report.Status == "timeout" || report.Stage == "comments" && report.Status != "ok" && report.Status != "absent" {
 			cacheable = false
 			break
 		}
@@ -309,6 +322,9 @@ func (c *videoCache) InspectVideo(ctx context.Context, ref VideoRef) (InspectEvi
 		delete(c.entries, key)
 	} else {
 		v.until = time.Now().Add(5 * time.Minute)
+		if v.evidence.Video.Page > 0 && ref.Page == 0 {
+			key.Page = v.evidence.Video.Page
+		}
 		for _, alias := range []VideoRef{{Platform: key.Platform, Page: key.Page, BVID: v.evidence.Video.BVID}, {Platform: key.Platform, Page: key.Page, AID: v.evidence.Video.AID}} {
 			if (alias.BVID != "" || alias.AID != "") && c.entries[alias] == nil {
 				c.entries[alias] = v

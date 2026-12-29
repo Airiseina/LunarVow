@@ -46,7 +46,6 @@ func (s *Session) Platform() string                { return "bilibili" }
 func (s *Session) Protocol() string                { return v1.Subprotocol }
 func (s *Session) AccountID() string               { return string(s.base.SelfID) }
 func (s *Session) StoreID() string                 { return s.installation }
-func (s *Session) InstanceID() string              { return s.instance }
 func (s *Session) EffectiveCapabilities() []string { return slices.Clone(s.caps) }
 func (s *Session) HasCapability(c string) bool     { return slices.Contains(s.caps, c) }
 func (s *Session) Close(reason string) error       { s.cancel(gateway.ErrOffline); return nil }
@@ -119,7 +118,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		source:       p.SourceID,
 		installation: installation,
 		instance:     instance,
-		base: v1.WSBase{V: "1.0",
+		base: v1.WSBase{V: v1.ProtocolVersion,
 			SelfID:    v1.ID(p.AccountID),
 			SessionID: v1.UUID(uuid())},
 		control:  make(chan packet, 32),

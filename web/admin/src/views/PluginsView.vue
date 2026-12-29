@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref } from 'vue'
+import { usePolling } from '../usePolling'
 import { MessagePlugin } from 'tdesign-vue-next'
 import { api, post } from '../api'
 import { hydrateConfig, submitConfig } from '../components/pluginSchema'
@@ -189,9 +190,8 @@ async function check(id: string) {
   try { const result = await post(`/api/admin/plugins/${id}`, { operation: 'check' }); MessagePlugin.success(`自检结果：${JSON.stringify(result)}`) }
   catch (e: any) { MessagePlugin.error(e.message) }
 }
-let refresh: ReturnType<typeof setInterval>
-onMounted(async () => { await Promise.allSettled([load(), loadCatalog(), loadRegistries()]); refresh = setInterval(load, 15000) })
-onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
+usePolling(load, 15000, () => Promise.allSettled([load(), loadCatalog(), loadRegistries()]))
+onBeforeUnmount(() => { logRequest++ })
 </script>
 
 <template>
@@ -750,7 +750,7 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
 
 <style scoped>
 .head-actions { margin-bottom: 0; }
-.overview-strip { display: grid; grid-template-columns: repeat(3, minmax(150px, auto)) minmax(220px, 1fr); gap: 16px; align-items: center; padding: 16px 20px; margin: 16px 0 22px; background: var(--card); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); }
+.overview-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr)); gap: 16px; align-items: center; padding: 16px 20px; margin: 16px 0 22px; background: var(--card); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); }
 .overview-item { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 .overview-value { display: flex; align-items: baseline; gap: 8px; }
 .overview-value strong { font-size: 20px; font-weight: 650; color: var(--text); }
@@ -798,14 +798,14 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
 .drawer-header-card { padding: 12px 14px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); margin-bottom: 14px; }
 .drawer-header-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .drawer-desc { margin: 6px 0 0; font-size: 13px; }
-.drawer-tabs { margin-bottom: 16px; width: 100%; max-width: none; }
-.drawer-tabs button { flex: 1; text-align: center; font-weight: 500; }
+.drawer-tabs { margin-bottom: 16px; width: 100%; max-width: 100%; overflow-x: auto; flex-wrap: nowrap; }
+.drawer-tabs button { flex: 1 0 auto; white-space: nowrap; text-align: center; font-weight: 500; }
 .drawer-section { display: flex; flex-direction: column; gap: 14px; }
 .section-intro h3 { margin: 0 0 4px; font-size: 15px; }
 .section-intro p { margin: 0; font-size: 13px; line-height: 1.5; }
 .error-summary { padding: 12px 14px; border-radius: 8px; border: 1px solid var(--danger); background: color-mix(in srgb, var(--danger) 8%, transparent); color: var(--danger); font-size: 13px; }
 .error-summary ul { margin: 6px 0 0; padding-left: 18px; }
-.sticky-save-bar { position: sticky; bottom: 0; display: flex; gap: 10px; align-items: center; padding: 12px 0 4px; background: var(--card); border-top: 1px solid var(--border); z-index: 2; }
+.sticky-save-bar { flex-wrap: wrap; position: sticky; bottom: 0; display: flex; gap: 10px; align-items: center; padding: 12px 0 4px; background: var(--card); border-top: 1px solid var(--border); z-index: 2; }
 .empty-box { padding: 16px; border-radius: 8px; background: var(--bg); border: 1px dashed var(--border); text-align: center; }
 .sub-block { margin-top: 8px; padding-top: 14px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px; }
 .sub-block h3 { margin: 0; font-size: 14px; }
@@ -849,7 +849,6 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
 .download-platform { padding: 14px 0; border-bottom: 1px solid var(--border); }
 
 @media (max-width: 900px) {
-  .overview-strip { grid-template-columns: 1fr 1fr; }
   .overview-guide { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--border); padding: 10px 0 0; }
   .meta-grid { grid-template-columns: 1fr; }
 }
@@ -859,6 +858,5 @@ onBeforeUnmount(() => { clearInterval(refresh); logRequest++ })
 .plugin-schedule-card p { margin: 0; font-size: 13px; }
 .schedule-options { display: flex; flex-wrap: wrap; gap: 12px; padding: 12px; margin: 0 0 12px; border: 1px solid var(--border); border-radius: 8px; }
 .schedule-options label { display: flex; flex-direction: column; gap: 6px; min-width: 120px; }
-.schedule-options .schedule-payload { flex: 1 1 240px; }
 .schedule-options input, .schedule-options select { width: 100%; box-sizing: border-box; }
 </style>

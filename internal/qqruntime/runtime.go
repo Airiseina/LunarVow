@@ -247,13 +247,15 @@ func (r Runtime) Run(ctx context.Context) {
 			chatDone = append(chatDone, done)
 			go func() { defer close(done); r.chatLoop(ctx, ledger, i == 0) }()
 		}
-		// Drain persisted route decisions back to normal chat if lookup was disabled.
-		if r.Lookup != nil {
-			for range 2 {
-				done := make(chan struct{})
-				chatDone = append(chatDone, done)
-				go func() { defer close(done); r.taskLoop(ctx, ledger) }()
-			}
+		// Disabling new lookups must still settle tickets persisted before restart.
+		taskWorkers := 1
+		if r.searchFlow != nil {
+			taskWorkers = 2
+		}
+		for range taskWorkers {
+			done := make(chan struct{})
+			chatDone = append(chatDone, done)
+			go func() { defer close(done); r.taskLoop(ctx, ledger) }()
 		}
 		done := make(chan struct{})
 		chatDone = append(chatDone, done)
@@ -420,6 +422,10 @@ func (r Runtime) labelSticker(ctx context.Context, ledger *store.QQStore) {
 
 func (r Runtime) taskLoop(ctx context.Context, ledger *store.QQStore) {
 	worker := "task:" + rand.Text()
+	idle := 350 * time.Millisecond
+	if r.searchFlow == nil {
+		idle = 2 * time.Second
+	}
 	for ctx.Err() == nil {
 		db, cancel := context.WithTimeout(ctx, 2*time.Second)
 		run, err := ledger.ClaimTask(db, worker)
@@ -428,7 +434,7 @@ func (r Runtime) taskLoop(ctx context.Context, ledger *store.QQStore) {
 			r.Log.Warn("任务领取失败", "code", "database_unavailable")
 		}
 		if run == nil {
-			if !pause(ctx, 350*time.Millisecond) {
+			if !pause(ctx, idle) {
 				return
 			}
 			continue
@@ -458,7 +464,7 @@ func (r Runtime) runTask(ctx context.Context, ledger *store.QQStore, run *store.
 	}()
 	var evidence task.SearchEvidence
 	failed := true
-	if !run.Exhausted && r.Policy.CanSend(run.Destination.Kind, run.Destination.Group) {
+	if r.searchFlow != nil && !run.Exhausted && r.Policy.CanSend(run.Destination.Kind, run.Destination.Group) {
 		r.Log.InfoContext(ctx, "联网查询开始", "ticket", run.ID)
 		call, stop := context.WithTimeout(step, 18*time.Second)
 		active := func(ctx context.Context) bool {
@@ -636,6 +642,16 @@ func (r Runtime) deliver(ctx context.Context, ledger deliveryLedger, delivery *s
 		span.End()
 	}()
 	var receipts []string
+	// Finalize even during shutdown. Pre-submit failures use the same bounded
+	// retry path as a WebSocket write that never started.
+	finish := func() {
+		db, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		if err := ledger.Finish(db, delivery.ActionID, delivery.Fence, state, code, receipt, receipts...); err != nil {
+			telemetry.Fail(span, "database_unavailable", "")
+			r.Log.WarnContext(ctx, "QQ 发送结果保存失败", "code", "database_unavailable")
+		}
+	}
 	friend := true
 	if (delivery.Proactive == "dm" || delivery.VideoBindingID != "") && delivery.ExpiresAt != nil && time.Now().Before(*delivery.ExpiresAt) {
 		read, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -672,12 +688,8 @@ func (r Runtime) deliver(ctx context.Context, ledger deliveryLedger, delivery *s
 		}
 		mediaReady := mediaSegment != nil
 		if delivery.MediaID != 0 && delivery.Text == "" && !mediaReady {
-			db, cancel := context.WithTimeout(ctx, 2*time.Second)
 			code = "media_unavailable"
-			if err := ledger.Finish(db, delivery.ActionID, delivery.Fence, state, code, ""); err != nil {
-				code = "database_unavailable"
-			}
-			cancel()
+			finish()
 			return
 		}
 		send, cancel := context.WithDeadline(ctx, *delivery.ExpiresAt)
@@ -689,8 +701,9 @@ func (r Runtime) deliver(ctx context.Context, ledger deliveryLedger, delivery *s
 		if delivery.MediaID != 0 {
 			if err := markMedia(false); err != nil {
 				cancel()
-				code = "database_unavailable"
+				state, code = "not_sent", "not_submitted"
 				r.Log.WarnContext(ctx, "QQ 配图状态保存失败", "code", "database_unavailable")
+				finish()
 				return
 			}
 		}
@@ -712,7 +725,9 @@ func (r Runtime) deliver(ctx context.Context, ledger deliveryLedger, delivery *s
 					return napcat.Response{}, false, context.Canceled
 				}
 			}
-			part++
+			if operation != "get_mini_app_ark" {
+				part++
+			}
 			return r.Client.Send(call, operation, payload, echo)
 		}
 		replyCtx, replyCancel := context.WithTimeout(send, time.Second)
@@ -733,14 +748,7 @@ func (r Runtime) deliver(ctx context.Context, ledger deliveryLedger, delivery *s
 			}
 		}
 	}
-	// Persist uncertainty even during shutdown; the process is allowed 12 s in Compose.
-	finishCtx, finishCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	err := ledger.Finish(finishCtx, delivery.ActionID, delivery.Fence, state, code, receipt, receipts...)
-	finishCancel()
-	if err != nil {
-		telemetry.Fail(span, "database_unavailable", "")
-		r.Log.WarnContext(ctx, "QQ 发送结果保存失败", "code", "database_unavailable")
-	}
+	finish()
 	if state == "unknown" {
 		r.Log.WarnContext(ctx, "QQ 回执暂不确定", "action_id", delivery.ActionID, "code", code)
 	}

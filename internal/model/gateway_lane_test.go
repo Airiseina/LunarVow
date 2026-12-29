@@ -21,15 +21,15 @@ func TestRouterTargetAndGatewayLane(t *testing.T) {
 			return Result{}, ctx.Err()
 		}
 	}), b, map[string]bool{"fixture": true})
-	if !g.Validate(b) || RouterTarget(b) != b["summary"] {
+	if !g.ValidateContext(t.Context(), b) || RouterTarget(b) != b["summary"] {
 		t.Fatal("missing router")
 	}
 	b["router"] = Target{Provider: "disabled"}
-	if !g.Validate(b) || RouterTarget(b) != b["summary"] {
+	if !g.ValidateContext(t.Context(), b) || RouterTarget(b) != b["summary"] {
 		t.Fatal("disabled router")
 	}
 	b["router"] = Target{Provider: "fixture", Model: "fast"}
-	if !g.Validate(b) || RouterTarget(b) != b["router"] {
+	if !g.ValidateContext(t.Context(), b) || RouterTarget(b) != b["router"] {
 		t.Fatal("independent router")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)

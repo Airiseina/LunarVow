@@ -7,12 +7,12 @@ import (
 
 func TestNaturalSearchTermsAndEvidence(t *testing.T) {
 	for _, raw := range []string{`{"kind":"lookup","query":"Go net/http: \"ServeMux\" (1.22), path/?","reason":{"fresh":true}}`, `{"kind":"lookup","query":"2026/11/27"}`} {
-		if _, ok := ValidateDecision(raw); !ok {
+		if _, ok := ValidateDecision(raw, false, false); !ok {
 			t.Fatal("ordinary search punctuation rejected", raw)
 		}
 	}
 	for _, raw := range []string{`{"kind":"lookup","query":"a\u0000b"}`, `{"kind":"lookup","query":"a\nb"}`} {
-		if _, ok := ValidateDecision(raw); ok {
+		if _, ok := ValidateDecision(raw, false, false); ok {
 			t.Fatal("control character accepted")
 		}
 	}
@@ -31,6 +31,23 @@ func TestOnlyExternalQuestionsUseRouter(t *testing.T) {
 	for _, line := range []string{"今天东京天气怎么样，适合穿我那件风衣吗？", "周末有哪些公开展览？", "帮我查一下演出票价", "Go 最近发布了什么版本？", "今年游戏大奖是谁拿的？", "那个游戏近期更新了哪些内容？", "最近星舰试飞有什么进展？"} {
 		if !MayNeedLookup(line) {
 			t.Errorf("live query skipped search: %s", line)
+		}
+	}
+}
+
+func TestVideoRoutePermissions(t *testing.T) {
+	for _, feed := range []string{"popular", "recommend", "invalid"} {
+		raw := `{"kind":"video_feed","feed":"` + feed + `"}`
+		if _, ok := ValidateDecision(raw, false, true); ok {
+			t.Fatal(raw)
+		}
+		if _, ok := ValidateDecision(raw, true, false); ok != (feed != "invalid") {
+			t.Fatal(raw)
+		}
+	}
+	for _, external := range []bool{false, true} {
+		if _, ok := ValidateDecision(`{"kind":"video_forward"}`, true, external); ok != external {
+			t.Fatal(external)
 		}
 	}
 }

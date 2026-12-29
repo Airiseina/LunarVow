@@ -23,6 +23,19 @@ const state = ref<any>({
     last_patrol_at: null,
   },
 })
+const filter = ref('')
+const drafts = reactive<Record<string, { Tag: string; Description: string }>>({})
+const visibleRows = computed(() => {
+  const query = filter.value.trim().toLowerCase()
+  return (state.value.rows || []).filter((row: any) =>
+    [row.ID, row.Tag, row.Description, row.Scope, row.State].join(' ').toLowerCase().includes(query))
+})
+const expanded = reactive(new Set<string>())
+function toggleEditor(row: any) {
+  if (expanded.delete(row.ID)) return
+  drafts[row.ID] ??= { Tag: row.Tag, Description: row.Description }
+  expanded.add(row.ID)
+}
 const tag = ref('')
 const description = ref('')
 const file = ref<File>()
@@ -99,7 +112,9 @@ async function upload() {
 
 async function update(row: any, revoke = false) {
   try {
-    await post('/api/admin/stickers/update', { ID: row.ID, Tag: row.Tag, Description: row.Description, Revoke: revoke })
+    await post('/api/admin/stickers/update', { ID: row.ID, ...(drafts[row.ID] || { Tag: row.Tag, Description: row.Description }), Revoke: revoke })
+    expanded.delete(row.ID)
+    delete drafts[row.ID]
     await load()
   } catch (e: any) {
     MessagePlugin.error(e.message)
@@ -158,6 +173,41 @@ onMounted(load)
     <span class="pill">{{ state.effective_send ? '表情发送已生效' : '表情发送未生效' }}</span>
   </div>
   <p class="error">{{ error }}</p>
+
+  <div class="toolbar">
+    <input v-model="filter" type="search" aria-label="筛选表情" placeholder="按标签、描述、状态或 ID 筛选" />
+    <span class="muted">{{ visibleRows.length }} 张</span>
+  </div>
+  <div class="sticker-grid">
+    <article v-for="row in visibleRows" :key="row.ID" class="card sticker-item">
+      <div class="sticker-image">
+        <img v-if="row.HasImage" :src="`/api/admin/stickers/${row.ID}/image`" :alt="row.Description || row.Tag" loading="lazy" />
+        <span v-else class="muted">等待采集</span>
+      </div>
+      <div class="sticker-meta">
+        <div class="toolbar">
+          <span class="pill">{{ row.Scope }}</span>
+          <small class="muted">#{{ row.ID }} · {{ row.StorageBackend }}</small>
+        </div>
+        <p :title="row.TasteReason"><span class="pill">{{ row.IsManual ? '手工收藏' : '品味分 ' + row.TasteScore + '/10' }}</span> · 使用 {{ row.UseCount }} 次</p>
+        <p v-if="row.TasteReason" class="muted">{{ row.TasteReason }}</p>
+        <p>{{ row.State }} <small class="muted">{{ row.VisionState }}</small></p>
+        <p>{{ row.Tag }}</p>
+        <button class="editor-toggle" :aria-expanded="expanded.has(row.ID)" @click="toggleEditor(row)">
+          {{ expanded.has(row.ID) ? '收起编辑' : '编辑标签与描述' }}
+        </button>
+        <template v-if="expanded.has(row.ID)">
+          <label>自由标签<input v-model="drafts[row.ID]!.Tag" placeholder="空格或逗号分隔" /></label>
+          <label>画面描述<input v-model="drafts[row.ID]!.Description" maxlength="500" /></label>
+          <div class="actions" style="margin-top: 10px">
+            <t-button size="small" variant="text" @click="update(row)">保存标签与描述</t-button>
+            <t-button size="small" theme="danger" variant="text" @click="update(row, true)">删除</t-button>
+          </div>
+        </template>
+      </div>
+    </article>
+  </div>
+  <div v-if="!error && !visibleRows.length" class="card empty">{{ filter ? "没有匹配的表情" : "还没有收藏的表情" }}</div>
 
   <section class="card status-card">
     <t-alert :theme="sendStatus.theme" :title="sendStatus.title" :message="sendStatus.detail" />
@@ -230,33 +280,13 @@ onMounted(load)
     </form>
   </section>
 
-  <div class="sticker-grid">
-    <article v-for="row in state.rows" :key="row.ID" class="card sticker-item">
-      <div class="sticker-image">
-        <img v-if="row.HasImage" :src="`/api/admin/stickers/${row.ID}/image`" :alt="row.Description || row.Tag" loading="lazy" />
-        <span v-else class="muted">等待采集</span>
-      </div>
-      <div class="sticker-meta">
-        <div class="toolbar">
-          <span class="pill">{{ row.Scope }}</span>
-          <small class="muted">#{{ row.ID }} · {{ row.StorageBackend }}</small>
-        </div>
-        <p :title="row.TasteReason"><span class="pill">{{ row.IsManual ? '手工收藏' : '品味分 ' + row.TasteScore + '/10' }}</span> · 使用 {{ row.UseCount }} 次</p>
-        <p v-if="row.TasteReason" class="muted">{{ row.TasteReason }}</p>
-        <p>{{ row.State }} <small class="muted">{{ row.VisionState }}</small></p>
-        <input v-model="row.Tag" placeholder="自由标签，空格或逗号分隔" />
-        <input v-model="row.Description" maxlength="500" placeholder="画面描述" />
-        <div class="actions" style="margin-top: 10px">
-          <t-button size="small" variant="text" @click="update(row)">保存标签与描述</t-button>
-          <t-button size="small" theme="danger" variant="text" @click="update(row, true)">删除</t-button>
-        </div>
-      </div>
-    </article>
-  </div>
-  <div v-if="!state.rows.length" class="card empty">还没有收藏的表情</div>
 </template>
 
 <style scoped>
+.sticker-item { padding: 0; overflow-wrap: anywhere; }
+.sticker-grid { margin-bottom: 20px; }
+.sticker-meta input { width: 100%; margin-top: 8px; }
+.editor-toggle { background: transparent; border: 0; padding: 6px 0; cursor: pointer; color: var(--primary); }
 .check-pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .scope-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
 .scope-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--soft); }

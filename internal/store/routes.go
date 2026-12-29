@@ -69,7 +69,7 @@ func (s *QQStore) FinishRoute(ctx context.Context, r *RouteRun, d task.Decision,
 	if err = tx.QueryRow(ctx, `SELECT enabled FROM sources WHERE id=$1 FOR SHARE`, s.SourceID).Scan(&enabled); err != nil {
 		return err
 	}
-	allowed, err := s.replyAllowed(ctx, tx, r.Message.Kind, r.Message.Actor, r.Message.Group, p.AdminID, redline.Clear)
+	allowed, err := s.replyAllowed(ctx, tx, r.Message.Kind, r.Message.Actor, r.Message.Group, redline.Clear)
 	if err != nil {
 		return err
 	}
@@ -110,7 +110,7 @@ func (s *QQStore) FinishRoute(ctx context.Context, r *RouteRun, d task.Decision,
 	if err = assign(ctx, tx, r.Event, r.Message.Actor, "chat", 0); err != nil {
 		return err
 	}
-	if err = s.acceptChat(ctx, tx, r.Message, r.Event, r.Thread); err != nil {
+	if err = s.acceptChat(ctx, tx, r.Event); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

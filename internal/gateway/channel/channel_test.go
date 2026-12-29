@@ -68,6 +68,7 @@ func (d *fixture) ClaimGatewayTurn(context.Context, string) (*store.GatewayTurn,
 	}
 }
 func (d *fixture) SweepGatewayTurns(context.Context) ([]string, error) { return nil, nil }
+func (d *fixture) SweepGatewayActions(context.Context) error           { return nil }
 func (d *fixture) TransitionGatewayTurn(context.Context, store.GatewayTurn, string, string) error {
 	return nil
 }

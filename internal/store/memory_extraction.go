@@ -19,6 +19,9 @@ type Extraction struct {
 	Note               memory.Note
 	Input              memory.Input
 	Decision           memory.Decision
+	// Decision.Schedules are proposals. Only these rows survived validation,
+	// quota and a successful commit by this lease owner.
+	CommittedSchedules []memory.PendingSchedule
 	requestedKey       string
 	Fence              int64
 }
@@ -107,6 +110,7 @@ func (s *QQStore) claimExtraction(ctx context.Context, owner, event string, leas
 	return x, err
 }
 func (s *QQStore) CompleteExtraction(ctx context.Context, x *Extraction, accept bool, modelErr error) error {
+	x.CommittedSchedules = nil
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -174,6 +178,7 @@ func (s *QQStore) CompleteExtraction(ctx context.Context, x *Extraction, accept 
 		x.Event, s.SourceID).Scan(&eligible); err != nil {
 		return err
 	}
+	var pending []memory.PendingSchedule
 	if eligible {
 		if err = s.saveFollowup(ctx, tx, x); err != nil {
 			return err
@@ -192,11 +197,15 @@ func (s *QQStore) CompleteExtraction(ctx context.Context, x *Extraction, accept 
 		if err != nil {
 			return err
 		}
-		if err = s.saveExtractedSchedules(ctx, tx, x); err != nil {
+		if pending, err = s.saveExtractedSchedules(ctx, tx, x); err != nil {
 			return err
 		}
 	}
-	return tx.Commit(ctx)
+	if err = tx.Commit(ctx); err != nil {
+		return err
+	}
+	x.CommittedSchedules = pending
+	return nil
 }
 func queueExtraction(ctx context.Context, tx pgx.Tx, event, key string) error {
 	_, err := tx.Exec(ctx, `INSERT INTO jobs(kind,owner_kind,owner_id,status,max_attempts,dedup_key,memory_key)

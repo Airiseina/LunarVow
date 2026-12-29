@@ -14,8 +14,10 @@ function originLabel(f: any) {
 }
 const config = ref<any>({})
 const error = ref('')
-const busy = ref(false)
-const harvestingID = ref<number>(0)
+const saving = ref(false), summarizing = ref(false)
+const initialized = ref(false), loading = ref(false)
+const rowActions = reactive<Record<number, string>>({})
+const harvesting = reactive(new Set<number>())
 const harvestReports = reactive<Record<number, any>>({})
 const testURL = ref('')
 const testingURL = ref(false)
@@ -42,78 +44,85 @@ const outcomeMeta: Record<string, { label: string; theme: 'success' | 'primary' 
 let timer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
 
-async function load(settings = true) {
+let sequence = 0
+async function load() {
+  const request = ++sequence
+  loading.value = true
   try {
     const v = await api('/api/admin/life-feeds')
-    if (disposed) return
+    if (disposed || request !== sequence) return
     feeds.value = v.feeds || []
-    if (settings) config.value = v.config || {}
+    if (!initialized.value) config.value = v.config || {}
+    initialized.value = true
     error.value = ''
   } catch (e: any) {
-    error.value = e.message
+    if (request === sequence) error.value = e.message
+  } finally {
+    if (request === sequence) loading.value = false
   }
 }
 
 async function save() {
-  busy.value = true
+  saving.value = true
   try {
     await api('/api/admin/life-feeds/config', { method: 'PUT', body: JSON.stringify(config.value) })
     MessagePlugin.success('配置已保存')
   } catch (e: any) {
     MessagePlugin.error(e.message)
   } finally {
-    busy.value = false
+    saving.value = false
   }
 }
 
 function follow(left = 5) {
+  if (disposed) return
   if (timer) clearTimeout(timer)
   timer = setTimeout(async () => {
     if (disposed) return
-    await load(false)
+    await load()
     if (left > 1) follow(left - 1)
   }, 2000)
 }
 
 async function summarize() {
-  busy.value = true
+  summarizing.value = true
   try {
     await post('/api/admin/life-feeds/summarize-now', {})
     MessagePlugin.success('已唤醒见闻总结')
-    await load(false)
+    await load()
     follow()
   } catch (e: any) {
     MessagePlugin.error(e.message)
   } finally {
-    busy.value = false
+    summarizing.value = false
   }
 }
 
 async function action(id: number, kind: string) {
-  busy.value = true
+  rowActions[id] = kind
   try {
     await post('/api/admin/life-feeds/' + id + '/' + kind, {})
-    await load(false)
+    await load()
     if (kind === 'retry') follow()
     MessagePlugin.success(kind === 'retry' ? '已唤醒重新总结' : '操作已完成')
   } catch (e: any) {
     MessagePlugin.error(e.message)
   } finally {
-    busy.value = false
+    delete rowActions[id]
   }
 }
 
 async function harvestFeed(id: number) {
-  harvestingID.value = id
+  harvesting.add(id)
   try {
     const rep = await post('/api/admin/life-feeds/' + id + '/harvest-images', {})
     harvestReports[id] = rep
-    await load(false)
+    await load()
     MessagePlugin.success(`抓图完成：发现 ${rep.found} 张，入表情库 ${rep.saved_stickers} 张，入头像池 ${rep.saved_avatars} 张`)
   } catch (e: any) {
     MessagePlugin.error(e.message)
   } finally {
-    harvestingID.value = 0
+    harvesting.delete(id)
   }
 }
 
@@ -151,73 +160,22 @@ onBeforeUnmount(() => {
       <p>插件采集和自主上网带回的片段与图片，在这里消化并可测试收入表情包候选库。</p>
     </div>
     <div class="toolbar">
-      <t-button variant="outline" @click="load()">刷新</t-button>
-      <t-button :loading="busy" @click="summarize">立即总结一次</t-button>
+      <t-button variant="outline" :loading="loading" @click="load()">刷新</t-button>
+      <t-button :loading="summarizing" @click="summarize">立即总结一次</t-button>
     </div>
   </div>
   <t-alert v-if="error" theme="error" :message="error" class="notice-alert" />
 
-  <section class="card">
-    <div class="section-head">
-      <div>
-        <h2>见闻配置</h2>
-        <p class="muted">有长期价值的感受会进入星奈自身记忆；自主上网与插件见闻带回的图片会自动过视觉模型筛选入表情库或头像池。</p>
-      </div>
-      <t-switch v-model="config.enabled" :label="['收集中', '已暂停']" />
-    </div>
-    <form @submit.prevent="save">
-      <div class="form-grid">
-        <label>记忆晋升分数<input v-model.number="config.promote_threshold" type="number" min="1" max="10" required /></label>
-        <label>每小时总结上限<input v-model.number="config.hourly_summary_limit" type="number" min="1" required /></label>
-        <label>原文保留天数<input v-model.number="config.raw_retention_days" type="number" min="1" required /></label>
-        <label>主动发言参考条数<input v-model.number="config.chat_context_limit" type="number" min="0" max="20" required /></label>
-        <label>形象空间参考条数<input v-model.number="config.profile_context_limit" type="number" min="0" max="20" required /></label>
-        <label>每日外部见闻分享上限<input v-model.number="config.external_event_daily_limit" type="number" min="0" max="50" required /></label>
-      </div>
-      <div class="toolbar form-actions">
-        <t-button type="submit" :loading="busy">保存配置</t-button>
-        <small class="muted">参考条数或分享上限填 0 可暂停对应引用/触发，修改后保存即可生效</small>
-      </div>
-    </form>
-  </section>
-
-  <section class="card">
-    <div class="section-head">
-      <div>
-        <h2>网页抓图入表情库测试台</h2>
-        <p class="muted">输入任意公开网页链接，直接测试「网页提图 → 下载校验 → 视觉判表情 → 存入表情库/头像池」全链路并查看逐张诊断结果。</p>
-      </div>
-    </div>
-    <div class="url-test-bar">
-      <input v-model="testURL" placeholder="输入公开网页 URL，如 https://..." @keyup.enter="runURLTest" />
-      <t-button :loading="testingURL" @click="runURLTest">测试抓取并审图入表情库</t-button>
-    </div>
-    <div v-if="urlReport" class="harvest-box">
-      <p class="muted small">
-        <strong>抓取摘要：</strong>
-        提取图片 {{ urlReport.images?.length || 0 }} 张 · 下载成功 {{ urlReport.harvest?.downloaded || 0 }} 张 ·
-        入表情库 <strong>{{ urlReport.harvest?.saved_stickers || 0 }}</strong> 张 ·
-        入头像池 <strong>{{ urlReport.harvest?.saved_avatars || 0 }}</strong> 张 ·
-        拒收 {{ urlReport.harvest?.rejected_stickers || 0 }} 张 ·
-        失败 {{ urlReport.harvest?.failed_downloads || 0 }} 张
-      </p>
-      <p v-if="urlReport.text_preview" class="text-preview">{{ urlReport.text_preview }}</p>
-      <ul v-if="urlReport.harvest?.items?.length" class="item-report-list">
-        <li v-for="(it, idx) in urlReport.harvest.items" :key="idx">
-          <t-tag size="small" :theme="outcomeMeta[it.outcome]?.theme || 'default'" variant="light">{{ outcomeMeta[it.outcome]?.label || it.outcome }}</t-tag>
-          <span class="report-reason">{{ it.reason }}<template v-if="it.label"> · 标签：{{ it.label }}</template><template v-if="it.media_id"> · 表情 #{{ it.media_id }}</template></span>
-          <a :href="it.url" target="_blank" rel="noopener" class="report-link">{{ it.url }}</a>
-        </li>
-      </ul>
-      <p v-else class="muted small">该页面未提取到可用的公开图片 URL。</p>
-    </div>
-  </section>
-
   <div class="toolbar">
-    <t-select v-model="origin" style="width: 180px" :options="Object.entries(origins).map(([value, label]) => ({ value, label }))" />
+    <t-select v-model="origin" aria-label="见闻来源" style="width: 180px" :options="Object.entries(origins).map(([value, label]) => ({ value, label }))" />
     <span class="muted">{{ filteredFeeds.length }} 条见闻</span>
   </div>
-  <section v-if="!filteredFeeds.length" class="card empty">
+  <p v-if="loading && !initialized" class="card empty" role="status">正在加载见闻…</p>
+  <section v-else-if="!error && !filteredFeeds.length && origin !== 'all'" class="card empty">
+    <p>当前来源暂无见闻</p>
+    <t-button variant="outline" @click="origin = 'all'">查看全部来源</t-button>
+  </section>
+  <section v-else-if="!error && !filteredFeeds.length" class="card empty">
     <span>✦</span>
     <h2>还没有带回来的见闻</h2>
     <p class="muted">可在「多平台网关」试刷、授权插件上报素材，或到「定时与日程」立即上网。</p>
@@ -292,16 +250,74 @@ onBeforeUnmount(() => {
         <t-button
           size="small"
           variant="outline"
-          :loading="harvestingID === f.id"
+          :loading="harvesting.has(f.id)"
           :disabled="(f.images?.length || 0) === 0 && !f.url"
           @click="harvestFeed(f.id)"
         >测试抓图入表情库</t-button>
-        <t-button size="small" variant="text" :disabled="busy || f.state === 'summarizing'" @click="action(f.id, 'retry')">重新总结</t-button>
-        <t-button size="small" variant="text" theme="danger" :disabled="busy || f.state === 'summarizing'" @click="action(f.id, 'discard')">丢弃</t-button>
-        <t-button size="small" variant="outline" :disabled="busy || !f.summary || !!f.promoted_library_at" @click="action(f.id, 'promote')">{{ f.promoted_library_at ? '已加入知识库' : '精选到知识库' }}</t-button>
+        <t-button size="small" variant="text" :loading="rowActions[f.id] === 'retry'" :disabled="!!rowActions[f.id] || f.state === 'summarizing'" @click="action(f.id, 'retry')">重新总结</t-button>
+        <t-button size="small" variant="text" theme="danger" :loading="rowActions[f.id] === 'discard'" :disabled="!!rowActions[f.id] || f.state === 'summarizing'" @click="action(f.id, 'discard')">丢弃</t-button>
+        <t-button size="small" variant="outline" :loading="rowActions[f.id] === 'promote'" :disabled="!!rowActions[f.id] || !f.summary || !!f.promoted_library_at" @click="action(f.id, 'promote')">{{ f.promoted_library_at ? '已加入知识库' : '精选到知识库' }}</t-button>
       </div>
     </div>
   </section>
+
+  <details v-if="initialized" class="card">
+    <summary>见闻配置</summary>
+    <div class="section-head">
+      <div>
+        <p class="muted">有长期价值的感受会进入星奈自身记忆；自主上网与插件见闻带回的图片会自动过视觉模型筛选入表情库或头像池。</p>
+      </div>
+      <t-switch v-model="config.enabled" aria-label="收集见闻" :label="['收集中', '已暂停']" />
+    </div>
+    <form @submit.prevent="save">
+      <div class="form-grid">
+        <label>记忆晋升分数<input v-model.number="config.promote_threshold" type="number" min="1" max="10" required /></label>
+        <label>每小时总结上限<input v-model.number="config.hourly_summary_limit" type="number" min="1" required /></label>
+        <label>原文保留天数<input v-model.number="config.raw_retention_days" type="number" min="1" required /></label>
+        <label>主动发言参考条数<input v-model.number="config.chat_context_limit" type="number" min="0" max="20" required /></label>
+        <label>形象空间参考条数<input v-model.number="config.profile_context_limit" type="number" min="0" max="20" required /></label>
+        <label>每日外部见闻分享上限<input v-model.number="config.external_event_daily_limit" type="number" min="0" max="50" required /></label>
+      </div>
+      <div class="toolbar form-actions">
+        <t-button type="submit" :loading="saving">保存配置</t-button>
+        <small class="muted">参考条数或分享上限填 0 可暂停对应引用/触发，修改后保存即可生效</small>
+      </div>
+    </form>
+  </details>
+
+  <details class="card">
+    <summary>手动抓图与审图</summary>
+    <div class="section-head">
+      <div>
+        <p class="muted">输入任意公开网页链接，直接测试「网页提图 → 下载校验 → 视觉判表情 → 存入表情库/头像池」全链路并查看逐张诊断结果。</p>
+      </div>
+    </div>
+    <div class="url-test-bar">
+      <input v-model="testURL" placeholder="输入公开网页 URL，如 https://..." @keyup.enter="runURLTest" />
+      <t-button :loading="testingURL" @click="runURLTest">测试抓取并审图入表情库</t-button>
+    </div>
+    <div v-if="urlReport" class="harvest-box">
+      <p class="muted small">
+        <strong>抓取摘要：</strong>
+        提取图片 {{ urlReport.images?.length || 0 }} 张 · 下载成功 {{ urlReport.harvest?.downloaded || 0 }} 张 ·
+        入表情库 <strong>{{ urlReport.harvest?.saved_stickers || 0 }}</strong> 张 ·
+        入头像池 <strong>{{ urlReport.harvest?.saved_avatars || 0 }}</strong> 张 ·
+        拒收 {{ urlReport.harvest?.rejected_stickers || 0 }} 张 ·
+        失败 {{ urlReport.harvest?.failed_downloads || 0 }} 张
+      </p>
+      <p v-if="urlReport.text_preview" class="text-preview">{{ urlReport.text_preview }}</p>
+      <ul v-if="urlReport.harvest?.items?.length" class="item-report-list">
+        <li v-for="(it, idx) in urlReport.harvest.items" :key="idx">
+          <t-tag size="small" :theme="outcomeMeta[it.outcome]?.theme || 'default'" variant="light">{{ outcomeMeta[it.outcome]?.label || it.outcome }}</t-tag>
+          <span class="report-reason">{{ it.reason }}<template v-if="it.label"> · 标签：{{ it.label }}</template><template v-if="it.media_id"> · 表情 #{{ it.media_id }}</template></span>
+          <a :href="it.url" target="_blank" rel="noopener" class="report-link">{{ it.url }}</a>
+        </li>
+      </ul>
+      <p v-else class="muted small">该页面未提取到可用的公开图片 URL。</p>
+    </div>
+  </details>
+
+
 </template>
 
 <style scoped>
@@ -321,7 +337,7 @@ onBeforeUnmount(() => {
 .impression { border-left: 2px solid var(--border); padding-left: 24px; }
 .feed-footer { border-top: 1px solid var(--border); padding-top: 18px; align-items: center; }
 .feed-footer details { min-width: 0; flex: 1; }
-.feed-footer .toolbar { flex-shrink: 0; flex-wrap: wrap; }
+.feed-footer .toolbar { max-width: 100%; flex-wrap: wrap; }
 .empty { text-align: center; padding: 48px; }
 .empty > span { font-size: 32px; color: var(--primary); }
 summary { cursor: pointer; color: var(--muted); }
@@ -339,6 +355,8 @@ pre { max-width: 650px; overflow-x: auto; }
   .reading-grid { grid-template-columns: 1fr; gap: 20px; }
   .impression { padding-left: 16px; }
   .feed-footer { align-items: flex-start; flex-direction: column; }
-  .page-heading { flex-wrap: wrap; }
+  .page-heading, .section-head, .feed-meta { flex-wrap: wrap; }
+  .feed-heading > div { min-width: 0; }
+  .feed-meta :deep(.t-tag) { max-width: 100%; height: auto; white-space: normal; }
 }
 </style>

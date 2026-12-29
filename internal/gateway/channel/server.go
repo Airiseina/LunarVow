@@ -31,14 +31,14 @@ type Handler struct {
 func NewHandler(h *gateway.Hub) *Handler { return &Handler{h, 60 * time.Second} }
 
 type Session struct {
-	hub          *gateway.Hub
-	ctx          context.Context
-	cancel       context.CancelFunc
-	conn         *websocket.Conn
-	platform     store.GatewayPlatform
-	id, instance string
-	caps         []string
-	pending      sync.Map
+	hub      *gateway.Hub
+	ctx      context.Context
+	cancel   context.CancelFunc
+	conn     *websocket.Conn
+	platform store.GatewayPlatform
+	id       string
+	caps     []string
+	pending  sync.Map
 }
 
 func (s *Session) SourceID() string                { return s.platform.SourceID }
@@ -46,7 +46,6 @@ func (s *Session) Platform() string                { return s.platform.Platform 
 func (s *Session) Protocol() string                { return "channel.v1" }
 func (s *Session) AccountID() string               { return s.platform.AccountID }
 func (s *Session) StoreID() string                 { return s.platform.StoreID }
-func (s *Session) InstanceID() string              { return s.instance }
 func (s *Session) EffectiveCapabilities() []string { return slices.Clone(s.caps) }
 func (s *Session) HasCapability(c string) bool     { return slices.Contains(s.caps, c) }
 func (s *Session) Close(string) error              { s.cancel(); return nil }
@@ -157,7 +156,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.DisplayName, p.StoreID, p.Online = d.Name, d.Store, true
 	p.AdvertisedCapabilities, p.BrowseSchema, p.HealthJSON = d.Capabilities, d.Schema, d.Health
 	p.TokenHash = ""
-	s.platform, s.id, s.instance = p, f.SessionID, d.Instance
+	s.platform, s.id = p, f.SessionID
 	s.caps = gateway.IntersectCapabilities(d.Capabilities, p.GrantedCapabilities)
 	if h.Hub.Reserve(s) != nil {
 		conn.Close(websocket.StatusPolicyViolation, "409 store conflict")
