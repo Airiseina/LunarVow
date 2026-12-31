@@ -131,6 +131,29 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		query = hot.triggerText
 		add("turn_state", "runtime", "system_data", fmt.Sprintf("本次候选群友：%s。动作 %s，创作参考：%s。sticker_only 仅输出匹配的 [[sticker:标签]]，poke_and_reply 戳一下配短回复，chime_in_group 随口接话。仍可保持沉默。", hot.triggerSpeaker, t.ParticipationAction, t.ParticipationAngle))
 	}
+	if !dmOpen && t.EventKind == "qq_message" {
+		texts := []string{query}
+		if !t.Proactive {
+			// A coalesced turn uses the last claimed message as its query.
+			current := t.Event
+			if len(t.EventIDs) > 0 {
+				current = t.EventIDs[len(t.EventIDs)-1]
+			}
+			for i := len(hot.messages) - 1; i >= 0 && len(texts) < 3; i-- {
+				m := hot.messages[i]
+				if m.Role == "user" && m.EventID != "" && m.EventID != current {
+					texts = append(texts, m.OriginalText)
+				}
+			}
+		}
+		if mentionsBotProfile(texts...) {
+			profileCtx, err := s.recentPublicProfileContext(ctx)
+			if err != nil {
+				return nil, err
+			}
+			add("bot_profile_history", "bot_profile_actions", "internal", profileCtx)
+		}
+	}
 	session.FewShot = s.loadFewShotContext(ctx, session.Group, t.Thread, query)
 	session.Expressions = s.loadExpressionsContext(ctx, session.Group, t.Thread, query)
 	jargonTexts := []string{query}

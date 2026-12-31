@@ -3,6 +3,7 @@
 package store
 
 import (
+	"fmt"
 	"lunarvow/internal/prompt"
 	"lunarvow/internal/qq"
 	"lunarvow/internal/task"
@@ -11,6 +12,82 @@ import (
 	"testing"
 	"time"
 )
+
+func TestPassiveProfileHistory(t *testing.T) {
+	s := profileAssetDB(t)
+	ctx := t.Context()
+	if got, err := s.recentPublicProfileContext(ctx); err != nil || got != "" {
+		t.Fatal(got, err)
+	}
+	group := openingGroup(t, s)
+	batch2Exec(t, s, `INSERT INTO bot_profile_actions(source_id,module,action,origin,state,done_at,dedup_key,payload) VALUES
+	($1,'qzone','send_qzone_msg','bot','done',now()-interval '5 days','post','{"ugc_right":1,"content":"公开晚霞"}'),
+	($1,'qzone','send_qzone_msg','bot','done',now(),'image','{"ugc_right":4,"images":["base64://secret"]}'),
+	($1,'qzone','send_qzone_msg','bot','done',now(),'private','{"ugc_right":64,"content":"仅自己可见"}'),
+	($1,'qzone','send_qzone_msg','bot','done',now(),'targets','{"ugc_right":4,"target_uins":["123"],"content":"定向可见"}'),
+	($1,'profile','set_self_longnick','bot','done',now(),'sig','{"longNick":"晚风温柔"}'),
+	($1,'profile','set_self_longnick','bot','done',now()-interval '1 day','old','{"longNick":"昨天的雨"}'),
+	($1,'profile','set_self_longnick','bot','failed',now(),'failed','{"longNick":"未发布"}')`, s.SourceID)
+	check := func(tr *Turn, want bool) {
+		t.Helper()
+		input, err := s.PrepareContext(ctx, tr)
+		if err != nil || len(input) == 0 {
+			t.Fatal(tr.EventKind, err)
+		}
+		var history string
+		for _, m := range input {
+			if strings.Contains(m.Text, "<bot_profile_history ") {
+				history = m.Text
+			}
+			for _, forbidden := range []string{"仅自己可见", "定向可见", "base64://secret", "未发布"} {
+				if strings.Contains(m.Text, forbidden) {
+					t.Fatal("unexpected profile data", forbidden)
+				}
+			}
+		}
+		if (history != "") != want {
+			t.Fatalf("%s: history=%q", tr.EventKind, history)
+		}
+		if want {
+			for _, txt := range []string{"公开晚霞", "发了一条配图/表情包说说", "晚风温柔", "昨天的雨"} {
+				if !strings.Contains(history, txt) {
+					t.Error("missing", txt, history)
+				}
+			}
+		}
+	}
+	p := qq.NewPolicy(s.Account, nil)
+	var dm string
+	for i, body := range []string{"今晚吃什么", "你空间的说说和个签什么意思", "为啥发那个"} {
+		raw := fmt.Sprintf(`{"post_type":"message","message_type":"private","sub_type":"friend","self_id":10001,"user_id":20001,"message_id":%d,"time":%d,"message":[{"type":"text","data":{"text":%q}}]}`, i+10, time.Now().Unix(), body)
+		m, why := p.Normalize([]byte(raw))
+		if why != "" {
+			t.Fatal(why)
+		}
+		if ok, err := s.AcceptChat(ctx, m, p, ChatIngress{Roster: qq.GroupRoster{SenderIsFriend: true}}); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+		tr, err := s.ClaimTurn(ctx, "profile")
+		if err != nil || tr == nil {
+			t.Fatal(tr, err)
+		}
+		dm = tr.Thread
+		check(tr, i > 0)
+		if err := s.FinishTurn(ctx, tr, "嗯", "", p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	batch2Exec(t, s, `UPDATE qq_relations SET score=90 WHERE source_id=$1 AND actor_id='20001'`, s.SourceID)
+	open := openingEvent(t, s, dm, "qq_dm_open", "", nil)
+	open.Message = qq.Message{Kind: "dm", Actor: "20001", Text: "空间"}
+	open.Proactive = true
+	batch2Exec(t, s, `UPDATE events SET actor_id='20001' WHERE id=$1`, open.Event)
+	check(open, false)
+	open = openingEvent(t, s, group, "qq_group_open", "life_feed", nil)
+	open.Proactive = true
+	open.Message.Text = "个签"
+	check(open, false)
+}
 
 func openingGroup(t *testing.T, s *QQStore) string {
 	t.Helper()
