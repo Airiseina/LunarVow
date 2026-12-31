@@ -14,6 +14,7 @@ import (
 	"lunarvow/internal/router"
 	"lunarvow/internal/store"
 	"lunarvow/internal/task"
+	"lunarvow/internal/worker/chat"
 )
 
 type RuntimeStore interface {
@@ -49,6 +50,7 @@ type Models interface {
 }
 
 type Runtime struct {
+	media         chat.MediaReadTracker
 	hub           *Hub
 	db            RuntimeStore
 	models        Models
@@ -173,6 +175,9 @@ func (r *Runtime) chat(ctx context.Context, m InboundMessage, video, search stri
 		return err
 	}
 	text := store.ChannelMessageText(m.Text, m.Attachments)
+	if m.videoAttempt && !m.videoOK {
+		text = qq.WithoutVideoLinks(m.Text)
+	}
 	input := []model.Message{{Context: &model.ChatContext{EventKind: "gateway_dm", EventID: m.EventID, CurrentPlatform: m.Platform}}}
 	if r.Ledger != nil {
 		b, e := r.db.ApprovedGatewayBinding(ctx, m.SourceID, m.PeerID)
@@ -216,6 +221,7 @@ func (r *Runtime) chat(ctx context.Context, m InboundMessage, video, search stri
 	if video != "" {
 		input = append(input, model.Message{Role: "user", Kind: "context", Text: video})
 	}
+	mediaOnly := m.videoAttempt && !m.videoOK && text == ""
 	if text == "" {
 		text = "[分享了附件]"
 	}
@@ -236,8 +242,35 @@ func (r *Runtime) chat(ctx context.Context, m InboundMessage, video, search stri
 	if m.Platform == "bilibili" && input[0].Context != nil {
 		input[0].Context.CanShareVideo = true
 	}
-	logger.Info("gateway DM reply generation started")
-	reply, err := r.models.Chat(ctx, m.EventID, input, active)
+	key := m.SourceID + "\x00" + m.ThreadID
+	complain := false
+	if m.videoAttempt {
+		if !active(ctx) {
+			return context.Canceled
+		}
+		if m.videoOK {
+			if r.media.OnSuccess(key) {
+				input = append(input, model.RuntimeMessage(chat.MediaRecoveryHint))
+			}
+		} else {
+			complain = r.media.OnFailure(key)
+			if mediaOnly && !complain {
+				return nil
+			}
+		}
+	}
+	var reply string
+	if !mediaOnly {
+		logger.Info("gateway DM reply generation started")
+		reply, err = r.models.Chat(ctx, m.EventID, input, active)
+	}
+	if complain {
+		if err != nil || reply == "保持沉默" || model.VideoShareIntent(reply) {
+			reply = ""
+		}
+		reply = strings.TrimSpace(chat.MediaComplaint + "\n" + reply)
+		err = nil
+	}
 	if err != nil {
 		return err
 	}
@@ -258,7 +291,11 @@ func (r *Runtime) chat(ctx context.Context, m InboundMessage, video, search stri
 		_, err = r.ForwardVideo(ctx, m)
 		return err
 	}
-	return r.enqueueReply(ctx, m, p, dmPayload{Text: reply})
+	err = r.enqueueReply(ctx, m, p, dmPayload{Text: reply})
+	if err == nil && complain {
+		r.media.ConfirmComplained(key)
+	}
+	return err
 }
 
 func (r *Runtime) enqueueReply(ctx context.Context, m InboundMessage, p store.GatewayPlatform, dm dmPayload) error {

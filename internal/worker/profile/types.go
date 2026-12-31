@@ -269,7 +269,7 @@ func Normalize(r Request) (Request, error) {
 		if v.TargetUins == nil {
 			v.TargetUins = []string{}
 		}
-		valid = strings.TrimSpace(v.Content) != "" && len([]rune(v.Content)) <= 2000
+		valid = (strings.TrimSpace(v.Content) != "" || len(v.Images) > 0) && len([]rune(v.Content)) <= 2000
 		switch v.UGCRight {
 		case 1, 4, 16, 64, 128:
 		default:
@@ -300,6 +300,9 @@ func Normalize(r Request) (Request, error) {
 		return r, errors.New("最多6张图")
 	}
 	for _, img := range images {
+		if _, ok := StickerID(img); ok && r.Action == "send_qzone_msg" {
+			continue
+		}
 		if strings.HasPrefix(img, "profile-asset:") {
 			if _, e := AssetID(img); e == nil {
 				continue
@@ -311,6 +314,11 @@ func Normalize(r Request) (Request, error) {
 	}
 	r.Params, _ = json.Marshal(p)
 	return r, nil
+}
+func StickerID(ref string) (int64, bool) {
+	var id int64
+	_, err := fmt.Sscanf(ref, "sticker:%d", &id)
+	return id, err == nil && id > 0 && fmt.Sprintf("sticker:%d", id) == ref
 }
 func AssetID(s string) (int64, error) {
 	var id int64

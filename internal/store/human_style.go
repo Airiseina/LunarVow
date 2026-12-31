@@ -2,11 +2,14 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"lunarvow/internal/model"
 	"lunarvow/internal/telemetry"
 	"math"
+	"math/rand/v2"
 	"sort"
 	"strings"
 	"sync"
@@ -37,14 +40,16 @@ type FewShotRecord struct {
 // --- Item 2: Bot dynamic mood with exponential half-life decay ---
 
 type MoodState struct {
-	Label           string    `json:"label"`
-	Valence         float64   `json:"valence"`
-	Energy          float64   `json:"energy"`
-	Snark           float64   `json:"snark"`
-	Reason          string    `json:"reason"`
-	HalfLifeMinutes int       `json:"half_life_minutes"`
-	UpdatedAt       time.Time `json:"updated_at"`
-	ReasonUpdatedAt time.Time `json:"reason_updated_at"`
+	ControlMode       string    `json:"control_mode"`
+	LastAIUpdatedDate string    `json:"last_ai_updated_date,omitempty"`
+	Label             string    `json:"label"`
+	Valence           float64   `json:"valence"`
+	Energy            float64   `json:"energy"`
+	Snark             float64   `json:"snark"`
+	Reason            string    `json:"reason"`
+	HalfLifeMinutes   int       `json:"half_life_minutes"`
+	UpdatedAt         time.Time `json:"updated_at"`
+	ReasonUpdatedAt   time.Time `json:"reason_updated_at"`
 }
 
 // --- Item 3: Expression patterns ---
@@ -89,13 +94,16 @@ func clampFloat(v, lo, hi float64) float64 {
 
 // DecayMood applies pure-Go exponential half-life decay toward the Beijing circadian baseline.
 func DecayMood(st MoodState, now time.Time) MoodState {
+	if st.ControlMode == "manual" {
+		return st
+	}
 	baseLabel, baseVal, baseEnergy, baseSnark := moodBaseline(now)
 	halfLife := st.HalfLifeMinutes
 	if halfLife < 30 {
 		halfLife = 180
 	}
 	if st.UpdatedAt.IsZero() {
-		return MoodState{
+		return MoodState{ControlMode: "ai_auto",
 			Label:           baseLabel,
 			Valence:         baseVal,
 			Energy:          baseEnergy,
@@ -109,7 +117,7 @@ func DecayMood(st MoodState, now time.Time) MoodState {
 		elapsed = 0
 	}
 	factor := math.Pow(0.5, elapsed/float64(halfLife))
-	out := MoodState{
+	out := MoodState{ControlMode: "ai_auto", LastAIUpdatedDate: st.LastAIUpdatedDate,
 		Valence:         clampFloat(baseVal+(st.Valence-baseVal)*factor, -1, 1),
 		Energy:          clampFloat(baseEnergy+(st.Energy-baseEnergy)*factor, 0, 1),
 		Snark:           clampFloat(baseSnark+(st.Snark-baseSnark)*factor, 0, 1),
@@ -155,21 +163,29 @@ func describeMood(valence, energy, snark float64, fallback string) string {
 func FormatMoodLine(st MoodState, now time.Time, recentActivity string) string {
 	cur := DecayMood(st, now)
 	parts := []string{cur.Label}
+	if cur.ControlMode == "manual" {
+		parts = append(parts, fmt.Sprintf("情绪倾向 %g，活力 %g，吐槽欲 %g", cur.Valence, cur.Energy, cur.Snark))
+	}
 	if cur.Reason != "" {
 		parts = append(parts, cur.Reason)
-	} else if act := strings.TrimSpace(recentActivity); act != "" {
+	} else if act := strings.TrimSpace(recentActivity); act != "" && cur.ControlMode != "manual" {
 		parts = append(parts, act)
 	}
 	parts = append(parts, "保持自己的情绪和节奏，别盲目代入对方情绪")
 	return "此刻状态：" + strings.Join(parts, " · ")
 }
 
+const moodQuery = `SELECT control_mode,coalesce(to_char(last_ai_updated_date,'YYYY-MM-DD'),''),label,valence,energy,snark,reason,half_life_minutes,updated_at,coalesce(reason_updated_at,updated_at) FROM bot_mood_state WHERE source_id=$1`
+
 func (s *QQStore) currentMoodLine(ctx context.Context, now time.Time) string {
 	var st MoodState
-	err := s.Pool.QueryRow(ctx, `SELECT label,valence,energy,snark,reason,half_life_minutes,updated_at,coalesce(reason_updated_at,updated_at) FROM bot_mood_state WHERE source_id=$1`, s.SourceID).
-		Scan(&st.Label, &st.Valence, &st.Energy, &st.Snark, &st.Reason, &st.HalfLifeMinutes, &st.UpdatedAt, &st.ReasonUpdatedAt)
+	err := s.Pool.QueryRow(ctx, moodQuery, s.SourceID).
+		Scan(&st.ControlMode, &st.LastAIUpdatedDate, &st.Label, &st.Valence, &st.Energy, &st.Snark, &st.Reason, &st.HalfLifeMinutes, &st.UpdatedAt, &st.ReasonUpdatedAt)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return FormatMoodLine(MoodState{}, now, "")
+	}
+	if st.ControlMode == "manual" {
+		return FormatMoodLine(st, now, "")
 	}
 	var recent string
 	_ = s.Pool.QueryRow(ctx, `SELECT coalesce((SELECT '刚刷到点新鲜事' FROM bot_life_feeds WHERE source_id=$1 AND state='ready' AND summarized_at>=now()-interval '6 hours' LIMIT 1),'')`, s.SourceID).Scan(&recent)
@@ -183,9 +199,12 @@ func (s *QQStore) NudgeMood(ctx context.Context, dValence, dEnergy, dSnark float
 	}
 	now := time.Now()
 	var st MoodState
-	err := s.Pool.QueryRow(ctx, `SELECT label,valence,energy,snark,reason,half_life_minutes,updated_at,coalesce(reason_updated_at,updated_at) FROM bot_mood_state WHERE source_id=$1`, s.SourceID).
-		Scan(&st.Label, &st.Valence, &st.Energy, &st.Snark, &st.Reason, &st.HalfLifeMinutes, &st.UpdatedAt, &st.ReasonUpdatedAt)
+	err := s.Pool.QueryRow(ctx, moodQuery, s.SourceID).
+		Scan(&st.ControlMode, &st.LastAIUpdatedDate, &st.Label, &st.Valence, &st.Energy, &st.Snark, &st.Reason, &st.HalfLifeMinutes, &st.UpdatedAt, &st.ReasonUpdatedAt)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return
+	}
+	if st.ControlMode == "manual" {
 		return
 	}
 	cur := DecayMood(st, now)
@@ -203,7 +222,7 @@ func (s *QQStore) NudgeMood(ctx context.Context, dValence, dEnergy, dSnark float
 	}
 	_, _ = s.Pool.Exec(ctx, `INSERT INTO bot_mood_state(source_id,label,valence,energy,snark,reason,half_life_minutes,updated_at,reason_updated_at)
  VALUES($1,$2,$3,$4,$5,$6,$7,now(),$8)
- ON CONFLICT(source_id) DO UPDATE SET label=EXCLUDED.label,valence=EXCLUDED.valence,energy=EXCLUDED.energy,snark=EXCLUDED.snark,reason=EXCLUDED.reason,half_life_minutes=EXCLUDED.half_life_minutes,updated_at=now(),reason_updated_at=EXCLUDED.reason_updated_at`,
+ ON CONFLICT(source_id) DO UPDATE SET label=EXCLUDED.label,valence=EXCLUDED.valence,energy=EXCLUDED.energy,snark=EXCLUDED.snark,reason=EXCLUDED.reason,half_life_minutes=EXCLUDED.half_life_minutes,updated_at=now(),reason_updated_at=EXCLUDED.reason_updated_at WHERE bot_mood_state.control_mode='ai_auto'`,
 		s.SourceID, cur.Label, cur.Valence, cur.Energy, cur.Snark, cur.Reason, cur.HalfLifeMinutes, nullableMoodReasonTime(cur))
 }
 
@@ -257,7 +276,11 @@ const styleContextLimit = 2
 
 func fewShotContext(all []FewShotRecord, localScope, query string) string {
 	if len(all) == 0 {
-		return prompt.FormatFewShot(prompt.DefaultFewShotSamples[:min(styleContextLimit, len(prompt.DefaultFewShotSamples))])
+		samples := append([]prompt.FewShotSample(nil), prompt.DefaultFewShotSamples[:]...)
+		if strings.TrimSpace(query) == "" {
+			rand.Shuffle(len(samples), func(i, j int) { samples[i], samples[j] = samples[j], samples[i] })
+		}
+		return prompt.FormatFewShot(samples[:min(styleContextLimit, len(samples))])
 	}
 	qTerms := memory.TopicTerms(query)
 	priority := func(c FewShotRecord) int {
@@ -267,7 +290,11 @@ func fewShotContext(all []FewShotRecord, localScope, query string) string {
 		}
 		return p
 	}
-	sort.SliceStable(all, func(i, j int) bool { return priority(all[i]) > priority(all[j]) })
+	if strings.TrimSpace(query) == "" {
+		rand.Shuffle(len(all), func(i, j int) { all[i], all[j] = all[j], all[i] })
+	} else {
+		sort.SliceStable(all, func(i, j int) bool { return priority(all[i]) > priority(all[j]) })
+	}
 	selected := make([]prompt.FewShotSample, 0, min(styleContextLimit, len(all)))
 	for _, c := range all[:min(styleContextLimit, len(all))] {
 		selected = append(selected, prompt.FewShotSample{Scenario: c.Scenario, UserText: c.UserText, BotReply: c.BotReply})
@@ -278,7 +305,7 @@ func fewShotContext(all []FewShotRecord, localScope, query string) string {
 func (s *QQStore) loadExpressionsContext(ctx context.Context, isGroup bool, thread, query string) string {
 	localScope := audienceScopeKey(isGroup, thread)
 	rows, err := s.Pool.Query(ctx, `SELECT scope_key,situation,style_note,example,support
- FROM bot_expression_patterns WHERE source_id=$1 AND state='active' AND scope_key IN ('global',$2)
+ FROM bot_expression_patterns WHERE source_id=$1 AND state='active' AND scope_key IN ('global','bilibili_comments',$2)
  ORDER BY CASE WHEN scope_key=$2 THEN 0 ELSE 1 END,support DESC,last_seen_at DESC LIMIT 20`, s.SourceID, localScope)
 	if err != nil {
 		return ""
@@ -296,6 +323,9 @@ func (s *QQStore) loadExpressionsContext(ctx context.Context, isGroup bool, thre
 }
 
 func expressionsContext(records []ExpressionRecord, localScope, query string) string {
+	if strings.TrimSpace(query) == "" {
+		return ""
+	}
 	type cand struct {
 		hint               prompt.ExpressionHint
 		priority           int
@@ -389,6 +419,13 @@ func (s *RSI) MineHumanStyleBatch(ctx context.Context, source string) (advanced 
 	if err != nil || !settings.Enabled {
 		return false, err
 	}
+	// Both manual and nightly RSI enter here, including when no QQ thread is eligible.
+	qqOK, qqErr := s.mineQQStyle(ctx, source, settings.AutoApplyGlobal)
+	commentOK, commentErr := s.MineBilibiliCommentsBatch(ctx, source, settings.AutoApplyGlobal)
+	return qqOK || commentOK, errors.Join(qqErr, commentErr)
+}
+
+func (s *RSI) mineQQStyle(ctx context.Context, source string, autoApply bool) (advanced bool, batchErr error) {
 	mineTimeout := s.criticTimeout()*2 + 20*time.Second
 	work, stop := context.WithTimeout(ctx, mineTimeout)
 	defer stop()
@@ -528,7 +565,6 @@ RETURNING t.id::text,t.kind,t.style_mined_order`, source, leaseSecs)
 		return false, err
 	}
 	defer tx.Rollback(db)
-	autoApply := settings.AutoApplyGlobal
 	anySuccess := false
 	for _, out := range outs {
 		if out.bucket == nil {
@@ -549,27 +585,8 @@ RETURNING t.id::text,t.kind,t.style_mined_order`, source, leaseSecs)
 		}
 		anySuccess = true
 		scopeKey := audienceScopeKey(out.bucket.kind == "group", out.bucket.threadID)
-		for _, e := range out.res.Expressions {
-			_, _ = tx.Exec(db, `INSERT INTO bot_expression_patterns(source_id,scope_key,situation,style_note,example,support,state,last_seen_at)
- VALUES($1,$2,$3,$4,$5,1,'staged',now())
- ON CONFLICT(source_id,scope_key,situation) DO UPDATE SET
-  style_note=EXCLUDED.style_note,
-  example=CASE WHEN EXCLUDED.example<>'' THEN EXCLUDED.example ELSE bot_expression_patterns.example END,
-  support=bot_expression_patterns.support+1,
-  state=CASE WHEN bot_expression_patterns.state='staged' AND $6 AND bot_expression_patterns.support+1>=2 THEN 'active' ELSE bot_expression_patterns.state END,
-  last_seen_at=now()`,
-				source, scopeKey, e.Situation, e.StyleNote, e.Example, autoApply)
-		}
-		// Always bind mined jargon to its source thread (both group and DM) so DM slang never leaks globally.
-		for _, j := range out.res.Jargons {
-			_, _ = tx.Exec(db, `INSERT INTO qq_group_jargon(source_id,thread_id,term,meaning,usage_hint,occurrences,state,last_seen_at)
- VALUES($1,$2::uuid,$3,$4,$5,1,'staged',now())
- ON CONFLICT(source_id, coalesce(thread_id,'00000000-0000-0000-0000-000000000000'::uuid), lower(term)) DO UPDATE SET
-  meaning=EXCLUDED.meaning,
-  usage_hint=CASE WHEN EXCLUDED.usage_hint<>'' THEN EXCLUDED.usage_hint ELSE qq_group_jargon.usage_hint END,
-  occurrences=qq_group_jargon.occurrences+1,
-  last_seen_at=now()`,
-				source, out.bucket.threadID, j.Term, j.Meaning, j.UsageHint)
+		if err := persistStyle(db, tx, source, scopeKey, out.bucket.threadID, out.res, autoApply); err != nil {
+			return false, err
 		}
 	}
 	if _, err = tx.Exec(db, `UPDATE threads SET style_mine_lease_until=NULL WHERE id=ANY($1::uuid[])`, claimedIDs); err != nil {
@@ -586,9 +603,9 @@ RETURNING t.id::text,t.kind,t.style_mined_order`, source, leaseSecs)
 
 func (s *RSI) primarySource(ctx context.Context) (string, error) {
 	var id string
-	err := s.Pool.QueryRow(ctx, `SELECT id::text FROM sources WHERE enabled ORDER BY created_at LIMIT 1`).Scan(&id)
+	err := s.Pool.QueryRow(ctx, `SELECT id::text FROM sources WHERE kind='qq_onebot11' AND enabled ORDER BY created_at LIMIT 1`).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		err = s.Pool.QueryRow(ctx, `SELECT id::text FROM sources ORDER BY created_at LIMIT 1`).Scan(&id)
+		err = s.Pool.QueryRow(ctx, `SELECT id::text FROM sources WHERE kind='qq_onebot11' ORDER BY created_at LIMIT 1`).Scan(&id)
 	}
 	return id, err
 }
@@ -602,8 +619,8 @@ func (s *RSI) InspectHumanStyle(ctx context.Context) (MoodState, []FewShotRecord
 	if err != nil {
 		return mood, nil, nil, nil, err
 	}
-	err = s.Pool.QueryRow(ctx, `SELECT label,valence,energy,snark,reason,half_life_minutes,updated_at,coalesce(reason_updated_at,updated_at) FROM bot_mood_state WHERE source_id=$1`, src).
-		Scan(&mood.Label, &mood.Valence, &mood.Energy, &mood.Snark, &mood.Reason, &mood.HalfLifeMinutes, &mood.UpdatedAt, &mood.ReasonUpdatedAt)
+	err = s.Pool.QueryRow(ctx, moodQuery, src).
+		Scan(&mood.ControlMode, &mood.LastAIUpdatedDate, &mood.Label, &mood.Valence, &mood.Energy, &mood.Snark, &mood.Reason, &mood.HalfLifeMinutes, &mood.UpdatedAt, &mood.ReasonUpdatedAt)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return mood, nil, nil, nil, err
 	}
@@ -687,27 +704,31 @@ func (s *RSI) SetFewShotState(ctx context.Context, id int64, state, actor string
 	return err
 }
 
-func (s *RSI) SetMood(ctx context.Context, label, reason string, valence, energy, snark float64, halfLife int, actor string) error {
+func (s *RSI) SetMood(ctx context.Context, mode, label, reason string, valence, energy, snark float64, halfLife int, actor string) error {
 	src, err := s.primarySource(ctx)
 	if err != nil {
 		return err
 	}
-	if halfLife < 30 || halfLife > 1440 {
-		halfLife = 180
+	switch mode {
+	case "ai_auto":
+		_, err = s.Pool.Exec(ctx, `INSERT INTO bot_mood_state(source_id) VALUES($1) ON CONFLICT(source_id) DO UPDATE SET control_mode='ai_auto' WHERE bot_mood_state.control_mode='manual'`, src)
+	case "manual", "":
+		if halfLife < 30 || halfLife > 1440 {
+			halfLife = 180
+		}
+		if strings.TrimSpace(label) == "" {
+			return InputError("请填写心情标签")
+		}
+		if valence < -1 || valence > 1 || energy < 0 || energy > 1 || snark < 0 || snark > 1 {
+			return InputError("情绪应在 -1 到 1 之间，活力与吐槽欲应在 0 到 1 之间")
+		}
+		_, err = s.Pool.Exec(ctx, `INSERT INTO bot_mood_state(source_id,label,valence,energy,snark,reason,half_life_minutes,updated_at,reason_updated_at,control_mode)
+ VALUES($1,$2,$3,$4,$5,$6,$7,now(),$8,'manual')
+ ON CONFLICT(source_id) DO UPDATE SET control_mode='manual',ai_lease_until=NULL,label=EXCLUDED.label,valence=EXCLUDED.valence,energy=EXCLUDED.energy,snark=EXCLUDED.snark,reason=EXCLUDED.reason,half_life_minutes=EXCLUDED.half_life_minutes,updated_at=now(),reason_updated_at=EXCLUDED.reason_updated_at`,
+			src, label, valence, energy, snark, reason, halfLife, nullableMoodReasonTime(MoodState{Reason: reason, ReasonUpdatedAt: time.Now()}))
+	default:
+		return InputError("未知情绪调节模式")
 	}
-	valence = clampFloat(valence, -1, 1)
-	energy = clampFloat(energy, 0, 1)
-	snark = clampFloat(snark, 0, 1)
-	label = memory.Bound(strings.TrimSpace(label), 40)
-	if label == "" {
-		base, _, _, _ := moodBaseline(time.Now())
-		label = describeMood(valence, energy, snark, base)
-	}
-	reason = memory.Bound(strings.TrimSpace(reason), 80)
-	_, err = s.Pool.Exec(ctx, `INSERT INTO bot_mood_state(source_id,label,valence,energy,snark,reason,half_life_minutes,updated_at,reason_updated_at)
- VALUES($1,$2,$3,$4,$5,$6,$7,now(),$8)
- ON CONFLICT(source_id) DO UPDATE SET label=EXCLUDED.label,valence=EXCLUDED.valence,energy=EXCLUDED.energy,snark=EXCLUDED.snark,reason=EXCLUDED.reason,half_life_minutes=EXCLUDED.half_life_minutes,updated_at=now(),reason_updated_at=EXCLUDED.reason_updated_at`,
-		src, label, valence, energy, snark, reason, halfLife, nullableMoodReasonTime(MoodState{Reason: reason, ReasonUpdatedAt: time.Now()}))
 	if err == nil {
 		_, _ = s.Pool.Exec(ctx, `INSERT INTO audit_log(actor_id,operation,object_kind,object_key,reason) VALUES($1,'update','bot_mood','state',$2)`, actor, label)
 	}
@@ -795,4 +816,184 @@ func nullableMoodReasonTime(st MoodState) *time.Time {
 		return nil
 	}
 	return &st.ReasonUpdatedAt
+}
+
+type DailyMoodInput struct {
+	SourceID, Today string
+	LeaseUntil      time.Time
+	Mood            MoodState
+	Titles          []string
+}
+
+func (s *RSI) ClaimDailyAIMood(ctx context.Context, now time.Time, force bool) (DailyMoodInput, bool, error) {
+	var in DailyMoodInput
+	src, err := s.primarySource(ctx)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return in, false, nil
+	}
+	if err != nil {
+		return in, false, err
+	}
+	in.SourceID = src
+	in.Today = now.In(time.FixedZone("Asia/Shanghai", 8*3600)).Format(time.DateOnly)
+	m := &in.Mood
+	err = s.Pool.QueryRow(ctx, `INSERT INTO bot_mood_state AS m(source_id,ai_lease_until)
+ VALUES($1,now()+interval '2 minutes')
+ ON CONFLICT(source_id) DO UPDATE SET ai_lease_until=excluded.ai_lease_until
+ WHERE m.control_mode='ai_auto' AND ($2 OR m.last_ai_updated_date IS NULL OR m.last_ai_updated_date<$3::date)
+ AND (m.ai_lease_until IS NULL OR m.ai_lease_until<=now())
+ RETURNING ai_lease_until,control_mode,label,valence,energy,snark,reason,half_life_minutes,updated_at,coalesce(reason_updated_at,updated_at),
+ ARRAY(SELECT left(title,100) FROM bot_life_feeds WHERE source_id=$1 AND state='ready' AND title<>'' AND created_at>=now()-interval '7 days' ORDER BY created_at DESC LIMIT 6)`, src, force, in.Today).Scan(&in.LeaseUntil, &m.ControlMode, &m.Label, &m.Valence, &m.Energy, &m.Snark, &m.Reason, &m.HalfLifeMinutes, &m.UpdatedAt, &m.ReasonUpdatedAt, &in.Titles)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return in, false, nil
+	}
+	return in, err == nil, err
+}
+
+// Match the original lease even if the admin switched to manual and back.
+func (s *RSI) SaveDailyAIMood(ctx context.Context, in DailyMoodInput, d model.DailyMoodDecision) (MoodState, error) {
+	var m MoodState
+	err := s.Pool.QueryRow(ctx, `UPDATE bot_mood_state SET label=$3,valence=$4,energy=$5,snark=$6,reason=$7,last_ai_updated_date=$8::date,updated_at=now(),reason_updated_at=now(),ai_lease_until=NULL
+ WHERE source_id=$1 AND control_mode='ai_auto' AND ai_lease_until=$2
+ RETURNING control_mode,to_char(last_ai_updated_date,'YYYY-MM-DD'),label,valence,energy,snark,reason,half_life_minutes,updated_at,reason_updated_at`, in.SourceID, in.LeaseUntil, d.Label, d.Valence, d.Energy, d.Snark, d.Reason, in.Today).Scan(&m.ControlMode, &m.LastAIUpdatedDate, &m.Label, &m.Valence, &m.Energy, &m.Snark, &m.Reason, &m.HalfLifeMinutes, &m.UpdatedAt, &m.ReasonUpdatedAt)
+	return m, err
+}
+
+func (s *RSI) ReleaseDailyAIMoodLease(ctx context.Context, in DailyMoodInput) error {
+	_, err := s.Pool.Exec(ctx, `UPDATE bot_mood_state SET ai_lease_until=NULL WHERE source_id=$1 AND ai_lease_until=$2`, in.SourceID, in.LeaseUntil)
+	return err
+}
+
+func persistStyle(db context.Context, tx pgx.Tx, source, scopeKey string, thread string, res rsi.HumanStyleResult, autoApply bool) error {
+	for _, e := range res.Expressions {
+		_, err := tx.Exec(db, `INSERT INTO bot_expression_patterns(source_id,scope_key,situation,style_note,example,support,state,last_seen_at)
+ VALUES($1,$2,$3,$4,$5,1,'staged',now())
+ ON CONFLICT(source_id,scope_key,situation) DO UPDATE SET
+  style_note=EXCLUDED.style_note,
+  example=CASE WHEN EXCLUDED.example<>'' THEN EXCLUDED.example ELSE bot_expression_patterns.example END,
+  support=bot_expression_patterns.support+1,
+  state=CASE WHEN bot_expression_patterns.state='staged' AND $6 AND bot_expression_patterns.support+1>=2 THEN 'active' ELSE bot_expression_patterns.state END,
+  last_seen_at=now()`,
+			source, scopeKey, e.Situation, e.StyleNote, e.Example, autoApply)
+		if err != nil {
+			return err
+		}
+	}
+	// Only public comments have no QQ thread.
+	for _, j := range res.Jargons {
+		_, err := tx.Exec(db, `INSERT INTO qq_group_jargon(source_id,thread_id,term,meaning,usage_hint,occurrences,state,last_seen_at)
+ VALUES($1,NULLIF($2,'')::uuid,$3,$4,$5,1,'staged',now())
+ ON CONFLICT(source_id, coalesce(thread_id,'00000000-0000-0000-0000-000000000000'::uuid), lower(term)) DO UPDATE SET
+  meaning=EXCLUDED.meaning,
+  usage_hint=CASE WHEN EXCLUDED.usage_hint<>'' THEN EXCLUDED.usage_hint ELSE qq_group_jargon.usage_hint END,
+  occurrences=qq_group_jargon.occurrences+1,
+  last_seen_at=now()`,
+			source, thread, j.Term, j.Meaning, j.UsageHint)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func bilibiliComments(meta []byte, raw string) []string {
+	var comments []struct {
+		Text string `json:"text"`
+	}
+	var out []string
+	if json.Unmarshal(meta, &comments) == nil {
+		for _, c := range comments {
+			if t := strings.TrimSpace(c.Text); t != "" {
+				out = append(out, t)
+			}
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	_, section, ok := strings.Cut(raw, "评论区总结 Bot / 精选热评")
+	if !ok {
+		return nil
+	}
+	for _, line := range strings.Split(strings.TrimSpace(section), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "- ") {
+			break
+		}
+		author, body, formatted := strings.Cut(line[2:], "赞）：")
+		if !formatted {
+			body = line[2:]
+			author = ""
+		}
+		name, _, _ := strings.Cut(author, "（")
+		if strings.Contains(name, "总结") || strings.Contains(name, "课代表") || strings.HasSuffix(strings.ToLower(name), "bot") {
+			continue
+		}
+		if body = strings.TrimSpace(body); body != "" {
+			out = append(out, body)
+		}
+	}
+	return out
+}
+
+// One bounded claim per Beijing day. Claim before invoking the critic so even
+// transient model failures cannot turn the nightly drain loop into a retry storm.
+func (s *RSI) MineBilibiliCommentsBatch(ctx context.Context, source string, auto bool) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.criticTimeout()+10*time.Second)
+	defer cancel()
+	rows, err := s.Pool.Query(ctx, `SELECT id,raw_meta->'hot_comments',raw_text FROM bot_life_feeds
+ WHERE source_id=$1 AND (origin='gateway' OR kind='video') AND created_at>=now()-interval '7 days'
+ AND (raw_meta ? 'hot_comments' OR raw_text LIKE '%评论区总结 Bot / 精选热评%')
+ AND NOT EXISTS (SELECT FROM bilibili_style_progress p WHERE p.source_id=$1
+ AND (p.mined_date>=(now() AT TIME ZONE 'Asia/Shanghai')::date OR p.feed_id>=bot_life_feeds.id))
+ ORDER BY id DESC LIMIT 20`, source)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	var maxID int64
+	seen := map[string]bool{}
+	in := rsi.HumanStyleInput{Scope: "bilibili_comments"}
+	for len(in.Snippets) < 20 && rows.Next() {
+		var id int64
+		var meta []byte
+		var raw string
+		if err = rows.Scan(&id, &meta, &raw); err != nil {
+			return false, err
+		}
+		maxID = max(id, maxID)
+		for _, line := range bilibiliComments(meta, raw) {
+			line = memory.Bound(line, 180)
+			if !seen[line] {
+				seen[line] = true
+				in.Snippets = append(in.Snippets, line)
+			}
+			if len(in.Snippets) == 20 {
+				break
+			}
+		}
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil || len(in.Snippets) == 0 {
+		return false, err
+	}
+	tag, err := s.Pool.Exec(ctx, `INSERT INTO bilibili_style_progress AS p(source_id,mined_date,feed_id)
+ VALUES($1,(now() AT TIME ZONE 'Asia/Shanghai')::date,0)
+ ON CONFLICT(source_id) DO UPDATE SET mined_date=excluded.mined_date
+ WHERE p.mined_date<excluded.mined_date AND p.feed_id<$2`, source, maxID)
+	if err != nil || tag.RowsAffected() == 0 {
+		return false, err
+	}
+	res, err := s.MineStyle(ctx, in, nil)
+	if err != nil {
+		return false, err
+	}
+	err = pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		if err := persistStyle(ctx, tx, source, in.Scope, "", res, auto); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE bilibili_style_progress SET feed_id=greatest(feed_id,$2) WHERE source_id=$1`, source, maxID)
+		return err
+	})
+	return err == nil, err
 }

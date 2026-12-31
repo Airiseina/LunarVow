@@ -27,9 +27,9 @@ func TestGroupOpeningWeatherOnlyForWeatherAngleAndSingleStateLines(t *testing.T)
 	defer server.Close()
 	s := &QQStore{Weather: &calendar.Weather{Client: server.Client(), BaseURL: server.URL, GeoBaseURL: server.URL}}
 	now := time.Now()
-	for _, angle := range []string{"life_feed", "mood_life", "group_care", "weather_time"} {
-		state := s.groupOpeningState(t.Context(), angle, "杭州", now, "此刻状态：刚刷到新鲜事", "已完成 set_qq_avatar：新头像")
-		for _, line := range []string{"此刻状态：", "已完成 set_qq_avatar"} {
+	for _, angle := range []string{"life_feed", "group_care", "weather_time"} {
+		state := s.groupOpeningState(t.Context(), angle, "杭州", now, "此刻状态：刚刷到新鲜事")
+		for _, line := range []string{"此刻状态："} {
 			if strings.Count(state, line) != 1 {
 				t.Fatal("repeated or missing state line", angle, line, state)
 			}
@@ -59,7 +59,7 @@ func TestScheduledGroupRelationshipUsesGroupOnlyWithoutHuman(t *testing.T) {
 	}
 }
 func TestOpeningAnglesRequireMaterial(t *testing.T) {
-	if chooseOpenAngle("", false, false, false, false) != "" || chooseOpenAngle("", true, true, true, true) != "life_feed" || chooseOpenAngle("life_feed", true, false, true, false) != "group_care" {
+	if chooseOpenAngle("", false, false, false) != "" || chooseOpenAngle("", true, true, true) != "life_feed" || chooseOpenAngle("life_feed", true, true, false) != "group_care" {
 		t.Fatal("opening priority")
 	}
 	a, b, c, d := moodBaseline(time.Now())
@@ -97,7 +97,7 @@ func TestPublicFeedLinksAndCanonicalDedup(t *testing.T) {
 	if a != b || a != "https://example.com/story?a=1&b=2" {
 		t.Fatal(a, b)
 	}
-	if text := lifeFeedContext("标题", "file:///bad", "摘要", "感想"); strings.Contains(text, "file:") {
+	if text := lifeFeedContext("标题", "file:///bad", "摘要", "感想", false); strings.Contains(text, "file:") {
 		t.Fatal(text)
 	}
 	f := memory.Fact{Subject: "bot_self", Body: "真实摘要", Key: "标题", SourceURL: "https://example.com/source"}
@@ -116,7 +116,22 @@ func TestFeedGroupRankingPrefersRelevantPublicContext(t *testing.T) {
 		t.Fatal(got)
 	}
 	got = rankFeedGroups("astronomy", groups)
-	if len(got) != 2 || got[0].ID != "highest" {
+	if len(got) != 0 {
 		t.Fatal(got)
+	}
+}
+
+func TestFeedKeyAndStoppedInterests(t *testing.T) {
+	for _, tc := range []struct{ bv, aid, url, want string }{{"BV1", "2", "x", "bvid:BV1"}, {"", "2", "x", "aid:2"}, {"", "", "x", "url:x"}, {"", "", "", "feed:3"}} {
+		if got := feedDedupKey(3, tc.bv, tc.aid, tc.url); got != tc.want {
+			t.Fatal(got)
+		}
+	}
+	got := rankFeedGroups("原神", []feedGroup{{ID: "a", Text: "不再玩原神"}, {ID: "b", Text: "原神已退坑"}, {ID: "c", Text: "在玩原神"}})
+	if len(got) != 1 || got[0].ID != "c" {
+		t.Fatal(got)
+	}
+	if text := lifeFeedContext("标题", "", "不应复述", "笑死", true); strings.Contains(text, "不应复述") || !strings.Contains(text, "封面") {
+		t.Fatal(text)
 	}
 }

@@ -35,7 +35,7 @@
 | `/#/memories` 记忆空间 | `GET/POST /api/admin/memories`、`POST /api/admin/memories/recall`、`GET/POST /api/admin/memories/config` |
 | `/#/library` 全局知识库 | `GET /api/admin/library`、`GET /api/admin/library/:id/chunks`、`POST /api/admin/library/upload`、`/library/update` |
 | `/#/stickers` 表情收藏 | `GET /api/admin/stickers`、`GET /api/admin/stickers/:id/image`、`POST /api/admin/stickers/config`、`/upload`、`/update`、`/scope` |
-| `/#/rsi` 回复改进 | `GET/POST /api/admin/rsi`：启停总开关、评判记录、规则发布/回滚与快评覆写 |
+| `/#/rsi` 回复改进 | `GET/POST /api/admin/rsi`：启停总开关、评判记录、B 站评论表达挖掘、规则发布/回滚、情绪模式切换（AI 每日自动 / 手动锁定）与即时 AI 刷新 |
 | `/#/tasks` 后台任务 | `GET /api/admin/tasks`、`/triggers`，`POST /api/admin/triggers`、`/tasks/:id/cancel` |
 | `/#/plugins` 插件管理 | `GET/POST /api/admin/plugins`、`GET /plugins/:id`、`/commands`、`/runs`、`PUT /plugins/:id/config`、`/capabilities`、`/schedule`、`POST /token`、`/actions/:actionId`、`POST/DELETE /recipients` 及插件商店 `/plugin-store/*` |
 | `/#/gateway` 多平台网关 | `/api/admin/gateway/platforms` 管理平台、能力授权与巡航，`/api/admin/gateway/bindings` 审核绑定。功能测试可取证、发私信或分享视频。 |
@@ -90,7 +90,7 @@
   - **节日、提醒与自主上网配置**（`POST /api/admin/schedules/config`）：`festival_enabled`、`festival_daily_limit`（1–300，默认 30）、内置节日开关与零点问候、`reminder_pending_limit`（1–100，默认 5）、`surf_enabled`（默认关闭）、`surf_runs_per_day`（1–24，默认 3）、`surf_items_per_run`（1–10，默认 2）、`surf_window_start` / `surf_window_end`（默认 10 / 22）及上网兴趣模式（`mixed` / `custom_only` / `persona_auto`）、自定义兴趣列表与排除话题，支持点击「立即上网一次」（`POST /api/admin/schedules/surf-now`）。
   - **日程管理**：支持按类型/状态筛选（最多 200 条）、手动创建（群提醒必填发起人 QQ）、立即触发与取消。
 - **形象与空间**（`/#/profile`）：
-  - 原生 NapCat 能力独立开关（默认全部关闭）与一键开启；支持资料与空间双独立熔断状态展示及手动恢复（`POST /api/admin/profile/breakers/:module/reset`）。
+  - 原生 NapCat 能力独立开关（默认全部关闭）与一键开启；支持资料与空间双独立熔断状态展示及手动恢复（`POST /api/admin/profile/breakers/:module/reset`）；发说说支持纯情绪短句与仅配表情包/图片的纯图说说，且 Bot 自身动态不再写入群聊/私聊或作为开场话题（好友动态回访照常保留）。
   - 频率、作息与头像池热调：头像/个签/在线状态/个人资料/空间资料间隔（均 ≥ 1 小时，默认 168 / 72 / 6 / 72 / 336）、每日说说（1–10，默认 1）、每日点赞（1–50，默认 15）、每日评论（1–20，默认 5）、互动随机延迟（0–120 分钟，默认 5–40）、头像候选上限（1–10，默认 10）、上网收录审美门槛（7–10，默认 8）、定期清理开关与周期（7–180 天，默认 30）及作息窗（支持跨零点，默认 09–23）。
   - 头像素材库上传、鉴权预览、单张删除与手动清理（单张 ≤ 2 MiB，保留动图），最近 30 条高分好友动态展示（含好友 QQ、实时好感度分数、说说 `tid`、发布时间与一键 AI 赞评测试），以及 `direct` / `ai` 双模式结构化动作即时测试（`POST /api/admin/profile/test`；手动测试跳过常规冷却、日上限和作息窗，仍严格遵守已保存开关、熔断、好友资格与视觉审图，参数详见 [napcat-actions.md](napcat-actions.md)）。
 

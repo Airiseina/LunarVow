@@ -504,3 +504,21 @@ func TestFeedPlanningErrorsFinishAction(t *testing.T) {
 		})
 	}
 }
+
+func TestStickerOnlyPostResolvesWithoutCaption(t *testing.T) {
+	r := newRepo()
+	r.resolve = func(_ context.Context, p json.RawMessage) (json.RawMessage, error) {
+		if !strings.Contains(string(p), "sticker:17") {
+			t.Fatal(string(p))
+		}
+		return json.RawMessage(`{"content":"","images":["base64://R0lG"],"ugc_right":4}`), nil
+	}
+	sent := false
+	w := Worker{Repo: r, Client: fixtureClient{send: func(_ context.Context, action string, p map[string]any) (napcat.Response, error) {
+		sent = action == "send_qzone_msg" && p["content"] == "" && p["images"].([]any)[0] == "base64://R0lG"
+		return okResponse(`{}`), nil
+	}}}
+	if err := w.execute(t.Context(), Action{ID: 1, Module: "qzone", Action: "send_qzone_msg", Params: json.RawMessage(`{"content":"","images":["sticker:17"],"ugc_right":4}`)}); err != nil || !sent {
+		t.Fatal(err, r.codes)
+	}
+}

@@ -553,6 +553,19 @@ func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDel
 			code = "memory_scope_changed"
 		}
 	}
+	if code == "" && d.Proactive != "" && d.Text != "" {
+		var repeated bool
+		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM events e JOIN bot_recent_openings r ON r.source_id=e.source_id
+ WHERE e.id=$1 AND e.kind IN ('qq_dm_open','qq_group_open') AND e.open_feed_id IS NULL AND r.mentioned_at>now()-interval '48 hours'
+ AND r.dedup_key='topic:'||md5(lower(regexp_replace($2,'[[:space:][:punct:]]','','g')))
+ AND NOT EXISTS(SELECT FROM proactive_followups p WHERE p.trigger_event_id=e.id))`, d.EventID, d.Text).Scan(&repeated)
+		if err != nil {
+			return nil, err
+		}
+		if repeated {
+			code = "recent_opening"
+		}
+	}
 	if code == "" && d.Proactive != "" {
 		ok, err := s.proactiveActive(ctx, tx, d, p)
 		if err != nil {
@@ -567,6 +580,9 @@ func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDel
 			return nil, err
 		}
 		if _, err = tx.Exec(ctx, `UPDATE actions SET status='rejected' WHERE id=$1`, d.ActionID); err != nil {
+			return nil, err
+		}
+		if err = releaseUnsentFeed(ctx, tx, d.ActionID); err != nil {
 			return nil, err
 		}
 		return nil, tx.Commit(ctx)
@@ -682,6 +698,11 @@ func (s *QQStore) Finish(ctx context.Context, action string, fence int64, state,
 	}
 	if _, err = tx.Exec(ctx, `UPDATE outbox SET status=$2,outcome_code=$3,platform_message_id=NULLIF($4,''),lease_owner=NULL,lease_until=NULL WHERE action_id=$1`, action, state, code, messageID); err != nil {
 		return err
+	}
+	if state == "not_sent" {
+		if err = releaseUnsentFeed(ctx, tx, action); err != nil {
+			return err
+		}
 	}
 	// Match hard-delete's media -> action order. NO KEY UPDATE still permits
 	// concurrent enqueues to reference this image while we account for delivery.
@@ -882,10 +903,13 @@ func (s *QQStore) recordFeedDelivery(ctx context.Context, tx pgx.Tx, action stri
  CASE WHEN e.kind='qq_group_open' THEN 'group_open' ELSE 'external_event' END,
  CASE WHEN th.kind='group' THEN th.group_id ELSE 'dm:'||coalesce(th.owner_id,e.actor_id) END
  FROM actions a JOIN turns tr ON tr.id=a.turn_id JOIN events e ON e.id=tr.input_event_id JOIN threads th ON th.id=e.thread_id
- LEFT JOIN bot_schedules b ON b.fired_event_id=e.id AND b.kind='external_event'
+ LEFT JOIN bot_schedules b ON b.fired_event_id=e.id
  WHERE a.id=$1 AND e.source_id=$2 AND ((e.kind='qq_group_open' AND e.open_feed_id IS NOT NULL) OR b.feed_id IS NOT NULL)
  ON CONFLICT DO NOTHING`, action, s.SourceID)
 	if err != nil {
+		return err
+	}
+	if err = recordOpening(ctx, tx, action); err != nil {
 		return err
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO proactive_memory_mentions(thread_id,topic_key)
@@ -901,4 +925,30 @@ func (s *QQStore) recordFeedDelivery(ctx context.Context, tx pgx.Tx, action stri
 // AcceptWithRoster retains the non-chat ingress path while admitting authorized tools.
 func (s *QQStore) AcceptWithRoster(ctx context.Context, m qq.Message, p qq.Policy, roster qq.GroupRoster) (bool, error) {
 	return s.accept(ctx, m, p, nil, roster)
+}
+
+func releaseUnsentFeed(ctx context.Context, tx pgx.Tx, action string) error {
+	_, err := tx.Exec(ctx, `WITH failed AS (
+ SELECT e.id,e.source_id,e.schedule_id FROM actions a JOIN events e ON e.id=a.event_id WHERE a.id=$1
+ AND NOT EXISTS(SELECT FROM actions other JOIN outbox o ON o.action_id=other.id WHERE other.event_id=e.id AND o.status IN ('pending','sending','unknown','needs_attention','confirmed'))
+ ), closed AS (UPDATE bot_schedules b SET state='failed',skip_reason='not_sent',updated_at=now() FROM failed f WHERE b.id=f.schedule_id AND b.state='firing')
+ DELETE FROM bot_feed_claims c USING failed f WHERE c.source_id=f.source_id AND c.owner_kind='group_open' AND c.owner_id=f.id::text`, action)
+	return err
+}
+
+func recordOpening(ctx context.Context, tx pgx.Tx, action string) error {
+	_, err := tx.Exec(ctx, `WITH sent AS (
+ SELECT e.source_id,e.thread_id,e.open_memory_id,e.kind,a.turn_id,o.payload#>>'{message,0,data,text}' body
+ FROM actions a JOIN events e ON e.id=a.event_id LEFT JOIN outbox o ON o.action_id=a.id WHERE a.id=$1
+ ), facts AS (
+ SELECT s.source_id,s.thread_id,m.id,m.fact_key FROM sent s JOIN user_memories m ON m.source_id=s.source_id AND m.visibility_level='chat_shareable'
+ AND (m.id=s.open_memory_id OR (m.subject='bot_self' AND m.id IN (SELECT resource_id FROM memory_dependencies WHERE kind='turn' AND derived_id=s.turn_id::text AND resource_kind='shared_fact')))
+ ), keys AS (
+ SELECT source_id,thread_id,'memory:'||id AS key FROM facts
+ UNION SELECT source_id,thread_id,'topic:'||md5(lower(regexp_replace(fact_key,'[[:space:][:punct:]]','','g'))) FROM facts
+ UNION SELECT source_id,thread_id,'topic:'||md5(lower(regexp_replace(body,'[[:space:][:punct:]]','','g'))) FROM sent WHERE kind IN ('qq_dm_open','qq_group_open') AND body<>''
+ )
+ INSERT INTO bot_recent_openings(source_id,thread_id,dedup_key) SELECT * FROM keys
+ ON CONFLICT(source_id,dedup_key) DO UPDATE SET mentioned_at=now(),thread_id=excluded.thread_id`, action)
+	return err
 }

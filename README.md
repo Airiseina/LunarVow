@@ -52,7 +52,7 @@ flowchart LR
 | **Sticker Worker（表情采集与巡视）** | `internal/worker/sticker/`、`internal/scheduler/sticker_patrol.go` | 后台常驻采集 + 凌晨低频巡视 | 采集端做 `origin_asset_key` + `content_sha` 双重去重、内存下载与保留动图帧清洗、单次 `vision` 鉴图达标才落盘 PG/SeaweedFS；聊天端按标签/描述智能选图；巡视端在 `03:00–05:00` 用单次纯文本 `summary` 淘汰低质与同质重复 | 未绑定 `vision` 时绝不盲目下载落盘；30 天拒收指纹防复读刷鉴图；手工收藏豁免自动淘汰 |
 | **Surf Worker（自主上网探索）** | `internal/worker/surf/`、`internal/scheduler/surf.go` | 后台自驱（每日随机槽位） | 支持面板热调兴趣模式（`mixed`/`custom_only`/`persona_auto`）、自定义兴趣与排除话题，结合北京时间年份/季度与避重标签生成搜索词；优先拉取已授 `pull_read` 的 HTTP 插件并按需经 Brave → OpenSERP 校验公网 IP 读取前 256 KiB 正文、公网配图与发布时间，入库见闻池并高门槛筛选头像候选 | 严禁读取任何用户聊天记录或 `private_only` 记忆；关闭开关时远程调用严格为 0；入库后即时唤醒见闻总结 |
 | **Life Feed Summary Worker（见闻大脑总结）** | `internal/scheduler/life_feed.go`、`internal/model/life_feed.go` | 后台单并发（30s 轮询 + 即时唤醒） | 统一消化外部插件上报与自主上网采集的原始公开素材（外部插件免配 LLM Key），调用可选 `vision` + `summary` 结合激活人设打分（1–10）并生成摘要与第一人称感受 | 单并发 3 分钟租约、每小时总结配额与最多 3 次重试；高价值条目沉淀至 `bot_self` 公开记忆，高优 `trigger_event` 匹配公开记忆生成分享日程，不污染管理员全局知识库 |
-| **Profile & QZone Worker（形象与 QQ 空间）** | `internal/worker/profile/`、`internal/scheduler/profile.go` | 后台双独立协程（10 分钟周期 + 手动唤醒） | 直连 NapCat 4.18.42 原生 Action：换头像（独立候选池 + `vision` 审美默认 ≥ 8）、改个签、自定义在线状态、改个人/空间资料、发说说、拉取（含 `get_qzone_msg_list` 高分好友定点补拉）并延迟赞评 ≥ 60 分 QQ 好友动态，新鲜动态可触发主动私聊回访，成功动作回写 `bot_self` 情景记忆 | 资料与空间分协程、分锁、分模型槽、**双独立风控熔断器**（明确风控或连续失败 2 次立刻暂停并私聊告警管理员，绝不波及主聊天）；SQL 层彻底无 `private_only` 分支 |
+| **Profile & QZone Worker（形象与 QQ 空间）** | `internal/worker/profile/`、`internal/scheduler/profile.go` | 后台双独立协程（10 分钟周期 + 手动唤醒） | 直连 NapCat 4.18.42 原生 Action：换头像（独立候选池 + `vision` 审美默认 ≥ 8）、改个签、自定义在线状态、改个人/空间资料、发说说（支持纯情绪短句与仅发表情包/图片的纯图动态）、拉取（含 `get_qzone_msg_list` 高分好友定点补拉）并延迟赞评 ≥ 60 分 QQ 好友动态，新鲜好友动态可触发主动私聊回访；Bot 自身空间动态与资料更新不再注入群聊/私聊或当作开场话题 | 资料与空间分协程、分锁、分模型槽、**双独立风控熔断器**（明确风控或连续失败 2 次立刻暂停并私聊告警管理员，绝不波及主聊天）；SQL 层彻底无 `private_only` 分支 |
 | **Memory Compression & RSI Workers（夜间压缩与自进化）** | `internal/scheduler/memory.go`、`internal/store/memory_night.go`、`internal/store/rsi.go` | 北京时间 `03:00–05:00` 夜间 + 日间脏计数维护 | 夜间先执行 RSI 抽样评判（沉淀个体 `procedural` 习惯与去敏全局风格规则），再执行四维显著性筛选、余弦聚类、冷表归档、L3 画像刷新与可选 L2 RAPTOR/图谱构建；日间按脏计数执行轻量维护 | 按权限域（`scope_key`）细粒度隔离，不锁全局；RSI 与压缩均带每晚预算与独立超时，单步失败不阻断其余维护 |
 
 ---
@@ -149,8 +149,9 @@ LunarVow 将长期记忆完全收口在单一 **PostgreSQL 17** 实例内（结�
 - 无需 `onebot-qzone` 等第三方桥接，直连 NapCat 4.18.42 原生 Action 完成换头像（独立候选库上限/定期清理 + Vision 审美审核）、改个签、改在线状态、改个人/空间资料、发说说及逛 ≥ 60 分好友空间（全局流零命中时自动定点补拉高分好友 `get_qzone_msg_list`）随机延迟点赞/评论，近 24 小时新动态可复用主动私聊触发事件回访。
 - 全部子开关默认关闭，支持面板热调频率/作息与 `direct`/`ai` 双模式即时测试；资料与空间配备**双独立风控熔断器**，遇风控立即暂停对应子模块并私聊告警管理员，绝不影响主聊天。
 
-### 7. RSI 回复质量评判与风格进化
-- 默认关闭，开启并绑定 `critic` 后于每日凌晨抽样评判过观察期的已送达回复，将个体习惯沉淀为 `procedural` 记忆，并将多源共性问题经去敏归纳为最多 5 条 / 300 字全局风格规则（支持版本发布、回滚与可选在线主动快评）。
+### 7. RSI 回复质量评判、B 站评论表达学习与情绪控制
+- 默认关闭，开启并绑定 `critic` 后于每日凌晨抽样评判过观察期的已送达回复，将个体习惯沉淀为 `procedural` 记忆，并将多源共性问题经去敏归纳为最多 5 条 / 300 字全局风格规则（支持版本发布、回滚与可选在线主动快评）；同时支持从已巡航的 B 站视频高赞热评中学习鲜活吐槽表达写入 `bot_expression_patterns`。
+- 内置动态情绪状态支持 **AI 每日自动更新（`ai_auto`）** 与 **管理员手动锁定（`manual`）** 两种模式，可在管理台「回复改进」页热切并支持手动触发即时 AI 情绪刷新。
 
 ### 8. 外部容器插件平台 v2.4、插件商店与纯标准库 Go SDK
 - 独立容器/进程通过 `pull`（30 秒反向心跳，本地 NAT 免 FRP）或 `http` 双模接入，内置插件商店与可选伴生 `plugin-runner` 云端托管运行；使用单插件 Scoped Bearer Token，数据库严格分离插件声明 `capabilities` 与管理员实授 `granted_capabilities`（`pull_read` / `push_forward` / `life_feed` / `profile_write` / `chat_tool`）。
@@ -158,11 +159,11 @@ LunarVow 将长期记忆完全收口在单一 **PostgreSQL 17** 实例内（结�
 
 ### B 站视频分享
 
-QQ 好友私聊及已准入高分群的定时/主动开场见闻分享优先发送 B 站原生小程序卡片，并自动拉取视频首页封面图（归一 HTTPS，失败回退默认图标）。若 NapCat 无法生成卡片或明确拒收，自动以链接回退。QQ 本人私聊分享要求是好感度 ≥60 的好友，从 B 站转到 QQ 或用后台测试还需已审核的账号绑定。普通聊天中的网址维持原样。
+QQ 好友私聊及已准入高分群的定时/主动开场见闻分享优先发送 B 站原生小程序卡片，并优先透传巡航封面或通过匿名 SPI Cookie（`buvid3`/`buvid4`，6 小时缓存 + 412 重试）拉取视频首页封面图（归一 HTTPS，失败回退默认图标）。若 NapCat 无法生成卡片或明确拒收，自动以链接回退。跨群聊、私聊与空间说说通过全局占位表避免同一视频反复刷屏转发。QQ 本人私聊分享要求是好感度 ≥60 的好友，从 B 站转到 QQ 或用后台测试还需已审核的账号绑定。普通聊天中的网址维持原样。
 
 Compose 中的 Sera 使用 `sera_data` 持久化配置与登录态，WebUI 默认监听宿主机 `127.0.0.1:16100`。
 
-当前数据库版本为 `00015`，已有部署请先执行迁移。详见[多平台网关](docs/multi-platform-gateway.md)和[卡片发送及排障](docs/multi-platform-gateway.md#bilibili)。
+当前数据库版本为 `00017`，已有部署请先执行迁移。详见[多平台网关](docs/multi-platform-gateway.md)和[卡片发送及排障](docs/multi-platform-gateway.md#bilibili)。
 
 ### 9. 18 页单二进制 Vue 3 管理面板与管理员命令
 内置 Cookie/Basic Auth + CSRF 保护的 18 页分组管理台（`//go:embed all:dist`，支持 5 分组快捷搜索、统一浅/深色主题与移动端抽屉导航）：

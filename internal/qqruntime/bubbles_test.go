@@ -189,6 +189,10 @@ func TestReminderAtSurvivesBubbleSplitting(t *testing.T) {
 }
 
 func TestVideoShareDelivery(t *testing.T) {
+	old := videoCovers
+	videoCovers = nil // Any lookup would panic. The supplied thumbnail must pass through.
+	defer func() { videoCovers = old }()
+
 	v := qq.VideoShare{Title: "视频", PicURL: "https://img.example/cover.jpg", Note: "看看", URL: "https://www.bilibili.com/video/BV1234567890?p=2"}
 	d := &store.QQDelivery{ActionID: "01234567-0123-0123-0123-012345678901", Operation: "send_private_msg", Text: v.Text()}
 	_, params := qq.TextReply(qq.Message{Kind: "dm", Actor: "123"}, v.Text())

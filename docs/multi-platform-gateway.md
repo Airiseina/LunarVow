@@ -1,6 +1,6 @@
 # 多平台聚合网关（Multi-Platform Aggregation Gateway）架构与实施指南
 
-> **当前实现（2026-12-29）** 主仓已接入网关、账号绑定、视频分享（含真实视频封面与群定时卡片）和管理台。下文的迁移设计与开发步骤记录原始方案，独立客户端的能力以运行时握手和实授权限为准。
+> **当前实现（2026-12-31）** 主仓已接入网关、账号绑定、视频分享（含 SPI Cookie 真实视频封面、群定时卡片与跨渠道防重）和管理台。下文的迁移设计与开发步骤记录原始方案，独立客户端的能力以运行时握手和实授权限为准。
 > QQ 好友私聊及已准入高分群的定时/主动开场 B 站视频经 NapCat 生成原生小程序卡片（带视频首页封面图），生成失败或明确拒收时改发链接。见[发送契约与排障](#bilibili)。
 
 ---
@@ -10,12 +10,12 @@
 
 QQ 好友私聊、跨平台绑定转发、后台测试、含视频的定时私聊及已准入高分群的定时/主动开场见闻分享共用这一流程。入站卡片仅供提取视频信息，绝不复用用户提交的 Ark。普通聊天正文中的网址不自动转卡片。
 
-1. 发送器先在事务外解析视频封面：若未携带封面图，调用公开接口 `https://api.bilibili.com/x/web-interface/view`（2 秒超时、singleflight 去重、30 分钟有界缓存）读取 `data.pic` 并归一为 `https://`，失败时优雅回退 B 站小程序图标。
-2. 发送器用 8 秒预算调用 [`get_mini_app_ark`](https://napcat.apifox.cn/227738594e0)，传入 `type=bili`、单行规整后的标题与推荐语、封面 `picUrl`、小程序页面 `jumpUrl` 和网页 `webUrl`（`get_mini_app_ark` 不计入已发气泡次数）。
+1. 发送器先在事务外解析视频封面：优先沿用巡航/取证透传的 `pic_url`；缺失时通过匿名 `/x/frontend/finger/spi` 获取 `buvid3`/`buvid4`（6 小时并发合并缓存）并调用公开接口 `https://api.bilibili.com/x/web-interface/view`（共用 4 秒预算、singleflight 去重、30 分钟有界缓存、遇 412 自动刷新 Cookie 重试一次）读取 `data.pic` 并归一为 `https://`，失败时输出脱敏诊断日志并优雅回退 B 站小程序图标。
+2. 发送器用 8 秒预算调用 [`get_mini_app_ark`](https://napcat.apifox.cn/227738594e0)，传入 `type=bili`、单行规整后的标题与情绪吐槽推荐语、封面 `picUrl`、小程序页面 `jumpUrl` 和网页 `webUrl`（`get_mini_app_ark` 不计入已发气泡次数）。
 3. [NapCat 4.18.42](https://github.com/NapNeko/NapCatQQ/blob/v4.18.42/packages/napcat-onebot/action/extends/GetMiniAppArk.ts) 默认返回可发送的 Ark 对象，也兼容文档中的 `data.data.ark` 字符串。发送器使用中间回执（`action:<id>:part-1`）单发一个 `json` 段，不混入引用、文字或表情。
 4. 无可用卡片时直接以主回执发送标题、推荐语与链接。平台明确拒绝卡片时，中间回执不会提前将动作结算为 `not_sent`，同一 action 随即以主回执再尝试一次链接。已提交但超时、异步响应或缺少有效回执时保留未知状态，避免收件人收到两份。已确认的卡片若在客户端显示异常，服务端无法感知。
 5. 收到链接时，在日志按 `action_id` 查找「视频卡片发送失败，改发链接」，根据 `stage`（`build_ark` / `send_card`）、`retcode`、`code` 与 `duration_ms` 排查：前者先检查 NapCat 的 Packet 服务与该扩展 Action 是否可用，后者检查账号和平台发送状态。后台入队成功后仍须等待 QQ 回执。
-6. 视频阅读与跨平台对话：单轮最多并发解析 3 条视频（含直接引用卡片），官方 AI 总结或字幕缺失时结合标题、简介、热评与弹幕保留已有事实；跨平台合并历史不再向对话文本拼接 `[B站]`/`[QQ]` 前缀，改通过独立 `channel_context` 块告知当前平台与来源上下文。
+6. 视频阅读、不可读媒体静默计数与跨渠道防重：单轮最多并发解析 3 条视频（含直接引用卡片），官方 AI 总结或字幕缺失时结合标题、简介、热评与弹幕保留已有事实，并同步精选热评供 RSI 学习吐槽表达；跨平台合并历史不再向对话文本拼接 `[B站]`/`[QQ]` 前缀，改通过独立 `channel_context` 块告知当前平台与来源上下文。图片或视频读取连续失败时，按会话（`source+thread`）计数：前 4 次静默忽略，第 5 次自然吐槽一次网络，恢复可读后仅顺带提一次“网好了”并清零。主动见闻分享与群开场经 `bot_feed_claims` 跨群/私聊/空间统一占位防重复发送。
 
 ### 巡航与熔断
 
@@ -29,7 +29,7 @@ B 站私信与 QQ 发送分开结算。前者使用 Sera 的视频能力，只�
 
 | 模块 / 仓库 | 当前状态 | 关键位置与事实 |
 | :--- | :---: | :--- |
-| **LunarVow 数据库基线** | `00015` | `00013` 引入网关，`00014` 增加绑定与队列，`00015` 保留见闻视频 BV/av 引用。 |
+| **LunarVow 数据库基线** | `00017` | `00013` 引入网关，`00014` 增加绑定与队列，`00015` 保留见闻视频 BV/av 引用，`00016` 新增跨渠道防重占位与自身形象隔离，`00017` 新增情绪控制模式与 B 站评论 RSI 进度。 |
 | **LLM 按角色 5 并发池** | ✅ 已完成 | [internal/model/gateway.go](../internal/model/gateway.go)：7 个 LLM 角色（`chat`/`router`/`summary`/`memory_extract`/`vision`/`critic`/`digest`）各自独立默认 **5 并发**（`LUNARVOW_MODEL_ROLE_CONCURRENCY` 1..32，0 默认 5），`profile`/`qzone`/`sticker` 保留独立单槽，`probe` 不占业务槽；`chatLoop` 同步扩容至 5 并发，PG 默认连接池调至 16 |
 | **独立 `digest` 解析队列** | ✅ 已完成 | [internal/worker/digest/worker.go](../internal/worker/digest/worker.go)：默认 5 按需消费者 + 64 容量 FIFO 背压队列 + 优雅 `Shutdown`；每日简报（`SummarizePluginMaterials`）与见闻总结（`SummarizeLifeFeed` + `RunLifeFeedConcurrent` 5 并发 PG `SKIP LOCKED` 排空）均已迁至 `Gateway.SubmitDigest`；`digest` 未单配时自动平滑回退当前版本 `summary` 绑定 |
 | **Sera / BiliCat** | 独立客户端 | Compose 服务使用 `sera_data` 持久化，通过 `/bilicat/v1/ws` 连接。 |

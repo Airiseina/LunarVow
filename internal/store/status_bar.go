@@ -98,13 +98,6 @@ func (s *QQStore) buildStatusBar(ctx context.Context, t *Turn, session *model.Ch
 	if pending {
 		lines = append(lines, "当前任务：本会话的联网查询正在处理")
 	}
-	var interests string
-	if err = s.Pool.QueryRow(ctx, `SELECT coalesce(string_agg(label,'、'),'') FROM (SELECT label FROM qq_interests WHERE source_id=$1 AND active ORDER BY revision DESC,label LIMIT 3) x`, s.SourceID).Scan(&interests); err != nil {
-		return "", err
-	}
-	if interests != "" {
-		lines = append(lines, "已发布的兴趣："+interests)
-	}
 	return strings.Join(lines, "\n"), nil
 }
 func conversationGap(gap time.Duration) string {

@@ -56,9 +56,6 @@ func ResolvedVideo(ref VideoRef, meta VideoMetadata) VideoRef {
 }
 
 func videoShare(v VideoRef, card qq.VideoCard, note string) qq.VideoShare {
-	if note == "" {
-		note = "看看这个～"
-	}
 	return qq.VideoShare{Title: strings.TrimSpace(card.Title), Note: note, URL: VideoURL(v), PicURL: qq.NormalizeVideoPic(card.PicURL)}
 }
 

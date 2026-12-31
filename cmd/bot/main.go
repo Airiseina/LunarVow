@@ -189,7 +189,7 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	}
 	gateway.ChatSampling = model.NewSampling(cfg.Model.ChatTemperature, cfg.Model.ChatPresencePenalty, cfg.Model.ChatFrequencyPenalty)
 	gateway.Providers = providerStore
-	rsiService := &store.RSI{Pool: pool, Defaults: cfg.RSI, CheckModel: gateway.CheckCriticModel, Evaluate: gateway.EvaluateReply, Generalize: gateway.GeneralizeStyle, MineStyle: gateway.MineHumanStyle}
+	rsiService := &store.RSI{Pool: pool, Defaults: cfg.RSI, CheckModel: gateway.CheckCriticModel, Evaluate: gateway.EvaluateReply, Generalize: gateway.GeneralizeStyle, MineStyle: gateway.MineStyle}
 	rsiService.DescribeCritic = func(c context.Context) (string, error) {
 		v, e := gateway.Active(c)
 		if e != nil {
@@ -253,6 +253,10 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 	}
 	mem.Resolve = providerStore.MemoryResolver(mem, client)
 	gateway.PublicInterests = (store.Library{Pool: pool, Account: cfg.QQ.AccountID}).StickerInterests
+	moodCtx, stopMood := context.WithCancel(ctx)
+	moodDone := make(chan struct{})
+	go func() { defer close(moodDone); scheduler.RunDailyMood(moodCtx, rsiService, gateway, log) }()
+	defer func() { stopMood(); <-moodDone }()
 	searches := &search.Fallback{}
 	if key := os.Getenv("LUNARVOW_SEARCH_API_KEY"); key != "" {
 		braveClient := client

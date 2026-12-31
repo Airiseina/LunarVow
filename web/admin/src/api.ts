@@ -134,3 +134,5 @@ export const gatewayAPI = {
     post<{ id: string }>(platformPath(id) + '/circuit/reset', { bucket: circuit.bucket, expected_revision: circuit.revision }),
   disable: (id: string) => api<{ id: string }>(platformPath(id), { method: 'DELETE' }),
 }
+
+export type MoodControlMode = 'ai_auto' | 'manual'

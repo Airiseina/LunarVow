@@ -669,6 +669,7 @@ func (s *QQStore) navigationItems(ctx context.Context, j memoryJob, now time.Tim
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
+	items = slices.DeleteFunc(items, func(i compression.Item) bool { return compression.ActivePreferences(i.Key+"："+i.Body) == "" })
 	kept, _ := compression.Select(items, now)
 	kept = kept[:min(20, len(kept))]
 	slices.SortStableFunc(kept, func(a, b compression.Item) int {

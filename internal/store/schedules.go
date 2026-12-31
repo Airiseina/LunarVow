@@ -61,6 +61,20 @@ func (s *QQStore) FireDueSchedule(ctx context.Context, p qq.Policy, friends []st
 		}
 		return true, tx.Commit(ctx)
 	}
+	if b.FeedID > 0 {
+		// Older installations could have queued several recipients for one video.
+		var ownedFeed bool
+		err = tx.QueryRow(ctx, `INSERT INTO bot_feed_claims AS c(source_id,feed_key,feed_id,owner_kind,owner_id)
+ SELECT source_id,bot_feed_key(f),id,'schedule',$3::bigint::text FROM bot_life_feeds f WHERE source_id=$1 AND id=$2
+ ON CONFLICT(source_id,feed_key) DO UPDATE SET claimed_at=c.claimed_at
+ RETURNING owner_kind='schedule' AND owner_id=$3::bigint::text`, s.SourceID, b.FeedID, b.ID).Scan(&ownedFeed)
+		if err != nil {
+			return false, err
+		}
+		if !ownedFeed {
+			return finish("skipped", "already_shared")
+		}
+	}
 	if !p.CanSend(b.TargetKind, b.TargetID) {
 		return finish("skipped", "session_disabled")
 	}

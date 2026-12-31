@@ -34,14 +34,14 @@ func (imageStoreStub) KnownChatSticker(context.Context, string, qq.Segment, []by
 	return false, nil, errors.New("lookup failed")
 }
 
-func TestChatImagesFailureOnlyHintsForPreviewableSegments(t *testing.T) {
+func TestChatImagesFailureOnlyCountsForPreviewableSegments(t *testing.T) {
 	photo := qq.Segment{Type: "image", Data: map[string]string{"file": "0123456789abcdef0123456789abcdef.png"}}
 	mall := qq.Segment{Type: "mface", Data: map[string]string{"url": "https://a.qpic.cn/mface?rkey=secret"}}
 	text := qq.Segment{Type: "text", Data: map[string]string{"text": "[图片]"}}
 	for _, tc := range []struct {
-		name     string
-		segments []qq.Segment
-		wantHint bool
+		name        string
+		segments    []qq.Segment
+		wantAttempt bool
 	}{
 		{"photo", []qq.Segment{text, photo, photo}, true},
 		{"mall sticker", []qq.Segment{mall}, true},
@@ -53,7 +53,7 @@ func TestChatImagesFailureOnlyHintsForPreviewableSegments(t *testing.T) {
 			w := Worker{Log: slog.New(slog.NewTextHandler(&logs, nil))}
 			turn := &store.Turn{ID: "t1", Event: "e1", Message: qq.Message{Segments: tc.segments}}
 			input := []model.Message{{Role: "user", EventID: "e1", Text: "[图片]"}}
-			out := w.withImages(t.Context(), imageStoreStub{err: errors.New("query failed")}, turn, input, nil)
+			out, attempt := w.withImages(t.Context(), imageStoreStub{err: errors.New("query failed")}, turn, input, nil)
 			if log := logs.String(); !strings.Contains(log, "level=WARN") || !strings.Contains(log, "读取聊天图片元数据失败") ||
 				!strings.Contains(log, "turn=t1 event=e1") || !strings.Contains(log, "query failed") || strings.Contains(log, "secret") {
 				t.Fatal("unexpected metadata warning", log)
@@ -61,12 +61,8 @@ func TestChatImagesFailureOnlyHintsForPreviewableSegments(t *testing.T) {
 			if len(out) == 0 || out[0].Text != input[0].Text {
 				t.Fatal("original message lost", out)
 			}
-			if tc.wantHint {
-				if len(out) != 2 || out[1].Kind != "context" || !strings.Contains(out[1].Text, "当前消息带有图片，但这次未能读取图片内容。") {
-					t.Fatal("expected one runtime hint", out)
-				}
-			} else if len(out) != 1 {
-				t.Fatal("unexpected image hint", out)
+			if (attempt != nil) != tc.wantAttempt || len(out) != 1 {
+				t.Fatal(attempt, out)
 			}
 		})
 	}
@@ -84,7 +80,7 @@ func TestKnownStickerFailureStillSendsImage(t *testing.T) {
 	turn := &store.Turn{ID: "t1", Event: "e1"}
 	ledger := imageStoreStub{images: []store.ChatImage{{Event: "e2", Kind: "photo"}}}
 	input := []model.Message{{Role: "user", EventID: "e2", Text: "[图片]"}}
-	out := w.withImages(t.Context(), ledger, turn, input, func(context.Context) bool { return true })
+	out, _ := w.withImages(t.Context(), ledger, turn, input, func(context.Context) bool { return true })
 	got := model.AssembleChat(prompt.DefaultPersona(), "", out)
 	if len(got) != 3 || !strings.HasPrefix(got[2].ImageData, "data:image/jpeg;base64,") || !strings.Contains(got[1].Text, "严禁描述") {
 		t.Fatal("image missing from model input after sticker lookup failed")
@@ -180,8 +176,8 @@ func TestImagesArePreparedSeriallyWithTurnBudget(t *testing.T) {
 		return nil, &url.Error{Op: "Get", URL: "https://a.qpic.cn/img?rkey=secret", Err: errors.New("unavailable")}
 	}
 	out = worker.prepareImages(t.Context(), &store.Turn{ID: "t1"}, input, func(context.Context) bool { return true }, images, known)
-	if len(out) != 2 || !strings.Contains(out[1].Text, "未能读取图片内容") {
-		t.Fatal("missing failure hint", out)
+	if len(out) != 1 {
+		t.Fatal("unexpected failure hint", out)
 	}
 	if log := logs.String(); !strings.Contains(log, "level=WARN") || !strings.Contains(log, "turn=t1 event=a err=unavailable") ||
 		strings.Contains(log, "secret") {
@@ -207,7 +203,7 @@ func TestImageDecodeFailureKeepsLabelsAligned(t *testing.T) {
 		return b, nil
 	}}
 	input := []model.Message{{Role: "user", EventID: "event", Text: "看"}}
-	out := w.withImages(t.Context(), ledger, &store.Turn{}, input, func(context.Context) bool { return true })
+	out, _ := w.withImages(t.Context(), ledger, &store.Turn{}, input, func(context.Context) bool { return true })
 	if out[0].ImageData == "" || len(out[0].Images) != 1 || out[0].Text != "看 [图片] [表情包（无语）]" {
 		t.Fatal("image labels became offset", out[0].Text)
 	}
@@ -243,15 +239,15 @@ func TestSlowImageBatchReservesReplyTime(t *testing.T) {
 				}}
 				ledger := imageStoreStub{images: []store.ChatImage{{Event: "e"}, {Event: "e"}, {Event: "e"}, {Event: "e"}}}
 				input := []model.Message{{Role: "user", EventID: "e", Text: "看图"}}
-				out := w.withImages(ctx, ledger, &store.Turn{}, input, func(ctx context.Context) bool { return ctx.Err() == nil })
+				out, _ := w.withImages(ctx, ledger, &store.Turn{}, input, func(ctx context.Context) bool { return ctx.Err() == nil })
 				if ctx.Err() != nil || time.Since(start) != tc.wantElapsed || calls != tc.wantCalls {
 					t.Fatal(ctx.Err(), time.Since(start), calls)
 				}
 				if tc.wantCalls == 0 {
-					if len(out) != 2 || !strings.Contains(out[1].Text, unreadableImageHint) {
-						t.Fatal("missing unreadable image hint")
+					if len(out) != 1 {
+						t.Fatal("unexpected unreadable image hint")
 					}
-				} else if out[0].ImageData == "" || len(out[0].Images) != 0 || len(out) < 2 || !strings.Contains(out[1].Text, partialImageHint) {
+				} else if out[0].ImageData == "" || len(out[0].Images) != 0 || len(out) < 2 {
 					t.Fatal("partial result lost its first image or hint")
 				}
 			})

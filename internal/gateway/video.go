@@ -30,9 +30,14 @@ func bounded(s string, n int) string { r := []rune(s); return string(r[:min(n, l
 
 // VideoContext is synchronous. All references share a single turn budget.
 func VideoContext(ctx context.Context, inspector VideoInspector, models VideoSummarizer, refs []qq.VideoCard) string {
+	s, _, _ := VideoContextWithStatus(ctx, inspector, models, refs)
+	return s
+}
+
+func VideoContextWithStatus(ctx context.Context, inspector VideoInspector, models VideoSummarizer, refs []qq.VideoCard) (string, bool, bool) {
 	refs = qq.ExtractBilibiliVideoRefs(qq.Message{VideoCards: refs})
 	if len(refs) == 0 {
-		return ""
+		return "", false, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, 14*time.Second)
 	defer cancel()
@@ -74,20 +79,28 @@ func VideoContext(ctx context.Context, inspector VideoInspector, models VideoSum
 		ref = ResolvedVideo(ref, results[i].Video)
 		link := VideoURL(ref)
 		ev := model.VideoEvidence{Title: v.Title, Author: v.Author, BVID: v.BVID, CanonicalURL: link}
-		summary, _, _ := summarizeEvidence(ctx, models, ev, results[i])
+		ev = videoEvidence(ev, results[i])
+		if !ev.HasContent() {
+			return
+		}
+		summary, _, _ := summarizeEvidence(ctx, models, ev)
 		if link != "" && !strings.Contains(summary, link) {
 			summary = strings.TrimSpace(summary + " " + link)
 		}
 		parts[i] = summary
 	})
-	return prompt.Block("video_share", "bilibili", "untrusted", strings.Join(parts, "\n"))
+	text := strings.TrimSpace(strings.Join(parts, "\n"))
+	if text == "" {
+		return "", true, false
+	}
+	return prompt.Block("video_share", "bilibili", "untrusted", text), true, true
 }
 
 func SummarizeInspectEvidence(ctx context.Context, models VideoSummarizer, ref VideoRef, evidence InspectEvidence) (string, bool, error) {
-	return summarizeEvidence(ctx, models, model.VideoEvidence{BVID: ref.BVID, CanonicalURL: VideoURL(ResolvedVideo(ref, evidence.Video))}, evidence)
+	return summarizeEvidence(ctx, models, videoEvidence(model.VideoEvidence{BVID: ref.BVID, CanonicalURL: VideoURL(ResolvedVideo(ref, evidence.Video))}, evidence))
 }
 
-func summarizeEvidence(ctx context.Context, models VideoSummarizer, ev model.VideoEvidence, evidence InspectEvidence) (string, bool, error) {
+func videoEvidence(ev model.VideoEvidence, evidence InspectEvidence) model.VideoEvidence {
 	if evidence.Video.Title != "" {
 		ev.Title = evidence.Video.Title
 	}
@@ -131,6 +144,10 @@ func summarizeEvidence(ctx context.Context, models VideoSummarizer, ev model.Vid
 		}
 		ev.Danmaku = append(ev.Danmaku, fmt.Sprintf("%s（%d次）", bounded(d.Text, 80), d.Count))
 	}
+	return ev
+}
+
+func summarizeEvidence(ctx context.Context, models VideoSummarizer, ev model.VideoEvidence) (string, bool, error) {
 	var err error
 	fallback := model.FallbackVideoSummary(ev)
 	if models != nil && ctx.Err() == nil && ev.HasContent() {
@@ -170,6 +187,41 @@ func videoSelector(v qq.VideoCard) VideoRef {
 func byLikes(comments []Comment) []Comment {
 	out := append([]Comment(nil), comments...)
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Likes > out[j].Likes })
+	return out
+}
+
+func hotComments(e InspectEvidence) []HotComment {
+	seen := map[string]bool{}
+	ids := map[string]bool{}
+	clean := func(s string) string { return bounded(strings.Join(strings.Fields(s), " "), 140) }
+	for _, c := range e.SummaryComments {
+		seen[clean(c.Text)] = true
+		ids[c.ID] = true
+	}
+	var out []HotComment
+	for _, c := range byLikes(e.TopComments) {
+		text := clean(c.Text)
+		if c.SummaryCandidate || text == "" || seen[text] || c.ID != "" && ids[c.ID] {
+			continue
+		}
+		words := strings.Fields(strings.ToLower(text))
+		links := 0
+		for _, word := range words {
+			if strings.HasPrefix(word, "https://") || strings.HasPrefix(word, "http://") || strings.HasPrefix(word, "www.") || strings.HasPrefix(word, "b23.tv/") {
+				links++
+			}
+		}
+		if links == len(words) || strings.HasPrefix(text, "点击链接领取") || strings.HasPrefix(text, "加群领券") ||
+			strings.HasPrefix(text, "复制口令") || strings.HasPrefix(text, "购买链接") || strings.HasPrefix(text, "【广告】") {
+			continue
+		}
+		seen[text] = true
+		ids[c.ID] = true
+		out = append(out, HotComment{text, c.Likes})
+		if len(out) == 12 {
+			break
+		}
+	}
 	return out
 }
 
@@ -246,11 +298,18 @@ func extractSubtitleExcerpt(lines []SubtitleLine, maxRunes int) string {
 }
 
 // BuildVideoLifeFeed keeps the evidence sections separate from the short chat digest.
-func BuildVideoLifeFeed(ctx context.Context, inspector VideoInspector, _ VideoSummarizer, v qq.VideoCard) (string, []string, string) {
+func BuildVideoLifeFeed(ctx context.Context, inspector VideoInspector, _ VideoSummarizer, v qq.VideoCard, target ...*BrowseItem) (string, []string, string) {
 	ref := videoSelector(v)
 	inspect, cancel := context.WithTimeout(ctx, 12*time.Second)
 	e, inspectErr := inspector.InspectVideo(inspect, ref)
 	cancel()
+	if len(target) > 0 && target[0] != nil {
+		item := target[0]
+		if pic := qq.NormalizeVideoPic(e.Video.PicURL); pic != "" {
+			item.PicURL = pic
+		}
+		item.HotComments = hotComments(e)
+	}
 	if e.Video.Title != "" {
 		v.Title = e.Video.Title
 	}

@@ -207,3 +207,19 @@ it('筛选并保存另一张表情不会丢失原卡片草稿', async () => {
   expect(p.expanded.has('b')).toBe(false)
   expect(p.drafts.a.Tag).toBe('草稿')
 })
+
+it('RSI 切换手动情绪、刷新 AI 并识别 B 站热评', async () => {
+  const p = setup(RSI)
+  vi.mocked(api).mockResolvedValue({ Settings: {}, Mood: { control_mode: 'manual', label: '很开心', energy: 0 } })
+  await p.load()
+  expect(p.moodForm.control_mode).toBe('manual')
+  await p.saveMood()
+  expect(post).toHaveBeenCalledWith('/api/admin/rsi', expect.objectContaining({ operation: 'mood_set', control_mode: 'manual', label: '很开心', energy: 0 }))
+  p.moodForm.control_mode = 'ai_auto'
+  vi.mocked(api).mockResolvedValue({ Settings: {}, Mood: { control_mode: 'ai_auto', label: '想散步' } })
+  await p.saveMood()
+  await p.refreshMood()
+  expect(post).toHaveBeenLastCalledWith('/api/admin/rsi', { operation: 'mood_ai_refresh' })
+  expect(p.moodForm.label).toBe('想散步')
+  expect(p.scopeLabel('bilibili_comments')).toBe('B站评论区')
+})

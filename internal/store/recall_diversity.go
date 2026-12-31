@@ -25,6 +25,26 @@ func (s *QQStore) diverseFacts(ctx context.Context, a AccessScope, facts []memor
 		}
 		rows.Close()
 	}
+	rows, err = s.Pool.Query(ctx, `SELECT m.id FROM user_memories m JOIN bot_recent_openings o ON o.source_id=m.source_id
+ AND o.dedup_key IN ('memory:'||m.id,'topic:'||md5(lower(regexp_replace(m.fact_key,'[[:space:][:punct:]]','','g'))))
+ WHERE m.source_id=$1 AND m.id=ANY($2::bigint[]) AND m.subject='bot_self' AND o.mentioned_at>now()-interval '48 hours' AND (o.thread_id<>$3 OR $4)`, s.SourceID, ids, a.Thread, a.opener)
+	if err == nil {
+		used := map[int64]bool{}
+		for rows.Next() {
+			var id int64
+			if rows.Scan(&id) == nil {
+				used[id] = true
+			}
+		}
+		rows.Close()
+		var fresh []memory.Fact
+		for _, f := range facts {
+			if !used[f.ID] {
+				fresh = append(fresh, f)
+			}
+		}
+		facts = fresh
+	}
 	return diversifyFacts(facts, recent, time.Now())
 }
 func diversifyFacts(facts []memory.Fact, recent map[int64]bool, now time.Time) []memory.Fact {

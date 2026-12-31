@@ -16,6 +16,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"lunarvow/internal/model"
+	"lunarvow/internal/scheduler"
 	"lunarvow/internal/store"
 	"lunarvow/internal/trace"
 )
@@ -373,9 +374,17 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 		})
 	}
 	if a := o.RSI; a != nil {
-		admin.GET("/rsi", func(c *gin.Context) { v, err := a.Inspect(c.Request.Context()); apiResult(c, v, err) })
+		admin.GET("/rsi", func(c *gin.Context) {
+			v, err := a.Inspect(c.Request.Context())
+			apiResult(c, struct {
+				store.RSIPage
+				HumanStyle gin.H `json:"human_style"`
+			}{v, gin.H{"mood": v.Mood}}, err)
+		})
 		admin.POST("/rsi", func(c *gin.Context) {
 			var in struct {
+				Action        string  `json:"action"`
+				ControlMode   string  `json:"control_mode"`
 				Operation     string  `json:"operation"`
 				Key           string  `json:"key"`
 				Body          string  `json:"body"`
@@ -409,6 +418,9 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 				return
 			}
 			var err error
+			if in.Operation == "" {
+				in.Operation = in.Action
+			}
 			switch in.Operation {
 			case "settings":
 				err = a.SetSettings(c.Request.Context(), in.Auto, in.Gate, actor, in.Enable)
@@ -419,7 +431,19 @@ func registerConsoleAPI(admin *gin.RouterGroup, o Options, username string) {
 			case "rollback":
 				err = a.Rollback(c.Request.Context(), in.Revision, actor)
 			case "mood_set":
-				err = a.SetMood(c.Request.Context(), in.Label, in.Reason, in.Valence, in.Energy, in.Snark, in.HalfLife, actor)
+				err = a.SetMood(c.Request.Context(), in.ControlMode, in.Label, in.Reason, in.Valence, in.Energy, in.Snark, in.HalfLife, actor)
+			case "mood_ai_refresh":
+				if o.Models == nil || o.Models.Gateway == nil {
+					c.JSON(503, gin.H{"error": "情绪模型未配置"})
+					return
+				}
+				mood, ok, e := scheduler.RefreshDailyMood(c.Request.Context(), a, o.Models.Gateway, time.Now(), true)
+				if e == nil && !ok {
+					c.JSON(409, gin.H{"error": "请确认已保存 AI 模式，且当前没有其他更新任务"})
+					return
+				}
+				apiResult(c, gin.H{"mood": mood}, e)
+				return
 			case "few_shot_upsert":
 				err = a.UpsertFewShot(c.Request.Context(), in.ID, in.Scenario, in.UserText, in.BotReply, in.ScopeKey, in.SourceEventID, in.Score, actor)
 			case "few_shot_state":

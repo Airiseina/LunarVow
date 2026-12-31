@@ -223,7 +223,7 @@ func (w *workers) inspect(ctx context.Context, j *work) (bool, error) {
 			return false, err
 		}
 	}
-	j.turn.VideoContext = VideoContext(ctx, &w.videos, w.models, dmVideos(j.msg))
+	j.turn.VideoContext, j.msg.videoAttempt, j.msg.videoOK = VideoContextWithStatus(ctx, &w.videos, w.models, dmVideos(j.msg))
 	return w.handoff(ctx, j, "running", w.chatQ)
 }
 func (w *workers) bind(ctx context.Context, j *work) (bool, error) {
@@ -344,7 +344,7 @@ func (h *Hub) VideoFeedContext(ctx context.Context, source, kind string) (string
 	var cards []qq.VideoCard
 	var lines strings.Builder
 	for _, x := range result.Items {
-		cards = append(cards, qq.VideoCard{Platform: "bilibili", BVID: x.ExternalID, Title: x.Title, Author: x.Author, URL: x.URL})
+		cards = append(cards, qq.VideoCard{Platform: "bilibili", BVID: x.ExternalID, Title: x.Title, Author: x.Author, URL: x.URL, PicURL: qq.NormalizeVideoPic(x.PicURL)})
 		fmt.Fprintf(&lines, "%s | %s | UP %s | %s | %d播放 %d赞 | %s\n", x.ExternalID, bounded(strings.Join(strings.Fields(x.Title), " "), 90), bounded(x.Author, 36), x.Category, x.Metrics["views"], x.Metrics["likes"], x.URL)
 	}
 	return prompt.Block("bilibili_feed", kind, "untrusted", lines.String()), cards

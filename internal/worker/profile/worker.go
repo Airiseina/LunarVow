@@ -140,7 +140,10 @@ func (w Worker) execute(ctx context.Context, a Action) error {
 	generatePost := false
 	if a.Action == "send_qzone_msg" && json.Unmarshal(a.Params, &postParams) == nil && postParams != nil {
 		var content string
-		generatePost = json.Unmarshal(postParams["content"], &content) == nil && strings.TrimSpace(content) == ""
+		// An explicit empty caption with images is a finished image-only post.
+		var images []string
+		_ = json.Unmarshal(postParams["images"], &images)
+		generatePost = json.Unmarshal(postParams["content"], &content) == nil && strings.TrimSpace(content) == "" && (content != "" || len(images) == 0)
 		if _, exists := postParams["content"]; !exists {
 			generatePost = true
 		}

@@ -53,7 +53,7 @@ func (s *QQStore) scheduledContext(ctx context.Context, t *Turn) ([]model.Messag
 		if err != nil {
 			return nil, err
 		}
-		runtimeState += "\n" + s.groupOpeningState(ctx, angle, city, now, s.currentMoodLine(ctx, now), s.publicLifeActivity(ctx))
+		runtimeState += "\n" + s.groupOpeningState(ctx, angle, city, now, s.currentMoodLine(ctx, now))
 	} else {
 		runtimeState += "\n" + s.currentMoodLine(ctx, now)
 	}
@@ -78,17 +78,18 @@ func (s *QQStore) scheduledContext(ctx context.Context, t *Turn) ([]model.Messag
 		}
 	}
 	if feedID != nil {
-		var title, link, summary, impression, bvid, aid string
-		err = s.Pool.QueryRow(ctx, `SELECT title,url,summary,impression,video_bvid,video_aid FROM bot_life_feeds WHERE source_id=$1 AND id=$2 AND state='ready'`, s.SourceID, *feedID).Scan(&title, &link, &summary, &impression, &bvid, &aid)
+		var title, link, summary, impression, bvid, aid, pic string
+		err = s.Pool.QueryRow(ctx, `SELECT title,url,summary,impression,video_bvid,video_aid,coalesce(raw_meta->>'pic_url','') FROM bot_life_feeds WHERE source_id=$1 AND id=$2 AND state='ready'`, s.SourceID, *feedID).Scan(&title, &link, &summary, &impression, &bvid, &aid, &pic)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
 		if err == nil {
 			if bvid != "" || aid != "" {
 				t.ScheduledVideo = scheduledVideoCard(title, link, bvid, aid)
+				t.ScheduledVideo.PicURL = pic
 				link = t.ScheduledVideo.URL
 			}
-			input = append(input, model.Message{Role: "user", Kind: "context", Text: prompt.Background("life_feed", "bot_public", "untrusted", lifeFeedContext(title, link, summary, impression))})
+			input = append(input, model.Message{Role: "user", Kind: "context", Text: prompt.Background("life_feed", "bot_public", "untrusted", lifeFeedContext(title, link, summary, impression, t.ScheduledVideo != nil))})
 		}
 	}
 	if angle == "group_care" {
@@ -125,15 +126,12 @@ func scheduledVideoCard(title, link, bvid, aid string) *qq.VideoCard {
 	return v
 }
 
-func (s *QQStore) groupOpeningState(ctx context.Context, angle, city string, now time.Time, mood, activity string) string {
+func (s *QQStore) groupOpeningState(ctx context.Context, angle, city string, now time.Time, mood string) string {
 	timing := ""
 	if angle == "weather_time" {
 		timing = s.Weather.Context(ctx, city, now)
 	}
 	parts := []string{"本次开场角度：" + angle, mood, timing}
-	if activity != "" {
-		parts = append(parts, activity)
-	}
 	return strings.Join(parts, "\n")
 }
 
@@ -209,7 +207,10 @@ func scheduledRelationship(c *model.ChatContext, t *Turn, account string) {
 		c.ActorScore = c.Score
 	}
 }
-func lifeFeedContext(title, link, summary, impression string) string {
+func lifeFeedContext(title, link, summary, impression string, video bool) string {
+	if video {
+		return "视频卡片已展示标题和封面，不要总结或解释视频，只说一句真实反应。\n标题：" + title + "\n感想：" + impression
+	}
 	text := "标题：" + title
 	if PublicFeedURL(link) {
 		text += "\n来源链接：" + link
@@ -218,5 +219,7 @@ func lifeFeedContext(title, link, summary, impression string) string {
 }
 
 const freshGroupCare = `FROM memory_fact_contents m WHERE m.source_id=$1 AND m.active AND m.external_allowed AND m.visibility_level='chat_shareable' AND m.thread_id=$2 AND m.visibility='GROUP_ONLY' AND ` + admittedMemoryFact + ` AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=m.source_event_id) AND EXISTS(SELECT FROM qq_relations r WHERE r.source_id=m.source_id AND r.actor_id=m.subject AND r.score>=60)
+ AND NOT EXISTS(SELECT FROM bot_recent_openings o WHERE o.source_id=m.source_id AND o.thread_id<>m.thread_id AND o.mentioned_at>now()-interval '48 hours'
+ AND o.dedup_key IN ('memory:'||m.id,'topic:'||md5(lower(regexp_replace(m.fact_key,'[[:space:][:punct:]]','','g')))))
  AND m.valid_from>=now()-interval '24 hours'
  AND NOT EXISTS(SELECT FROM proactive_memory_mentions x WHERE x.thread_id=m.thread_id AND x.topic_key=m.fact_key AND x.mentioned_at>now()-interval '72 hours')`

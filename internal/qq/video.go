@@ -20,6 +20,9 @@ type VideoShare struct {
 }
 
 func (v VideoShare) Text() string {
+	if v.Note == "" {
+		return strings.TrimSpace(v.Title + "\n" + v.URL)
+	}
 	return strings.TrimSpace(v.Title + "\n" + v.Note + "\n" + v.URL)
 }
 
@@ -77,23 +80,29 @@ type VideoCard struct {
 	Page                                            int64
 }
 
-var videoLink = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_.@/-])(?:https?://)?(?:(?:(?:www|m)\.)?bilibili\.com/video/(BV[a-z0-9]{10}|av[0-9]{1,20})|b23\.tv/([a-z0-9_-]{1,64}))/?(?:\?([a-z0-9_=%&.+~-]*))?`)
+var videoLink = regexp.MustCompile(`(?i)(^|[^a-z0-9_.@/-])(?:https?://)?(?:(?:(?:www|m)\.)?bilibili\.com/video/(BV[a-z0-9]{10}|av[0-9]{1,20})|b23\.tv/([a-z0-9_-]{1,64}))/?(?:\?([a-z0-9_=%&.+~-]*))?`)
+
+// WithoutVideoLinks preserves the delimiter consumed by videoLink.
+func WithoutVideoLinks(text string) string {
+	text = videoLink.ReplaceAllString(text, "$1")
+	return strings.TrimSpace(strings.NewReplacer("[分享了哔哩哔哩视频]", "", "[视频]", "").Replace(text))
+}
 
 func videoLinks(text string) []VideoCard {
 	var out []VideoCard
 	for _, m := range videoLink.FindAllStringSubmatch(text, 8) {
 		v := VideoCard{Platform: "bilibili"}
 		switch {
-		case m[2] != "":
-			v.URL = "https://b23.tv/" + m[2]
-		case strings.EqualFold(m[1][:2], "bv"):
-			v.BVID = "BV" + m[1][2:]
+		case m[3] != "":
+			v.URL = "https://b23.tv/" + m[3]
+		case strings.EqualFold(m[2][:2], "bv"):
+			v.BVID = "BV" + m[2][2:]
 			v.URL = "https://www.bilibili.com/video/" + v.BVID
 		default:
-			v.AID = m[1][2:]
+			v.AID = m[2][2:]
 			v.URL = "https://www.bilibili.com/video/av" + v.AID
 		}
-		q, _ := url.ParseQuery(m[3])
+		q, _ := url.ParseQuery(m[4])
 		if p, err := strconv.ParseInt(q.Get("p"), 10, 32); err == nil && p > 0 {
 			v.Page = p
 			v.URL += "?p=" + strconv.FormatInt(p, 10)

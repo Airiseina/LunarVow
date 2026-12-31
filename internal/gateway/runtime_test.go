@@ -23,6 +23,7 @@ type dmFixture struct {
 	pending                 bool
 	settled, code, chatText string
 	sends, checks           int
+	replyLimit              int
 }
 
 func (f *dmFixture) Protocol() string  { return "bilicat.v1" }
@@ -43,7 +44,7 @@ func (f *dmFixture) GetDelivery(ctx context.Context, id, key string) (OutboundRe
 	return f.delivery, nil
 }
 func (f *dmFixture) GetGatewayPlatformBySourceID(context.Context, string) (store.GatewayPlatform, error) {
-	return store.GatewayPlatform{Enabled: true, AccountID: "self", Protocol: f.Protocol(), Settings: store.GatewayPlatformSettings{DMEnabled: true, DMReplyMaxChars: 3}}, nil
+	return store.GatewayPlatform{Enabled: true, AccountID: "self", Protocol: f.Protocol(), Settings: store.GatewayPlatformSettings{DMEnabled: true, DMReplyMaxChars: max(3, f.replyLimit)}}, nil
 }
 func (f *dmFixture) GetChannelSendState(context.Context, string, string) (store.ChannelSendState, error) {
 	return f.state, nil
@@ -169,6 +170,39 @@ func TestDMBlockedBeforeGeneration(t *testing.T) {
 		f.state = st
 		if e := r.chat(t.Context(), m, "", ""); e != nil || f.chatText != "" || f.pending {
 			t.Fatal(e, st)
+		}
+	}
+}
+
+func TestDMVideoFailureStreak(t *testing.T) {
+	r, f, m := dmTest(t)
+	m.Text = ""
+	f.replyLimit = 100
+	m.videoAttempt = true
+	for i := 1; i <= 7; i++ {
+		f.pending = false
+		f.chatText = ""
+		if err := r.chat(t.Context(), m, "", ""); err != nil || f.pending != (i == 5) || f.chatText != "" {
+			t.Fatal(i, err, f.chatText, f.pending)
+		}
+		if i == 5 && !strings.Contains(string(f.action.Payload), "这啥垃圾网络") {
+			t.Fatal(string(f.action.Payload))
+		}
+		if i == 2 {
+			plain := m
+			plain.videoAttempt = false
+			plain.Attachments = nil
+			plain.Text = "普通消息"
+			if err := r.chat(t.Context(), plain, "", ""); err != nil || !strings.Contains(f.chatText, plain.Text) {
+				t.Fatal(err)
+			}
+		}
+	}
+	m.videoOK = true
+	for i := range 2 {
+		f.chatText = ""
+		if err := r.chat(t.Context(), m, "摘要", ""); err != nil || strings.Contains(f.chatText, "网好了") != (i == 0) {
+			t.Fatal(err, f.chatText)
 		}
 	}
 }

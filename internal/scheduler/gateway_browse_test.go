@@ -136,7 +136,7 @@ func (f *browseFake) InspectVideo(ctx context.Context, v gateway.VideoRef) (gate
 	if v.AID != "42" {
 		panic("wrong selector")
 	}
-	return gateway.InspectEvidence{OfficialSummary: "story", TopComments: []gateway.Comment{{Text: "hot", Pictures: []string{"pic"}}}, DanmakuClusters: []gateway.DanmakuCluster{{Text: "wow", Count: 8}}}, nil
+	return gateway.InspectEvidence{Video: gateway.VideoMetadata{PicURL: "//cdn.example/image"}, OfficialSummary: "story", TopComments: []gateway.Comment{{Text: "hot", Likes: 42, Pictures: []string{"pic"}}}, DanmakuClusters: []gateway.DanmakuCluster{{Text: "wow", Count: 8}}}, nil
 }
 func TestGatewayVideoCommentImages(t *testing.T) {
 	r, f := browseRunner("bilibili")
@@ -145,6 +145,14 @@ func TestGatewayVideoCommentImages(t *testing.T) {
 		t.Fatal(err)
 	}
 	video := f.feeds[1]
+	var meta struct {
+		Pic      string               `json:"pic_url"`
+		Comments []gateway.HotComment `json:"hot_comments"`
+	}
+	if json.Unmarshal(video.Meta, &meta) != nil || meta.Pic != "https://cdn.example/image" || len(meta.Comments) != 1 || meta.Comments[0].Likes != 42 || meta.Comments[0].Text != "hot" {
+		t.Fatal(string(video.Meta))
+	}
+
 	if len(video.Images) != 1 || video.Images[0] != "pic" || !strings.Contains(video.Text, "wow") || !strings.Contains(video.Text, "story") || !strings.Contains(video.Text, "hot") {
 		t.Fatal(video)
 	}

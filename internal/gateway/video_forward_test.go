@@ -56,7 +56,7 @@ func TestBilibiliShareMessage(t *testing.T) {
 	if got := BilibiliShareMessage(VideoRef{}, "标题", "推荐"); got != "" {
 		t.Fatal(got)
 	}
-	if got := videoShare(v, qq.VideoCard{Title: "标题"}, "").Text(); got != "标题\n看看这个～\n"+url {
+	if got := videoShare(v, qq.VideoCard{Title: "标题"}, "").Text(); got != "标题\n"+url {
 		t.Fatal(got)
 	}
 }

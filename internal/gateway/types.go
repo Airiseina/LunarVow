@@ -39,6 +39,7 @@ type PlatformSession interface {
 }
 
 type InboundMessage struct {
+	videoAttempt, videoOK                                                                                bool
 	sharedBindingID                                                                                      string
 	memoryEpoch                                                                                          int64
 	candidates                                                                                           []qq.VideoCard
@@ -150,7 +151,13 @@ type InspectEvidence struct {
 	FetchedAt       time.Time        `json:"fetched_at"`
 }
 
+type HotComment struct {
+	Text  string `json:"text"`
+	Likes int64  `json:"likes"`
+}
 type BrowseItem struct {
+	PicURL      string           `json:"pic_url,omitempty"`
+	HotComments []HotComment     `json:"-"`
 	Images      []string         `json:"-"`
 	AID         string           `json:"aid,omitempty"`
 	AuthorID    string           `json:"author_id,omitempty"`

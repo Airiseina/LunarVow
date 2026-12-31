@@ -99,6 +99,10 @@ func normalizeProfileTest(r profile.Request) (profile.Request, error) {
 	if r.Action != "send_qzone_msg" || json.Unmarshal(r.Params, &post) != nil || strings.TrimSpace(post.Content) != "" {
 		return profile.Normalize(r)
 	}
+	var supplied map[string]json.RawMessage
+	if json.Unmarshal(r.Params, &supplied) == nil && string(supplied["content"]) == `""` && len(post.Images) > 0 {
+		return profile.Normalize(r)
+	}
 	post.Content = "待生成"
 	r.Params, _ = json.Marshal(post)
 	r, err := profile.Normalize(r)
@@ -331,6 +335,18 @@ func (s *QQStore) ResolveProfileImages(ctx context.Context, raw json.RawMessage)
 		return nil, e
 	}
 	load := func(img string) (string, error) {
+		if id, ok := profile.StickerID(img); ok {
+			var backend, key string
+			err := s.Pool.QueryRow(ctx, `SELECT storage_backend,CASE WHEN storage_backend='pg' THEN blob_sha ELSE storage_key END FROM qq_media_items WHERE source_id=$1 AND id=$2 AND thread_id IS NULL AND state='ready'`, s.SourceID, id).Scan(&backend, &key)
+			if err != nil {
+				return "", err
+			}
+			data, err := getStickerBlob(ctx, s.Pool, s.Blobs, backend, key)
+			if err != nil {
+				return "", err
+			}
+			return "base64://" + base64.StdEncoding.EncodeToString(data), nil
+		}
 		if !strings.HasPrefix(img, "profile-asset:") {
 			return img, nil
 		}
@@ -473,7 +489,7 @@ func (s *QQStore) ProfileMaterial(ctx context.Context, target string) (m profile
 	}
 	rows, err = s.Pool.Query(ctx, `SELECT f.id,f.title,f.url,f.summary,f.impression,left(f.summary||' '||f.impression,600),
  ARRAY(SELECT image FROM jsonb_array_elements_text(f.images) AS images(image))
- FROM bot_life_feeds f WHERE f.source_id=$1 AND f.state='ready' AND f.interest_score>=7 AND NOT EXISTS(SELECT FROM bot_feed_deliveries d WHERE d.source_id=f.source_id AND d.feed_id=f.id AND d.channel_kind='qzone') ORDER BY f.summarized_at DESC LIMIT (SELECT profile_context_limit FROM life_feed_config)`, s.SourceID)
+ FROM bot_life_feeds f WHERE f.source_id=$1 AND f.state='ready' AND f.interest_score>=7 AND `+availableFeed+` ORDER BY f.summarized_at DESC LIMIT (SELECT profile_context_limit FROM life_feed_config)`, s.SourceID)
 	if err != nil {
 		return m, err
 	}
@@ -499,11 +515,30 @@ func (s *QQStore) ProfileMaterial(ctx context.Context, target string) (m profile
 	if err != nil {
 		return m, err
 	}
+	rows, err = s.Pool.Query(ctx, `SELECT 'sticker:'||id,concat_ws(' ',tag,array_to_string(tags,' '),left(description,120)) FROM qq_media_items
+ WHERE source_id=$1 AND state='ready' AND thread_id IS NULL AND (blob_sha IS NOT NULL OR storage_key<>'')
+ ORDER BY random() LIMIT 6`, s.SourceID)
+	if err != nil {
+		return m, err
+	}
+	for rows.Next() {
+		var ref, hint string
+		if err = rows.Scan(&ref, &hint); err != nil {
+			rows.Close()
+			return m, err
+		}
+		m.Images = append(m.Images, ref)
+		m.ImageHints[ref] = "表情包 " + hint
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return m, err
+	}
 	rows, err = s.Pool.Query(ctx, `SELECT subject,left(fact_key||': '||full_body,600),id,revision FROM memory_fact_contents m WHERE source_id=$1 AND active AND external_allowed AND visibility_level='chat_shareable'
  AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=m.source_event_id)
  AND NOT EXISTS(SELECT FROM bot_profile_actions a WHERE a.source_id=m.source_id AND m.subject='bot_self'
  AND starts_with(m.fact_key,'形象与空间:'||a.id::text||':') AND NOT `+publicProfileAction+`)
- AND ((subject='bot_self' AND visibility='BOT_PUBLIC' AND NOT EXISTS(SELECT FROM bot_life_feeds f JOIN bot_feed_deliveries d ON d.feed_id=f.id AND d.source_id=f.source_id AND d.channel_kind='qzone' WHERE f.promoted_memory_id=m.id AND f.source_id=m.source_id)) OR (subject=$2 AND $2<>'' AND visibility IN ('PRIVATE','GROUP_ONLY') AND `+admittedMemoryFact+`
+ AND ((subject='bot_self' AND visibility='BOT_PUBLIC' AND NOT EXISTS(SELECT FROM bot_life_feeds f WHERE f.promoted_memory_id=m.id AND f.source_id=m.source_id AND NOT (`+availableFeed+`))) OR (subject=$2 AND $2<>'' AND visibility IN ('PRIVATE','GROUP_ONLY') AND `+admittedMemoryFact+`
  AND EXISTS(SELECT FROM qq_relations r WHERE r.source_id=$1 AND r.actor_id=$2 AND r.score>=60))) ORDER BY valid_from DESC LIMIT 20`, s.SourceID, target)
 	if err != nil {
 		return m, err
@@ -711,6 +746,18 @@ func (s *QQStore) ReserveProfile(ctx context.Context, a profile.Action, now time
 			return false, tx.Commit(ctx)
 		}
 	}
+	if a.Action == "send_qzone_msg" && a.FeedID > 0 {
+		ok, e := claimFeed(ctx, tx, s.SourceID, a.FeedID, "schedule", fmt.Sprintf("qzone:%d", a.ID))
+		if e != nil {
+			return false, e
+		}
+		if !ok {
+			if _, e = tx.Exec(ctx, `UPDATE bot_profile_actions SET state='skipped',error_code='already_shared',done_at=$2 WHERE id=$1`, a.ID, now); e != nil {
+				return false, e
+			}
+			return false, tx.Commit(ctx)
+		}
+	}
 	// JSON contains only validated fields and asset references at this point.
 	params, err := s.storeProfileImages(ctx, tx, a.Params)
 	if err != nil {
@@ -744,6 +791,11 @@ func (s *QQStore) FinishProfile(ctx context.Context, a profile.Action, state, co
 			return false, err
 		}
 	}
+	if a.FeedID > 0 && state != "done" && code != "napcat_failed" {
+		if _, err = tx.Exec(ctx, `DELETE FROM bot_feed_claims WHERE source_id=$1 AND owner_kind='schedule' AND owner_id=$2`, s.SourceID, fmt.Sprintf("qzone:%d", a.ID)); err != nil {
+			return false, err
+		}
+	}
 	opened := false
 	if state == "failed" || state == "done" {
 		if _, err = tx.Exec(ctx, `INSERT INTO bot_circuit_breakers(source_id,module) VALUES($1,$2) ON CONFLICT DO NOTHING`, s.SourceID, a.Module); err != nil {
@@ -771,14 +823,6 @@ func (s *QQStore) FinishProfile(ctx context.Context, a profile.Action, state, co
 			return false, err
 		}
 	}
-	if body := profileMemoryBody(a); state == "done" && body != "" {
-		_, err = tx.Exec(ctx, `INSERT INTO user_memories(source_id,subject,fact_key,body,visibility,visibility_level,thread_id,admin_curated,external_allowed,source_event_id,revision,memory_type)
- VALUES($1,'bot_self',$2,$3,'BOT_PUBLIC','chat_shareable',NULL,false,true,NULL,nextval('memory_version_seq'),'episodic')`, s.SourceID, fmt.Sprintf("形象与空间:%d:%s", a.ID, rand.Text()), body)
-		if err != nil {
-			return false, err
-		}
-	}
-
 	if (state == "done" || state == "skipped" && code == "chose_silence") && a.DMFollowup != nil {
 		if err = s.saveQzoneFollowup(ctx, tx, a, now); err != nil {
 			return false, err
@@ -799,55 +843,10 @@ func (s *QQStore) FinishProfile(ctx context.Context, a profile.Action, state, co
 	if state == "done" {
 		switch a.Action {
 		case "send_qzone_msg":
-			s.NudgeMood(ctx, 0.08, 0.05, 0.02, "刚发了条空间说说")
+			s.NudgeMood(ctx, 0.08, 0.05, 0.02, "")
 		case "set_self_longnick", "set_qq_avatar", "set_diy_online_status":
-			s.NudgeMood(ctx, 0.05, 0.03, 0.02, "刚换了新状态")
+			s.NudgeMood(ctx, 0.05, 0.03, 0.02, "")
 		}
 	}
 	return opened, nil
-}
-
-func profileMemoryBody(a profile.Action) string {
-	switch a.Action {
-	case "set_self_longnick":
-		var p napcat.LongNickParams
-		_ = json.Unmarshal(a.Params, &p)
-		return "我把QQ个性签名改成了：" + p.LongNick
-	case "send_qzone_msg":
-		var p napcat.QzonePostParams
-		if json.Unmarshal(a.Params, &p) != nil || !profile.PublicQzonePost(p) {
-			return ""
-		}
-		body := "我发了一条QQ空间说说：" + p.Content
-		if len(p.Images) > 0 {
-			body += "（带了配图）"
-		}
-		return body
-
-	case "set_qq_profile":
-		var p napcat.QQProfileParams
-		_ = json.Unmarshal(a.Params, &p)
-		body := "我更新了QQ个人资料，昵称：" + p.Nickname
-		if p.Sex != nil {
-			body += "，性别：" + map[int]string{0: "保密", 1: "男", 2: "女"}[*p.Sex]
-		}
-		return body
-	case "set_qzone_profile":
-		var p napcat.QzoneProfileParams
-		_ = json.Unmarshal(a.Params, &p)
-		parts := []string{}
-		if p.Name != nil {
-			parts = append(parts, "名称："+*p.Name)
-		}
-		if p.Description != nil {
-			parts = append(parts, "说明："+*p.Description)
-		}
-		return "我更新了QQ空间资料，" + strings.Join(parts, "，")
-	case "set_qq_avatar":
-		if a.Summary != "" {
-			return a.Summary
-		}
-		return "我换了新的QQ头像。"
-	}
-	return ""
 }

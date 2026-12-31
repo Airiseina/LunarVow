@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { MessagePlugin } from 'tdesign-vue-next'
-import { api, post } from '../api'
+import { api, post, type MoodControlMode } from '../api'
 
 type TabKey = 'overview' | 'rules' | 'voice' | 'learning'
 
@@ -25,6 +25,7 @@ const gate = ref('default')
 const error = ref('')
 
 const moodForm = reactive({
+  control_mode: 'ai_auto' as MoodControlMode,
   label: '',
   reason: '',
   valence: 0.15,
@@ -71,6 +72,7 @@ function sourceLabel(v: string) {
   return v || '—'
 }
 function scopeLabel(v: string) {
+  if (v === 'bilibili_comments') return 'B站评论区'
   if (!v || v === 'global') return '全局'
   if (v.startsWith('group:')) return '群聊专属'
   if (v.startsWith('dm:')) return '私聊专属'
@@ -103,6 +105,7 @@ async function load() {
     auto.value = state.value.Settings.AutoOverride
     gate.value = state.value.Settings.GateOverride
     if (state.value.Mood) {
+      moodForm.control_mode = state.value.Mood.control_mode || 'ai_auto'
       moodForm.label = state.value.Mood.label || ''
       moodForm.reason = state.value.Mood.reason || ''
       moodForm.valence = Number(state.value.Mood.valence ?? 0.15)
@@ -165,6 +168,10 @@ async function addManualRule() {
   if (!await action({ operation: 'promote_rule', key: ruleForm.key, body: ruleForm.body }, '已添加并启用全局风格规则')) return
   ruleForm.key = ''
   ruleForm.body = ''
+}
+
+async function refreshMood() {
+  await action({ operation: 'mood_ai_refresh' }, 'AI 已更新今日情绪')
 }
 
 async function saveMood() {
@@ -450,10 +457,11 @@ onMounted(load)
     <section class="card">
       <div class="section-head">
         <div>
-          <h2>星奈此刻动态心情（半衰期自动衰减）</h2>
-          <p class="muted">由纯 Go 按北京时间作息、聊天互动、自主上网与空间动态自动微调并随时间衰减回归；你也可手动微调。</p>
+          <h2>星奈此刻的心情 · {{ state.Mood?.label }}</h2>
+          <p v-if="state.Mood?.reason">{{ state.Mood.reason }}</p>
+          <p class="muted">上次 AI 调节：{{ state.Mood?.last_ai_updated_date || '暂无记录' }}</p>
         </div>
-        <t-tag theme="primary" variant="light">{{ state.Mood?.label || '松弛带点吐槽欲' }}</t-tag>
+        <t-tag theme="primary" variant="light">{{ state.Mood?.control_mode === 'manual' ? '管理员手动调节' : 'AI 每日自主调节' }}</t-tag>
       </div>
       <div class="mood-meters">
         <div class="meter">
@@ -469,16 +477,22 @@ onMounted(load)
           <div class="meter-track"><div class="meter-fill warm" :style="{ width: pct(state.Mood?.snark) + '%' }" /></div>
         </div>
       </div>
-      <div class="form-grid-6">
+      <div class="toolbar mt-12" role="group" aria-label="情绪调节方式">
+        <button type="button" class="tab-btn" :class="{ active: moodForm.control_mode === 'ai_auto' }" :aria-pressed="moodForm.control_mode === 'ai_auto'" :disabled="busy" @click="moodForm.control_mode = 'ai_auto'">AI 每日自主调节</button>
+        <button type="button" class="tab-btn" :class="{ active: moodForm.control_mode === 'manual' }" :aria-pressed="moodForm.control_mode === 'manual'" :disabled="busy" @click="moodForm.control_mode = 'manual'">管理员手动调节</button>
+      </div>
+      <p class="muted" v-if="moodForm.control_mode === 'ai_auto'">每天北京时间 07:00 至 23:00 自动更新一次，随后随互动和时间自然变化。切换到手动模式并保存可锁定心情。</p>
+      <p class="muted" v-else>手动模式下情绪保持管理员设定，不会被自动衰减或 AI 覆盖</p>
+      <div v-if="moodForm.control_mode === 'manual'" class="form-grid-6">
         <label class="field"><span>状态标签</span><input v-model="moodForm.label" placeholder="如：精神不错、带点吐槽欲" /></label>
-        <label class="field"><span>心情由头（可选）</span><input v-model="moodForm.reason" placeholder="如：刚摸鱼刷完新番" /></label>
+        <label class="field"><span>心情由头（可选）</span><input v-model="moodForm.reason" placeholder="如：刚看完喜欢的新番" /></label>
         <label class="field"><span>情绪 (-1~1)</span><input v-model.number="moodForm.valence" type="number" step="0.05" min="-1" max="1" /></label>
         <label class="field"><span>活力 (0~1)</span><input v-model.number="moodForm.energy" type="number" step="0.05" min="0" max="1" /></label>
         <label class="field"><span>吐槽欲 (0~1)</span><input v-model.number="moodForm.snark" type="number" step="0.05" min="0" max="1" /></label>
-        <label class="field"><span>半衰期 (分钟)</span><input v-model.number="moodForm.half_life_minutes" type="number" min="30" max="1440" /></label>
       </div>
       <div class="toolbar mt-12">
-        <t-button :loading="busy" @click="saveMood">保存心情设定</t-button>
+        <t-button v-if="moodForm.control_mode === 'ai_auto' && state.Mood?.control_mode === 'ai_auto'" :loading="busy" @click="refreshMood">立即由 AI 更新今日情绪</t-button>
+        <t-button v-else :loading="busy" @click="saveMood">保存心情设定</t-button>
       </div>
     </section>
 

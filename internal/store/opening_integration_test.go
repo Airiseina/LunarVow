@@ -121,7 +121,7 @@ func TestOpeningContextExactFeedPrivacyAndDelivery(t *testing.T) {
 		t.Fatal(turn, e)
 	}
 	p := qq.NewPolicy(s.Account, nil)
-	if e = s.FinishTurn(ctx, turn, "保持沉默", "", p); e != nil {
+	if e = s.FinishTurn(ctx, turn, "", "", p); e != nil {
 		t.Fatal(e)
 	}
 	var count int
@@ -129,7 +129,10 @@ func TestOpeningContextExactFeedPrivacyAndDelivery(t *testing.T) {
 	if e = s.Pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM bot_feed_deliveries),coalesce(last_open_angle,'') FROM qq_group_activity WHERE thread_id=$1`, thread).Scan(&count, &angle); e != nil || count != 0 || angle != "" {
 		t.Fatal(count, angle, e)
 	}
-	openingEvent(t, s, thread, "qq_group_open", "life_feed", &selected)
+	next := openingEvent(t, s, thread, "qq_group_open", "life_feed", &selected)
+	if _, e = s.Pool.Exec(ctx, `INSERT INTO bot_feed_claims(source_id,feed_key,feed_id,owner_kind,owner_id) SELECT source_id,bot_feed_key(f),id,'group_open',$2 FROM bot_life_feeds f WHERE id=$1`, selected, next.Event); e != nil {
+		t.Fatal(e)
+	}
 	turn, e = s.ClaimTurn(ctx, "open-test", true)
 	if e != nil || turn == nil {
 		t.Fatal(turn, e)
@@ -141,6 +144,14 @@ func TestOpeningContextExactFeedPrivacyAndDelivery(t *testing.T) {
 	if e != nil || delivery == nil {
 		t.Fatal(delivery, e)
 	}
+	// Unknown delivery retains the reservation until the receipt arrives.
+	if e = s.Finish(ctx, delivery.ActionID, delivery.Fence, "unknown", "timeout", ""); e != nil {
+		t.Fatal(e)
+	}
+	var owner string
+	if e = s.Pool.QueryRow(ctx, `SELECT owner_kind FROM bot_feed_claims WHERE source_id=$1 AND feed_id=$2`, s.SourceID, selected).Scan(&owner); e != nil || owner != "group_open" {
+		t.Fatal(owner, e)
+	}
 	for range 2 {
 		if e = s.Finish(ctx, delivery.ActionID, delivery.Fence, "confirmed", "", "90001"); e != nil {
 			t.Fatal(e)
@@ -148,6 +159,9 @@ func TestOpeningContextExactFeedPrivacyAndDelivery(t *testing.T) {
 	}
 	if e = s.Pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM bot_feed_deliveries),coalesce(last_open_angle,'') FROM qq_group_activity WHERE thread_id=$1`, thread).Scan(&count, &angle); e != nil || count != 1 || angle != "life_feed" {
 		t.Fatal(count, angle, e)
+	}
+	if e = s.Pool.QueryRow(ctx, `SELECT owner_kind FROM bot_feed_claims WHERE source_id=$1 AND feed_id=$2`, s.SourceID, selected).Scan(&owner); e != nil || owner != "confirmed" {
+		t.Fatal(owner, e)
 	}
 }
 
@@ -226,9 +240,10 @@ func TestFeedDedupGroupRoutingAndQzoneDelivery(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if strings.Contains(strings.Join(m.Friend, " "), "private_only") || len(m.Feeds) != 1 || m.Feeds[0].ID != feed || m.LifeState == "" {
+	if strings.Contains(strings.Join(m.Friend, " "), "private_only") || len(m.Feeds) != 0 || m.LifeState == "" {
 		t.Fatal(m)
 	}
+	feed = openingFeed(t, s, "全新空间素材")
 	var action int64
 	if e = s.Pool.QueryRow(ctx, `INSERT INTO bot_profile_actions(source_id,module,action,origin,payload,dedup_key,state) VALUES($1,'qzone','send_qzone_msg','bot','{"content":"随口吐槽","ugc_right":4}','post-test','running') RETURNING id`, s.SourceID).Scan(&action); e != nil {
 		t.Fatal(e)
@@ -239,6 +254,9 @@ func TestFeedDedupGroupRoutingAndQzoneDelivery(t *testing.T) {
 	m, e = s.ProfileMaterial(ctx, "")
 	if e != nil || len(m.Feeds) != 0 {
 		t.Fatal(m.Feeds, e)
+	}
+	if e = s.Pool.QueryRow(ctx, `SELECT count(*) FROM user_memories WHERE subject='bot_self' AND fact_key LIKE '形象与空间:%'`).Scan(&count); e != nil || count != 0 {
+		t.Fatal(count, e)
 	}
 }
 
@@ -295,5 +313,44 @@ func TestFeedDeliveryFallsBackToActorWhenDMOwnerIsNull(t *testing.T) {
 	var target string
 	if e = s.Pool.QueryRow(ctx, `SELECT target_id FROM bot_feed_deliveries WHERE source_id=$1 AND feed_id=$2`, s.SourceID, feed).Scan(&target); e != nil || target != "dm:20001" {
 		t.Fatal(target, e)
+	}
+}
+
+func TestSharedVideoClaimSilenceAndCover(t *testing.T) {
+	s := profileAssetDB(t)
+	ctx := t.Context()
+	thread := openingGroup(t, s)
+	first, second := openingFeed(t, s, "first"), openingFeed(t, s, "second")
+	if _, err := s.Pool.Exec(ctx, `UPDATE bot_life_feeds SET video_bvid='BV1234567890',raw_meta='{"pic_url":"https://example.com/p.jpg"}' WHERE source_id=$1`, s.SourceID); err != nil {
+		t.Fatal(err)
+	}
+	tr := openingEvent(t, s, thread, "qq_group_open", "life_feed", &first)
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if ok, e := claimFeed(ctx, tx, s.SourceID, first, "group_open", tr.Event); e != nil || !ok {
+		t.Fatal(ok, e)
+	}
+	if ok, e := claimFeed(ctx, tx, s.SourceID, second, "schedule", "2"); e != nil || ok {
+		t.Fatal(ok, e)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.scheduledContext(ctx, tr); err != nil || tr.ScheduledVideo == nil || tr.ScheduledVideo.PicURL != "https://example.com/p.jpg" {
+		t.Fatal(err, tr.ScheduledVideo)
+	}
+	turn, err := s.ClaimTurn(ctx, "silent-video", true)
+	if err != nil || turn == nil {
+		t.Fatal(err)
+	}
+	if err = s.FinishTurn(ctx, turn, "", "", qq.NewPolicy(s.Account, nil)); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err = s.Pool.QueryRow(ctx, `SELECT count(*) FROM bot_feed_claims WHERE source_id=$1`, s.SourceID).Scan(&count); err != nil || count != 0 {
+		t.Fatal(count, err)
 	}
 }

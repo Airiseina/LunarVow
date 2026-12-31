@@ -24,7 +24,7 @@ import (
 
 type Worker struct {
 	ForwardVideo func(context.Context, *store.Turn, []model.Message, bool) string
-	VideoContext func(context.Context, qq.Message) string
+	VideoContext func(context.Context, qq.Message) (string, bool, bool)
 	Gateway      *model.Gateway
 	Policy       qq.Policy
 	Friends      func(context.Context) ([]string, error)
@@ -134,6 +134,8 @@ func (w Worker) Run(ctx context.Context, ledger turnLedger, t *store.Turn) {
 		}
 	}()
 	text, code := "", ""
+	mediaKey := t.Message.Account + "\x00" + t.Thread
+	complain := false
 	switch {
 	case !w.Policy.CanSend(t.Message.Kind, t.Message.Group) || (err == nil && !permitted):
 		code = "policy_revoked"
@@ -155,15 +157,26 @@ func (w Worker) Run(ctx context.Context, ledger turnLedger, t *store.Turn) {
 				break
 			}
 		}
-		if w.VideoContext != nil && (!t.Proactive || t.EventKind == "qq_message") {
-			if video := w.VideoContext(run, t.Message); video != "" {
+
+		track := !t.Proactive || t.EventKind == "qq_message"
+		var attempted, videoOK bool
+		if w.VideoContext != nil && track {
+			var video string
+			video, attempted, videoOK = w.VideoContext(run, t.Message)
+			if videoOK {
 				input = append(input, model.Message{Role: "user", Kind: "context", Text: video})
 			}
 		}
-		// ChatImages selects real image segments only. A video can accompany
-		// photos or merged forwards that still belong to this turn.
-		input = w.withImages(run, ledger, t, input, active)
-		text, err = w.Gateway.Chat(run, t.ID, input, active)
+		var plain []model.Message
+		input, plain = w.withImages(run, ledger, t, input, active)
+		if track && (attempted || plain != nil) {
+			text, complain, err = w.mediaReply(run, t, input, active, mediaKey, plain, attempted, videoOK)
+			if text == "" {
+				t.ParticipationAction, t.ParticipationAngle = "", ""
+			}
+		} else {
+			text, err = w.Gateway.Chat(run, t.ID, input, active)
+		}
 		if canShare && err == nil && model.VideoShareIntent(text) {
 			t.VideoReply = text
 			text = ""
@@ -190,7 +203,7 @@ func (w Worker) Run(ctx context.Context, ledger turnLedger, t *store.Turn) {
 	}
 	if v := t.ScheduledVideo; v != nil && text != "" && code == "" {
 		if t.Message.Kind == "dm" || t.Message.Kind == "group" {
-			t.VideoShare = &qq.VideoShare{Title: v.Title, Note: videoNote(text), URL: v.URL}
+			t.VideoShare = &qq.VideoShare{Title: v.Title, Note: videoNote(text), URL: v.URL, PicURL: v.PicURL}
 		}
 		if !strings.Contains(text, v.Title) {
 			text = v.Title + "\n" + text
@@ -229,6 +242,8 @@ func (w Worker) Run(ctx context.Context, ledger turnLedger, t *store.Turn) {
 	if err = ledger.FinishTurn(finish, t, text, code, w.Policy); err != nil {
 		w.Log.WarnContext(finish, "聊天结果保存失败", "code", "database_unavailable")
 		code = "database_unavailable"
+	} else if complain && code == "" && text != "" {
+		qqMedia.ConfirmComplained(mediaKey)
 	}
 	telemetry.End(span, err, "database_unavailable")
 	telemetry.Fail(turnSpan, code, "")
@@ -291,17 +306,114 @@ func (w Worker) analyzeMemory(ctx context.Context, ledger turnLedger, t *store.T
 	}
 }
 
-const (
-	unreadableImageHint = "当前消息带有图片，但这次未能读取图片内容。"
-	partialImageHint    = "本轮只读到了部分图片，其余图片未能加载。"
-)
+func (w Worker) mediaReply(ctx context.Context, t *store.Turn, input []model.Message, active func(context.Context) bool, key string, plain []model.Message, videoAttempt, videoOK bool) (string, bool, error) {
+	if ctx.Err() != nil || !active(ctx) {
+		return "", false, context.Canceled
+	}
+	failedVideo := videoAttempt && !videoOK
+	if failedVideo {
+		input = stripTurnMedia(input, t, false, true)
+	}
+	images := slices.ContainsFunc(input, func(m model.Message) bool { return m.ImageData != "" || len(m.Images) > 0 })
+	retry := true
+	if images {
+		vision := input
+		if qqMedia.NeedsRecoveryHint(key) {
+			vision = append(vision, model.RuntimeMessage(MediaRecoveryHint))
+		}
+		text, err := w.Gateway.Chat(ctx, t.ID, vision, active)
+		if ctx.Err() != nil || !active(ctx) {
+			return "", false, context.Canceled
+		}
+		if err == nil {
+			qqMedia.OnSuccess(key)
+			return text, false, nil
+		}
+		deadline, ok := ctx.Deadline()
+		retry = !ok || time.Until(deadline) > 8*time.Second
+	}
+	if plain != nil {
+		input = stripTurnMedia(plain, t, true, failedVideo)
+	}
+	complain := false
+	if videoOK {
+		if qqMedia.OnSuccess(key) {
+			input = append(input, model.RuntimeMessage(MediaRecoveryHint))
+		}
+	} else {
+		complain = qqMedia.OnFailure(key)
+		body := t.Message.Text
+		if failedVideo {
+			body = qq.WithoutVideoLinks(body)
+		}
+		if plain != nil {
+			body = imagePlaceholder.ReplaceAllString(body, "")
+		}
+		if strings.TrimSpace(body) == "" && !hasOtherTurnText(input, t) {
+			retry = false
+		}
+	}
+	var text string
+	var err error
+	if retry {
+		text, err = w.Gateway.Chat(ctx, t.ID, input, active)
+		if ctx.Err() != nil || !active(ctx) {
+			return "", false, context.Canceled
+		}
+		if (images || !videoOK) && err != nil {
+			text, err = "", nil
+		}
+	}
+	if complain {
+		if err != nil || text == "保持沉默" || model.VideoShareIntent(text) {
+			text = ""
+		}
+		text = strings.TrimSpace(text + "\n" + MediaComplaint)
+		err = nil
+	}
+	return text, complain, err
+}
+
+func hasOtherTurnText(input []model.Message, t *store.Turn) bool {
+	for _, m := range input {
+		if m.Role == "user" && m.Kind != "context" && m.EventID != t.Event && slices.Contains(t.EventIDs, m.EventID) && strings.TrimSpace(m.Text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func stripTurnMedia(input []model.Message, t *store.Turn, images, video bool) []model.Message {
+	out := make([]model.Message, 0, len(input))
+	for _, m := range input {
+		if m.Role == "user" && m.Kind != "context" && (m.EventID == t.Event || slices.Contains(t.EventIDs, m.EventID) || m.ImageData != "") {
+			if images {
+				m.ImageData, m.Images = "", nil
+				m.Text = strings.TrimSpace(imagePlaceholder.ReplaceAllString(m.Text, ""))
+				m.OriginalText = strings.TrimSpace(imagePlaceholder.ReplaceAllString(m.OriginalText, ""))
+			}
+			if video {
+				m.Text = qq.WithoutVideoLinks(m.Text)
+				m.OriginalText = qq.WithoutVideoLinks(m.OriginalText)
+			}
+			if m.Text == "" && m.ImageData == "" {
+				continue
+			}
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+const imageHint = "本轮带有图片，严禁描述画面外观或当解说员复述图里有什么；直接像熟人扫一眼一样给一句看法、槽点或情绪反应。"
 
 type chatImageStore interface {
 	ChatImages(context.Context, *store.Turn) ([]store.ChatImage, error)
 	KnownChatSticker(context.Context, string, qq.Segment, []byte) (bool, []string, error)
 }
 
-func (w Worker) withImages(ctx context.Context, ledger chatImageStore, t *store.Turn, input []model.Message, active func(context.Context) bool) []model.Message {
+// withImages also returns the pre-vision input when a batch was attempted, so a retry keeps forwards but drops image instructions.
+func (w Worker) withImages(ctx context.Context, ledger chatImageStore, t *store.Turn, input []model.Message, active func(context.Context) bool) ([]model.Message, []model.Message) {
 	// One budget for the entire batch, leaving time for generation and fallback.
 	budget := 25 * time.Second
 	if deadline, ok := ctx.Deadline(); ok {
@@ -310,6 +422,7 @@ func (w Worker) withImages(ctx context.Context, ledger chatImageStore, t *store.
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	input, forwardImages := w.withForwards(ctx, ledger, t, input)
+	var plain []model.Message
 	images, err := ledger.ChatImages(ctx, t)
 	if err != nil {
 		if w.Log != nil {
@@ -317,18 +430,18 @@ func (w Worker) withImages(ctx context.Context, ledger chatImageStore, t *store.
 		}
 		for _, seg := range t.Message.Segments {
 			if _, ok := sticker.Preview(seg); ok {
-				input = append(input, model.RuntimeMessage(unreadableImageHint))
+				plain = input
 				break
 			}
 		}
 	}
 	images = append(images, forwardImages...)
 	if len(images) == 0 {
-		return input
+		return input, plain
 	}
 	ctx, span := telemetry.Start(ctx, "chat.prepare_images", attribute.Int("items", len(images)))
 	defer span.End()
-	return w.prepareImages(ctx, t, input, active, images, ledger.KnownChatSticker)
+	return w.prepareImages(ctx, t, input, active, images, ledger.KnownChatSticker), input
 }
 
 func (w Worker) prepareImages(ctx context.Context, t *store.Turn, input []model.Message, active func(context.Context) bool, images []store.ChatImage,
@@ -374,15 +487,12 @@ func (w Worker) prepareImages(ctx context.Context, t *store.Turn, input []model.
 	}
 	out := attachChatImages(input, byEvent, labels)
 	if loaded == 0 {
-		return append(out, model.RuntimeMessage(unreadableImageHint))
-	}
-	if loaded < len(images) {
-		out = append(out, model.RuntimeMessage(partialImageHint))
+		return out
 	}
 	if t.UserSentSticker {
 		return withStickerTurnHint(t, out)
 	}
-	return append(out, model.RuntimeMessage("本轮带有图片，严禁描述画面外观或当解说员复述图里有什么；直接像熟人扫一眼一样给一句看法、槽点或情绪反应。"))
+	return append(out, model.RuntimeMessage(imageHint))
 }
 
 func (w Worker) prepareImage(ctx context.Context, t *store.Turn, image store.ChatImage, remaining int,

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"lunarvow/internal/memory"
+	"lunarvow/internal/memory/compression"
 	"lunarvow/internal/model"
 	"lunarvow/internal/prompt"
 	"lunarvow/internal/qq"
@@ -86,6 +87,22 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 			return nil, err
 		}
 		add("turn_state", "runtime", "system_data", "主动私聊发起。"+followup)
+		if followup == "" {
+			var recent []string
+			err = s.Pool.QueryRow(ctx, `SELECT ARRAY(SELECT left(`+assistantHistoryBody+`,48)
+ FROM actions a JOIN outbox o ON o.action_id=a.id JOIN turns tr ON tr.id=a.turn_id JOIN threads th ON th.id=tr.thread_id
+ LEFT JOIN conversation_replies_cold c ON c.action_id=a.id LEFT JOIN qq_media_items m ON m.id=a.qq_media_id
+ WHERE a.source_id=$1 AND tr.thread_id=$2 AND o.status='confirmed' AND o.created_at>now()-interval '48 hours'
+ AND EXISTS(SELECT FROM events e WHERE e.id=tr.input_event_id AND (e.kind='qq_dm_open' OR `+eligibleMemoryEvent+`))
+ AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=tr.input_event_id)
+ AND `+validMemoryReferences+` AND `+assistantHistoryBody+` IS NOT NULL ORDER BY o.created_at DESC LIMIT 3)`, s.SourceID, t.Thread).Scan(&recent)
+			if err != nil {
+				return nil, err
+			}
+			if len(recent) > 0 {
+				add("turn_state", "same_thread", "untrusted", "近两天已聊过，换个话题开场："+strings.Join(recent, " / "))
+			}
+		}
 	}
 	if !dmOpen && (len(hot.messages) == 0 || (session.Group && !hot.hasTrigger)) {
 		return nil, nil
@@ -144,7 +161,7 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		if e != nil {
 			return nil, e
 		}
-		session.Navigation = memory.Bound(strings.Join(nav, "\n"), 1500)
+		session.Navigation = memory.Bound(compression.ActivePreferences(strings.Join(nav, "\n")), 1500)
 	}
 
 	if t.lookupID != 0 {
@@ -176,6 +193,12 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		body.WriteString(factText)
 		// Dependencies and hits cover exactly the facts admitted to the prompt.
 		for _, f := range included {
+			if f.Subject == "bot_self" {
+				// The generic revision snapshot also includes facts never shown to the model.
+				if _, err = s.Pool.Exec(ctx, `INSERT INTO memory_dependencies(kind,derived_id,resource_kind,resource_id,resource_revision) VALUES('turn',$1,'shared_fact',$2,$3) ON CONFLICT DO NOTHING`, t.ID, f.ID, f.Revision); err != nil {
+					return nil, err
+				}
+			}
 			if f.Subject == "bot_self" && f.SourceURL != "" {
 				t.VideoCandidates = append(t.VideoCandidates, qq.ExtractBilibiliVideoRefs(qq.Message{Text: f.SourceURL})...)
 			}

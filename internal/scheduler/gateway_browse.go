@@ -206,7 +206,7 @@ func (r *GatewayBrowseRunner) run(ctx context.Context, p store.GatewayPlatform, 
 					refs[0].Title, refs[0].Author = item.Title, item.Author
 					item.URL = refs[0].URL
 					var issue string
-					item.Text, item.Images, issue = gateway.BuildVideoLifeFeed(work, r.Inspector, r.Summarizer, refs[0])
+					item.Text, item.Images, issue = gateway.BuildVideoLifeFeed(work, r.Inspector, r.Summarizer, refs[0], &item)
 					if out.Reason == "" {
 						out.Reason = issue
 					}
@@ -238,7 +238,16 @@ func gatewayLifeFeed(source string, p store.GatewayPlatform, item gateway.Browse
 	default:
 		kind = "other"
 	}
-	meta, _ := json.Marshal(map[string]any{"platform": p.Platform, "gateway_source_id": p.SourceID, "account_id": p.AccountID, "external_id": item.ExternalID, "author": item.Author, "tags": item.Tags, "metrics": item.Metrics})
+	fields := map[string]any{"platform": p.Platform, "gateway_source_id": p.SourceID, "account_id": p.AccountID, "external_id": item.ExternalID, "author": item.Author, "tags": item.Tags, "metrics": item.Metrics}
+	if p.Platform == "bilibili" && kind == "video" {
+		if pic := qq.NormalizeVideoPic(item.PicURL); pic != "" {
+			fields["pic_url"] = pic
+		}
+		if len(item.HotComments) > 0 {
+			fields["hot_comments"] = item.HotComments
+		}
+	}
+	meta, _ := json.Marshal(fields)
 	text := item.Text
 	if len(text) > 16384 {
 		text = strings.ToValidUTF8(text[:16384], "")

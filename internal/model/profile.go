@@ -37,8 +37,16 @@ func (g *Gateway) ProfileDecision(ctx context.Context, action string, payload js
 	publicMaterial := map[string]any{"life_feeds": material.Feeds, "life_state": material.LifeState, "bot_public": material.Self, "friend_chat_shareable": material.Friend, "allowed_actions": material.AllowedActions}
 	imageHandles := map[string]string{}
 	handles := []map[string]string{}
-	for i, img := range material.Images[:min(6, len(material.Images))] {
+	for i, img := range material.Images {
 		key := fmt.Sprintf("image:%d", i)
+		if _, ok := profile.StickerID(img); ok {
+			if action != "send_qzone_msg" {
+				continue
+			}
+			key = img
+		} else if i >= 6 {
+			continue
+		}
 		hint := material.ImageHints[img]
 		if hint == "" {
 			hint = "公开候选图片"

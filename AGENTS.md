@@ -38,7 +38,7 @@
 | `internal/scheduler/`、`internal/calendar/` | 后台定时自驱调度器（按类型并行消费管理触发队列、高分群到期巡检、主动私聊、凌晨 `03:00–05:00` RSI/记忆压缩/表情巡视；以及后续高分群主动开场与沉默复查、对话内日程唤醒、内置公历/农历节日与生日扫描、自主微定时与外部事件触发、自主上网与形象维护） |
 | `internal/transport/`、`web/` | HTTP 探针、反向 WS 端点、Cookie/Basic+CSRF 18 页管理后台、通用转发推送与 `/api/plugins/v1` 外部插件平台接口（`web/dist` 使用 `//go:embed all:dist` 内嵌） |
 | `internal/pluginhost/`、`sdk/` | 编译期受控内置插件宿主、外部容器插件平台 v2.4（`pull`/`http` + Scoped Token + 动态 Schema）与纯标准库插件契约（含 `sdk/external/` 独立纯标准库 Go 外部插件 SDK） |
-| `migrations/`、`deployment/` | `goose` 显式版本迁移 SQL（当前版本 `00001` ～ `00015`，下一版 `00016`，禁止业务启动时隐式 `AutoMigrate`）及 PostgreSQL 扩展镜像构建文件 |
+| `migrations/`、`deployment/` | `goose` 显式版本迁移 SQL（当前版本 `00001` ～ `00017`，下一版 `00018`，禁止业务启动时隐式 `AutoMigrate`）及 PostgreSQL 扩展镜像构建文件 |
 
 ---
 

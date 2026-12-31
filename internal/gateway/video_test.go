@@ -68,3 +68,26 @@ func TestVideoSubtitleExcerpt(t *testing.T) {
 		t.Fatal(text)
 	}
 }
+
+func TestHotComments(t *testing.T) {
+	e := InspectEvidence{SummaryComments: []Comment{{Text: "总结"}}, TopComments: []Comment{{Text: "总结", Likes: 99}, {Text: "课代表", SummaryCandidate: true, Likes: 80}, {Text: "https://example.org", Likes: 90}, {Text: "加群领券", Likes: 75}, {Text: "  ", Likes: 70}, {Text: strings.Repeat("哈", 200), Likes: 60}, {Text: "重复", Likes: 50}, {Text: "重复", Likes: 40}}}
+	for i := range 20 {
+		e.TopComments = append(e.TopComments, Comment{Text: fmt.Sprint(i), Likes: int64(i)})
+	}
+	got := hotComments(e)
+	if len(got) != 12 || len([]rune(got[0].Text)) != 140 || got[1].Likes != 50 || got[2].Likes != 19 {
+		t.Fatal(got)
+	}
+}
+func TestVideoReadStatus(t *testing.T) {
+	refs := []qq.VideoCard{{BVID: "BV1234567890", Title: "标题"}}
+	e := InspectEvidence{Video: VideoMetadata{Title: "标题"}}
+	if s, a, ok := VideoContextWithStatus(t.Context(), feedInspector{e}, nil, refs); !a || ok || s != "" {
+		t.Fatal(s, a, ok)
+	}
+	e.Partial = true
+	e.Video.Description = "简介"
+	if s, a, ok := VideoContextWithStatus(t.Context(), feedInspector{e}, nil, refs); !a || !ok || !strings.Contains(s, "简介") {
+		t.Fatal(s, a, ok)
+	}
+}

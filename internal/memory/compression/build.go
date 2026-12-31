@@ -214,7 +214,46 @@ func Leaves(ctx context.Context, items []Item, analyze Analyze) ([]Node, error) 
 	return leaves, nil
 }
 func Navigation(ctx context.Context, nodes []Node, analyze Analyze) (Node, error) {
-	return summarize(ctx, nodes, "navigation", analyze)
+	var active []Node
+	for _, n := range nodes {
+		n.Body = ActivePreferences(n.Body)
+		if n.Body != "" {
+			active = append(active, n)
+		}
+	}
+	if len(active) == 0 {
+		return Node{}, nil
+	}
+	nav, err := summarize(ctx, active, "navigation", analyze)
+	nav.Body = ActivePreferences(nav.Body)
+	return nav, err
+}
+
+// ActivePreferences removes discontinued interests from discovery only.
+// Keep unrelated clauses, and leave the original historical facts intact.
+func ActivePreferences(text string) string {
+	var kept []string
+	for _, line := range strings.Split(text, "\n") {
+		var clauses []string
+		for _, part := range strings.FieldsFunc(line, func(r rune) bool { return strings.ContainsRune("。；;！？", r) }) {
+			if stoppedPreference(part) {
+				continue
+			}
+			clauses = append(clauses, part)
+		}
+		if len(clauses) > 0 {
+			kept = append(kept, strings.Join(clauses, "。"))
+		}
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+func stoppedPreference(part string) bool {
+	for _, phrase := range []string{"不再玩", "退坑", "不玩了", "弃坑", "已停止", "不喜欢", "讨厌", "现在不玩", "以前玩过", "不再关注", "不再追", "已放弃", "仅作排除线索"} {
+		if strings.Contains(part, phrase) {
+			return true
+		}
+	}
+	return false
 }
 func encode(ctx context.Context, nodes []Node, embed Embed) error {
 	var dim int
