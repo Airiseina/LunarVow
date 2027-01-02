@@ -163,7 +163,7 @@ QQ 好友私聊及已准入高分群的定时/主动开场见闻分享优先发�
 
 Compose 中的 Sera 使用 `sera_data` 持久化配置与登录态，WebUI 默认监听宿主机 `127.0.0.1:16100`。
 
-当前数据库版本为 `00017`，已有部署请先执行迁移。详见[多平台网关](docs/multi-platform-gateway.md)和[卡片发送及排障](docs/multi-platform-gateway.md#bilibili)。
+当前数据库版本为 `00018`，已有部署请先执行迁移。详见[多平台网关](docs/multi-platform-gateway.md)和[卡片发送及排障](docs/multi-platform-gateway.md#bilibili)。
 
 ### 9. 18 页单二进制 Vue 3 管理面板与管理员命令
 内置 Cookie/Basic Auth + CSRF 保护的 18 页分组管理台（`//go:embed all:dist`，支持 5 分组快捷搜索、统一浅/深色主题与移动端抽屉导航）：

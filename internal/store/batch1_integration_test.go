@@ -144,7 +144,7 @@ func TestBotQuoteMultisegmentAndProactiveReference(t *testing.T) {
 		if err := s.Pool.QueryRow(ctx, `INSERT INTO turns(thread_id,input_event_id,input_watermark,status) VALUES($1,$2,1,'completed') RETURNING id::text`, thread, origin).Scan(&turn); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.Pool.QueryRow(ctx, `INSERT INTO actions(source_id,turn_id,event_id,thread_id,actor_account,operation,destination,payload_hash,idempotency_key,policy_revision,status) VALUES($1,$2,$3,$4,'10001','send_group_msg','group','hash','batch:'||$2::text,0,'confirmed') RETURNING id::text`, s.SourceID, turn, origin, thread).Scan(&action); err != nil {
+		if err := s.Pool.QueryRow(ctx, `INSERT INTO actions(source_id,turn_id,event_id,thread_id,actor_account,operation,destination,payload_hash,idempotency_key,policy_revision,status) VALUES($1,$2,$3,$4,'10001','send_group_msg','group','hash','batch:'||$2::uuid::text,0,'confirmed') RETURNING id::text`, s.SourceID, turn, origin, thread).Scan(&action); err != nil {
 			t.Fatal(err)
 		}
 		payload := `{"message":[{"type":"at","data":{"qq":"20001"}},{"type":"reply","data":{"id":"10"}},{"type":"text","data":{"text":"前半"}},{"type":"image","data":{}},{"type":"text","data":{"text":"后半"}}]}`

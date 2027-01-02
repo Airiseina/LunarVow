@@ -14,7 +14,7 @@ func (s *QQStore) diverseFacts(ctx context.Context, a AccessScope, facts []memor
 		ids = append(ids, f.ID)
 	}
 	rows, err := s.Pool.Query(ctx, `SELECT DISTINCT resource_id FROM memory_dependencies WHERE resource_kind='memory' AND kind='turn'
- AND resource_id=ANY($1::bigint[]) AND derived_id IN (SELECT id::text FROM turns WHERE thread_id=$2 ORDER BY created_at DESC LIMIT 3)`, ids, a.Thread)
+ AND resource_id=ANY($1::bigint[]) AND derived_id IN (SELECT id::text FROM turns WHERE thread_id=$2 ORDER BY created_at DESC LIMIT 5)`, ids, a.Thread)
 	recent := map[int64]bool{}
 	if err == nil {
 		for rows.Next() {

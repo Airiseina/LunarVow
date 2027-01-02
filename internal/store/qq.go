@@ -554,11 +554,7 @@ func (s *QQStore) Claim(ctx context.Context, worker string, p qq.Policy) (*QQDel
 		}
 	}
 	if code == "" && d.Proactive != "" && d.Text != "" {
-		var repeated bool
-		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM events e JOIN bot_recent_openings r ON r.source_id=e.source_id
- WHERE e.id=$1 AND e.kind IN ('qq_dm_open','qq_group_open') AND e.open_feed_id IS NULL AND r.mentioned_at>now()-interval '48 hours'
- AND r.dedup_key='topic:'||md5(lower(regexp_replace($2,'[[:space:][:punct:]]','','g')))
- AND NOT EXISTS(SELECT FROM proactive_followups p WHERE p.trigger_event_id=e.id))`, d.EventID, d.Text).Scan(&repeated)
+		repeated, err := s.isRecentProactiveDuplicate(ctx, tx, d.EventID, d.ThreadID, d.Text)
 		if err != nil {
 			return nil, err
 		}

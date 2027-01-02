@@ -8,7 +8,7 @@ import (
 )
 
 func TestMigrationsPreserveObservabilityAndUniqueVersions(t *testing.T) {
-	if Version != 17 {
+	if Version != 18 {
 		t.Fatal(Version)
 	}
 	seen := map[int]string{}
@@ -28,6 +28,10 @@ func TestMigrationsPreserveObservabilityAndUniqueVersions(t *testing.T) {
 	}
 	if seen[12] != "00012_group_mind_and_freshness.sql" || seen[9] != "00009_model_call_observability.sql" || seen[10] != "00010_poke_and_chat_avatars.sql" || seen[11] != "00011_plugin_chat_tools.sql" {
 		t.Fatal(seen)
+	}
+	v18, err := FS.ReadFile(seen[18])
+	if err != nil || seen[18] != "00018_quote_action_only_topics.sql" || !strings.Contains(string(v18), "quoted_event_id IS NOT NULL OR quoted_action_id IS NOT NULL") {
+		t.Fatal("missing action-only quote migration")
 	}
 	v17, err := FS.ReadFile(seen[17])
 	if err != nil || seen[17] != "00017_mood_control_mode.sql" || !strings.Contains(string(v17), "control_mode") || !strings.Contains(string(v17), "bilibili_style_progress") {

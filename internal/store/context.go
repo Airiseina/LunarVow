@@ -88,20 +88,11 @@ func (s *QQStore) PrepareContext(ctx context.Context, t *Turn) ([]model.Message,
 		}
 		add("turn_state", "runtime", "system_data", "主动私聊发起。"+followup)
 		if followup == "" {
-			var recent []string
-			err = s.Pool.QueryRow(ctx, `SELECT ARRAY(SELECT left(`+assistantHistoryBody+`,48)
- FROM actions a JOIN outbox o ON o.action_id=a.id JOIN turns tr ON tr.id=a.turn_id JOIN threads th ON th.id=tr.thread_id
- LEFT JOIN conversation_replies_cold c ON c.action_id=a.id LEFT JOIN qq_media_items m ON m.id=a.qq_media_id
- WHERE a.source_id=$1 AND tr.thread_id=$2 AND o.status='confirmed' AND o.created_at>now()-interval '48 hours'
- AND EXISTS(SELECT FROM events e WHERE e.id=tr.input_event_id AND (e.kind='qq_dm_open' OR `+eligibleMemoryEvent+`))
- AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=tr.input_event_id)
- AND `+validMemoryReferences+` AND `+assistantHistoryBody+` IS NOT NULL ORDER BY o.created_at DESC LIMIT 3)`, s.SourceID, t.Thread).Scan(&recent)
+			note, err := s.openingHistory(ctx, t.Thread, true)
 			if err != nil {
 				return nil, err
 			}
-			if len(recent) > 0 {
-				add("turn_state", "same_thread", "untrusted", "近两天已聊过，换个话题开场："+strings.Join(recent, " / "))
-			}
+			add("turn_state", "history", "untrusted", note)
 		}
 	}
 	if !dmOpen && (len(hot.messages) == 0 || (session.Group && !hot.hasTrigger)) {

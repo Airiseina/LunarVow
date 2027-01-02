@@ -1,5 +1,9 @@
 # 变更记录
 
+- 2027-01-02：修复引用 Bot 主动消息导致外键/约束冲突断连，并加强单会话与跨会话主动开场防复读（升级须执行迁移 `00018_quote_action_only_topics.sql`，版本升至 `18`，无新增环境变量）：
+  - **QQ 引用主动/合成消息修复**：迁移 `00018` 将 `qq_topic_members` 的引用检查约束放宽为 `(basis = 'reference') = (quoted_event_id IS NOT NULL OR quoted_action_id IS NOT NULL)`（保留全部外键）；`resolveTopicReference` 与 `assignTopic`（`internal/store/topics.go`）区分被引事件是否存在于 `qq_messages`，引用 `qq_dm_open`、`qq_group_open`、`qq_schedule_fire`、`qq_video_forward` 时不再触发 `23503`/`23514` 断开 NapCat 反向 WS，同时在 `readChatHistory` 拓扑与社交上下文中正确保留 `[回复 你: "..."]` 与原消息回溯。
+  - **单会话与跨会话防复读**：`readChatHistory` 在 `qq_dm_open` 模式下不再过滤自身已发主动私聊/定时消息；扩充同会话 48 小时避重列表并在跨会话仅注入公开群开场（绝不跨会话泄露私聊文本）；新增 `internal/store/opening_dedup.go` 纯 Go 规范化整行包含与字面重合度闸门，在 `FinishTurn` 与 `Claim` 统一拦截同会话及跨会话近似复读（豁免 `reminder`/`festival`/`birthday` 并自动释放未发送见闻占位）；`diverseFacts` 同会话近轮降权窗口由 3 轮扩至 5 轮。
+
 - 2026-12-31：修复 B 站封面 412、上下文污染与跨渠道复读，升级拟人吐槽/纯图空间/情绪 AI-手动模式切换与不可读媒体静默计数（升级须依次执行迁移 `00016_dedup_and_profile_isolation.sql` 与 `00017_mood_control_mode.sql`，版本升至 `17`，无新增环境变量）：
   - **B 站卡片真实封面穿透（SPI Cookie + 412 重试 + 定时透传）**：`internal/qqruntime/video_cover.go` 新增匿名 `/x/frontend/finger/spi`（`buvid3`/`buvid4`）6 小时并发合并缓存并在 `x/web-interface/view` 遇 HTTP 412 时自动单次刷新重试（共用 4 秒预算，失败输出脱敏诊断告警）；B 站巡航与取证将 `pic_url` 透传至 `raw_meta` 与 `ScheduledVideo.PicURL`，减少多余请求并兼容旧数据自动补查。
   - **上下文去污染与个人形象/空间隔离**：移除每轮状态栏强塞的固定“已发布的兴趣”与“摸鱼中”示例；L3 画像构建与外部见闻匹配过滤已退坑/否定实体（如“不再玩某游戏”）并取消零分兜底；停止将 Bot 自身发说说/改资料/改状态写入 `bot_self` 记忆与情绪原因，移除 `mood_life` 群开场与主动开场中的自身动态注入，迁移 `00016` 同步停用历史 `形象与空间:%` 记忆并清理遗留情绪原因，同时完整保留好友空间新动态触发的主动私聊回访；并在真实 QQ 聊天被用户主动问及空间/说说/个签/头像/状态时，按需只读查询 `bot_profile_actions` 近期公开记录注入当轮上下文（严格排除定向/仅自己可见说说及主动开场）。

@@ -79,9 +79,12 @@ func TestPassiveProfileHistory(t *testing.T) {
 	}
 	batch2Exec(t, s, `UPDATE qq_relations SET score=90 WHERE source_id=$1 AND actor_id='20001'`, s.SourceID)
 	open := openingEvent(t, s, dm, "qq_dm_open", "", nil)
-	open.Message = qq.Message{Kind: "dm", Actor: "20001", Text: "空间"}
-	open.Proactive = true
 	batch2Exec(t, s, `UPDATE events SET actor_id='20001' WHERE id=$1`, open.Event)
+	open, err := s.ClaimTurn(ctx, "profile-open", true)
+	if err != nil || open == nil {
+		t.Fatal(open, err)
+	}
+	open.Message.Text = "空间"
 	check(open, false)
 	open = openingEvent(t, s, group, "qq_group_open", "life_feed", nil)
 	open.Proactive = true

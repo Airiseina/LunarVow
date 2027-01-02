@@ -15,6 +15,7 @@ const topicWarmWindow = 30 * time.Minute
 
 type topicReference struct {
 	eventID, actionID, topicID string
+	hasMessage                 bool
 }
 
 // The ingress transaction holds the thread lock. Membership is assigned once,
@@ -29,7 +30,13 @@ func (s *QQStore) assignTopic(ctx context.Context, tx pgx.Tx, m qq.Message, even
 			return err
 		}
 		if ref.eventID != "" {
-			if ref.topicID == "" {
+			if !ref.hasMessage {
+				// Synthetic events can identify a topic but cannot be qq_messages foreign keys.
+				if ref.topicID == "" {
+					ref.topicID = ref.eventID
+				}
+				ref.eventID = ""
+			} else if ref.topicID == "" {
 				if err = addTopicMember(ctx, tx, thread, ref.eventID, ref.eventID, "start", topicReference{}); err != nil {
 					return err
 				}
@@ -121,13 +128,13 @@ func (s *QQStore) resolveTopicReference(ctx context.Context, tx pgx.Tx, event, t
       JOIN outbox o ON o.action_id=a.id AND o.status='confirmed'
       JOIN events origin ON origin.id=a.event_id
       WHERE anchor.source_id=$1 AND anchor.thread_id=$2 AND anchor.platform_message_id=$4
-      AND (a.turn_id IS NOT NULL OR (a.task_reply_kind='result' AND EXISTS(
+      AND (a.turn_id IS NOT NULL OR origin.kind='qq_video_forward' OR (a.task_reply_kind='result' AND EXISTS(
         SELECT 1 FROM tickets k WHERE k.id=a.ticket_id AND k.workflow='chat.lookup.v1')))
       AND NOT EXISTS(SELECT 1 FROM turns tr JOIN events first ON first.id=tr.input_event_id
           JOIN events affected ON affected.thread_id=tr.thread_id AND affected.seq BETWEEN first.seq AND tr.input_watermark
           JOIN memory_hidden_events h ON h.event_id=affected.id WHERE tr.id=a.turn_id)
     )
-    SELECT e.id::text,COALESCE(c.action_id::text,''),COALESCE(m.topic_id::text,'')
+    SELECT e.id::text,COALESCE(c.action_id::text,''),COALESCE(m.topic_id::text,''),q.event_id IS NOT NULL
     FROM candidates c JOIN events e ON e.id=c.event_id JOIN events trigger ON trigger.id=$3
     LEFT JOIN qq_messages q ON q.event_id=e.id LEFT JOIN qq_topic_members m ON m.event_id=e.id
     WHERE e.source_id=$1 AND e.thread_id=$2 AND e.seq<trigger.seq AND NOT COALESCE(q.anonymous,false)
@@ -141,7 +148,7 @@ func (s *QQStore) resolveTopicReference(ctx context.Context, tx pgx.Tx, event, t
 	defer rows.Close()
 	var ref topicReference
 	if rows.Next() {
-		if err = rows.Scan(&ref.eventID, &ref.actionID, &ref.topicID); err != nil {
+		if err = rows.Scan(&ref.eventID, &ref.actionID, &ref.topicID, &ref.hasMessage); err != nil {
 			return topicReference{}, err
 		}
 		if rows.Next() {

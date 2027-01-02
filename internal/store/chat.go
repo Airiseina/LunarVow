@@ -215,7 +215,9 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 	if opener {
 		cutoff = t.received.Add(-24 * time.Hour)
 	}
-	if coldBefore > 0 || opener {
+	if opener {
+		limit = 10
+	} else if coldBefore > 0 {
 		limit = 6
 	}
 	rows, err := s.Pool.Query(ctx, `WITH RECURSIVE topology(event_id,depth,path) AS (
@@ -226,6 +228,7 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
  LEFT JOIN conversation_messages_cold cold ON cold.event_id=q.event_id
  CROSS JOIN LATERAL (
   SELECT tm.quoted_event_id AS event_id WHERE tm.quoted_event_id IS NOT NULL
+  UNION SELECT a.event_id FROM actions a WHERE a.id=tm.quoted_action_id AND a.source_id=$1 AND a.thread_id=$2
   UNION SELECT original.id FROM qq_messages target JOIN events original ON original.id=target.event_id
    WHERE target.platform_message_id=q.reply_to_message_id AND original.thread_id=$2 AND original.source_id=$1
   UNION SELECT a.event_id FROM message_anchors anchor
@@ -274,13 +277,15 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
         WHERE k.thread_id=$2 AND k.source_id=$1 AND k.workflow='chat.lookup.v1' AND a.turn_id IS NULL AND (e.seq<$3 OR ($18 AND e.seq=$3)) AND o.status='confirmed'
         AND NOT EXISTS(SELECT 1 FROM memory_hidden_events mh WHERE mh.event_id=e.id)
         UNION ALL
-		SELECT e.seq,1,'assistant',nullif(btrim(left(coalesce(o.payload#>>'{message,0,data,text}',''),1200)||`+assistantMediaSuffix+`),''),e.id,a.id,NULL::uuid,e.received_at
+		SELECT e.seq,1,'assistant',`+assistantHistoryBody+`,e.id,a.id,NULL::uuid,e.received_at
         FROM events e JOIN actions a ON a.event_id=e.id JOIN outbox o ON o.action_id=a.id
-		LEFT JOIN qq_media_items m ON m.id=a.qq_media_id
-        WHERE NOT $4 AND e.source_id=$1 AND e.thread_id=$2 AND e.seq<$3 AND e.kind IN ('qq_dm_open','qq_group_open','qq_schedule_fire')
-          AND a.qq_proactive='dm' AND a.turn_id IS NULL AND o.status='confirmed'
-          AND NOT EXISTS(SELECT 1 FROM events newer WHERE newer.thread_id=e.thread_id AND newer.kind='qq_message'
-            AND newer.seq>e.seq AND newer.seq<(SELECT seq FROM events WHERE id=$5))
+        LEFT JOIN qq_media_items m ON m.id=a.qq_media_id LEFT JOIN conversation_replies_cold c ON c.action_id=a.id
+        WHERE e.source_id=$1 AND e.thread_id=$2 AND e.seq<$3 AND a.turn_id IS NULL AND o.status='confirmed'
+          AND NOT EXISTS(SELECT FROM memory_hidden_events h WHERE h.event_id=e.id)
+          AND ((e.kind='qq_video_forward' AND e.id IN (SELECT event_id FROM topology))
+            OR (NOT $4 AND e.kind IN ('qq_dm_open','qq_group_open','qq_schedule_fire') AND a.qq_proactive='dm'
+              AND NOT EXISTS(SELECT 1 FROM events newer WHERE newer.thread_id=e.thread_id AND newer.kind='qq_message'
+                AND newer.seq>e.seq AND newer.seq<(SELECT seq FROM events WHERE id=$5))))
         ), marked AS (
           SELECT *,COALESCE(CASE WHEN $9<>'' THEN action_id=NULLIF($9,'')::uuid
               ELSE action_id IS NULL AND event_id=NULLIF($8,'')::uuid END,false) AS quoted
@@ -292,7 +297,7 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
  (event_id IN(SELECT event_id FROM topology) OR event_id IN(SELECT id FROM social) OR EXISTS(SELECT FROM events e WHERE e.id=chosen.event_id AND e.actor_id=$14 AND e.received_at>=$15::timestamptz-interval '120 seconds')),
  coalesce(topic_id=NULLIF($6,'')::uuid,false),EXISTS(SELECT FROM events e WHERE e.id=chosen.event_id AND e.actor_id=$14),coalesce(topic_id::text,'') FROM (
           SELECT role,CASE WHEN $10::bigint>0 THEN left(body,140) ELSE body END AS body,seq,offset_order,quoted,event_id,action_id,received_at,topic_id
-          FROM marked WHERE CASE WHEN $12 THEN received_at>=$7 AND EXISTS(SELECT FROM events e WHERE e.id=marked.event_id AND `+eligibleMemoryEvent+`)
+          FROM marked WHERE CASE WHEN $12 THEN received_at>=$7 AND EXISTS(SELECT FROM events e WHERE e.id=marked.event_id AND (e.kind IN ('qq_dm_open','qq_schedule_fire') OR `+eligibleMemoryEvent+`))
 			WHEN $10>0
             THEN topic_id=NULLIF($6,'')::uuid AND (seq<$10 OR quoted)
               AND EXISTS(SELECT 1 FROM events e WHERE e.id=marked.event_id AND `+eligibleMemoryEvent+`)
@@ -443,7 +448,11 @@ func (s *QQStore) readChatHistory(ctx context.Context, t *Turn, coldBefore int64
 		m.Kind = "dialogue"
 		if opener {
 			m.Kind = "context"
-			m.Text = prompt.Background("recent_dm", "history", "untrusted", "仅供避免重复，禁止接续或回复："+m.Role+" "+m.Text)
+			label := "仅供避免重复，禁止接续或回复：user "
+			if m.Role == "assistant" {
+				label = "你之前已发过（严禁重复相同或相近话题/措辞）：assistant "
+			}
+			m.Text = prompt.Background("recent_dm", "history", "untrusted", label+m.Text)
 			m.Role = "user"
 		}
 		window.messages = append(window.messages, m)
@@ -620,6 +629,22 @@ func (s *QQStore) FinishTurn(ctx context.Context, t *Turn, text, code string, p 
 			}
 			skipReason = "policy_revoked"
 			return commit()
+		}
+		if t.Proactive && text != "" {
+			duplicate, err := s.isRecentProactiveDuplicate(ctx, tx, t.Event, t.Thread, text)
+			if err != nil {
+				return err
+			}
+			if duplicate {
+				skipReason = "recent_opening"
+				if _, err = tx.Exec(ctx, `UPDATE turns SET outcome_code='recent_opening' WHERE id=$1`, t.ID); err != nil {
+					return err
+				}
+				if _, err = tx.Exec(ctx, `DELETE FROM bot_feed_claims WHERE source_id=$1 AND owner_kind='group_open' AND owner_id=$2`, s.SourceID, t.Event); err != nil {
+					return err
+				}
+				return commit()
+			}
 		}
 		meta := taskReply{MemoryEpoch: t.MemoryEpoch}
 		if status == "completed" && t.VideoShare != nil && text != "" &&

@@ -58,6 +58,15 @@ func (s *QQStore) scheduledContext(ctx context.Context, t *Turn) ([]model.Messag
 		runtimeState += "\n" + s.currentMoodLine(ctx, now)
 	}
 	input := []model.Message{{Kind: "settings", Context: c}, model.RuntimeMessage(runtimeState)}
+	if t.EventKind == "qq_group_open" || t.ScheduleKind == "external_event" || t.ScheduleKind == "self_timer" {
+		note, err := s.openingHistory(ctx, t.Thread, false)
+		if err != nil {
+			return nil, err
+		}
+		if note != "" {
+			input = append(input, model.Message{Role: "user", Kind: "context", Text: prompt.Background("turn_state", "history", "untrusted", note)})
+		}
+	}
 	if t.EventKind == "qq_group_open" {
 		background, err := s.scheduledGroupBackground(ctx, t)
 		if err != nil {
